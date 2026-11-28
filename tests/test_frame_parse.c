@@ -127,14 +127,40 @@ void test_frame_retire_connection_id(void) {
   TEST_ASSERT_EQUAL_UINT64(3, frame.retire_connection_id.seq_num);
 }
 
-// Unknown / extension frame types stay an error: frames are not
-// length-delimited, so nothing after one can be located (§19.21).
-void test_frame_unknown_still_rejected(void) {
+// A frame type we do not know stays an error: frames are not length-delimited,
+// so nothing after one can be located. RFC 9000 §12.4 fixes the code as
+// FRAME_ENCODING_ERROR, and §19.19 wants the offending type reported, so the
+// numeric value must survive the failed parse.
+void test_frame_unknown_is_frame_encoding_error(void) {
   uint8_t buf[] = {0x3f, 0x01, 0x02};
   YAWT_Q_ReadCursor_t rc;
   YAWT_Q_Frame_t frame;
   parse(&rc, buf, sizeof(buf), &frame);
-  TEST_ASSERT_EQUAL(YAWT_Q_ERR_INVALID_PACKET, rc.err);
+  TEST_ASSERT_EQUAL(YAWT_Q_ERR_FRAME_ENCODING_ERROR, rc.err);
+  TEST_ASSERT_EQUAL_UINT64(0x3f, frame.type);
+}
+
+// §12.4 makes a non-minimal frame-type encoding a MAY PROTOCOL_VIOLATION, which
+// YAWT does not take, so the two-byte encoding of 0x3f decodes to the same
+// unknown type and reaches the same error through the same path.
+void test_frame_unknown_overlong_type(void) {
+  uint8_t buf[] = {0x40, 0x3f, 0x01};
+  YAWT_Q_ReadCursor_t rc;
+  YAWT_Q_Frame_t frame;
+  parse(&rc, buf, sizeof(buf), &frame);
+  TEST_ASSERT_EQUAL(YAWT_Q_ERR_FRAME_ENCODING_ERROR, rc.err);
+  TEST_ASSERT_EQUAL_UINT64(0x3f, frame.type);
+}
+
+// Truncated type varint: no numeric type is ever read, so out->type stays 0 —
+// the value §19.19 prescribes when the frame type cannot be determined.
+void test_frame_unknown_type_varint_unreadable(void) {
+  uint8_t buf[] = {0x40};  // start of a two-byte varint, then nothing
+  YAWT_Q_ReadCursor_t rc;
+  YAWT_Q_Frame_t frame;
+  parse(&rc, buf, sizeof(buf), &frame);
+  TEST_ASSERT_EQUAL(YAWT_Q_ERR_SHORT_BUFFER, rc.err);
+  TEST_ASSERT_EQUAL_UINT64(0, frame.type);
 }
 
 void test_frame_parse_register(void) {
@@ -148,5 +174,7 @@ void test_frame_parse_register(void) {
   RUN_TEST(test_frame_streams_blocked_bidi);
   RUN_TEST(test_frame_streams_blocked_uni);
   RUN_TEST(test_frame_retire_connection_id);
-  RUN_TEST(test_frame_unknown_still_rejected);
+  RUN_TEST(test_frame_unknown_is_frame_encoding_error);
+  RUN_TEST(test_frame_unknown_overlong_type);
+  RUN_TEST(test_frame_unknown_type_varint_unreadable);
 }

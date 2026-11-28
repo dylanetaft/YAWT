@@ -764,7 +764,11 @@ void YAWT_q_parse_frame(YAWT_Q_ReadCursor_t *rc, YAWT_Q_Packet_Type_t pkt_type,
       break;
 
     default:
-      rc->err = YAWT_Q_ERR_INVALID_PACKET;
+      // RFC 9000 §12.4: "An endpoint MUST treat the receipt of a frame of
+      // unknown type as a connection error of type FRAME_ENCODING_ERROR."
+      // out->type already holds the offending numeric value, which is what
+      // §19.19 wants reported in the CONNECTION_CLOSE Frame Type field.
+      rc->err = YAWT_Q_ERR_FRAME_ENCODING_ERROR;
       break;
   }
 }

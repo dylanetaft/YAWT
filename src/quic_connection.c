@@ -758,8 +758,14 @@ static int _frame_allowed_in_packet(YAWT_Q_Frame_Type_t frame, YAWT_Q_Packet_Typ
              frame == YAWT_Q_FRAME_CRYPTO || frame == YAWT_Q_FRAME_CONNECTION_CLOSE ||
              frame == YAWT_Q_FRAME_HANDSHAKE_DONE;
     case YAWT_Q_PKT_TYPE_0RTT:
+      // Unreachable in this tree: no early-data keys are ever derived, so 0-RTT
+      // packets are skipped for lack of keys before any frame is parsed. Kept
+      // correct anyway so nothing built on this branch later inherits a rule
+      // §12.4 contradicts.
       // App CONNECTION_CLOSE (0x1d) IS allowed in 0-RTT ("IH01"); honouring a
       // peer's close beats turning it into our own PROTOCOL_VIOLATION.
+      // Table 3 puts RETIRE_CONNECTION_ID at "__01", so it stays allowed here;
+      // Rust restricts it to 1-RTT, which is the wrong reading.
       return frame != YAWT_Q_FRAME_CRYPTO && frame != YAWT_Q_FRAME_CONNECTION_CLOSE &&
              frame != YAWT_Q_FRAME_HANDSHAKE_DONE &&
              frame != YAWT_Q_FRAME_NEW_TOKEN;
@@ -1257,6 +1263,9 @@ static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
         break;
 
       default:
+        // Defensive only: the parser rejects every type it does not know
+        // (§12.4 -> FRAME_ENCODING_ERROR, handled at the loop tail below), and
+        // each type it does accept has an arm above, so nothing reaches here.
         YAWT_LOG(YAWT_LOG_WARN, "Unhandled frame type: 0x%02lx", (uint64_t)frame.type);
         break;
     }
@@ -1268,8 +1277,10 @@ static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
     // YAWT_q_con_rx maps every frame error to PROTOCOL_VIOLATION. Close here with
     // FRAME_ENCODING_ERROR so that later close is a no-op (_is_closing).
     if (frc.err == YAWT_Q_ERR_FRAME_ENCODING_ERROR && !_is_closing(con)) {
-      // Reachable from ACK/ACK_ECN range underflow (§19.3.1) and an empty
-      // NEW_TOKEN (§19.7), so report the frame that actually failed.
+      // Reachable from ACK/ACK_ECN range underflow (§19.3.1), an empty
+      // NEW_TOKEN (§19.7), and any frame type the parser does not know (§12.4),
+      // so report the frame that actually failed. Its numeric type is what
+      // §19.19 wants; 0 means the type varint itself was unreadable.
       _send_connection_close(con, YAWT_Q_ERR_FRAME_ENCODING_ERROR, last_type);
       _record_close(con, YAWT_Q_ERR_FRAME_ENCODING_ERROR, "frame encoding error",
                     sizeof("frame encoding error") - 1,
@@ -1459,7 +1470,12 @@ void YAWT_q_con_rx(uint8_t *data, size_t len, YAWT_Q_Crypto_Cred_t *cred,
     // Parse frames from decrypted payload
     YAWT_Q_FrameHandler_Res_t res = _handle_frames(con, &pkt);
 
-    // RFC 9000 §12.4: PROTOCOL_VIOLATION for invalid frames or empty packets
+    // The frame errors still reaching here all map to PROTOCOL_VIOLATION: a
+    // frame in a packet type where it is not permitted (§12.4 MUST), a packet
+    // with no frames (§12.4 MUST), or a truncated frame body (the spec names no
+    // code for that; it stays a framing error). FRAME_ENCODING_ERROR never
+    // arrives, because _handle_frames closed with it already and
+    // YAWT_q_con_close is a no-op once _is_closing(con).
     if (res.err != YAWT_Q_OK) {
       YAWT_q_con_close(con, YAWT_Q_ERR_PROTOCOL_VIOLATION);
       continue;

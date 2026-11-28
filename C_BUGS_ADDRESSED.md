@@ -6,7 +6,7 @@ Rust-port review (Localserver-dev and Dylan), or from git history of the C
 tree (mostly Dylan, March–July 2026).
 
 **Status as of 2026-11-28.** #1 (`89bf383`, frame types missing from the
-parser), #8 (`8685bd6`), #7 (`a1eed7d`), #14
+parser), #37 (the error code for an unknown frame type), #8 (`8685bd6`), #7 (`a1eed7d`), #14
 (`389ac6d`, retransmit backoff cap), and #13 (`d728f71`, BLOCKED events
 retagged to RX) are fixed in C on `main`. They are local only
 until pushed. The other Rust-port items below are still open in C unless
@@ -68,6 +68,7 @@ API/event mistakes or narrow edge cases.
 | 34 | H3 buffering | Reusing a payload blob across H3 frames was unsafe; later reverted and reworked | Medium | Fixed in C (revert + follow-up buffering patches) | `7723b5d`, `c55f412`, `82363bf` |
 | 35 | WT `src/h3.c` | WT signal was encoded as a raw byte, not a varint | High | Fixed in C | `d33c501` |
 | 36 | WT capsules `src/wt.c` | `CLOSE_SESSION` application error code was parsed as a varint; draft-15 §6 says 32-bit big-endian | High | Fixed in C | `09bfee3` |
+| 37 | QUIC `src/quic.c` | A frame of unknown type closed with `PROTOCOL_VIOLATION`; RFC 9000 §12.4 requires `FRAME_ENCODING_ERROR` | High (MUST) | Fixed in C: `FRAME_ENCODING_ERROR`, reporting the offending frame type (§19.19) | §12.4 review while fixing #1, 2026-11-28 |
 
 Rust-only fuzz bugs found after stream freeing was added (local-stream
 resurrection, `8768142`; a finished HTTP/3 stream treated as a pending
@@ -132,12 +133,10 @@ Two spec corrections came out of reviewing §12.4 / §13.4 for this fix:
   `__01`, so it is legal in 0-RTT, but `rust/src/quic/packet.rs` groups it with
   the 1-RTT-only frames and its comment blames C for allowing it. C's
   permissive 0-RTT list is the correct one here.
-- **Still open:** an unrecognized frame type must close with
-  `FRAME_ENCODING_ERROR` (§12.4 "MUST treat the receipt of a frame of unknown
-  type as a connection error of type FRAME_ENCODING_ERROR"). The parser's
-  `default:` sets `YAWT_Q_ERR_INVALID_PACKET`, which `YAWT_q_con_rx` maps to
-  `PROTOCOL_VIOLATION`. Closing is right — frames carry no length field, so
-  nothing after an unknown one can be located — only the code is wrong.
+- **Fixed separately as #37:** an unrecognized frame type must close with
+  `FRAME_ENCODING_ERROR`, not the `PROTOCOL_VIOLATION` this parser error
+  produced. Closing was always right — frames carry no length field, so nothing
+  after an unknown one can be located — only the code was wrong.
 
 0-RTT is out of scope permanently, which makes the §12.4 0-RTT list
 unreachable: no early-data keys are ever derived, so those packets are skipped
@@ -154,7 +153,8 @@ response to counts we never earned is to disable marking, never to close
 accessible (§13.4.1), and it is not: the examples read with
 `recvfrom(..., 0, ...)` and `YAWT_q_con_rx` takes no per-datagram codepoint.
 
-Tests: `tests/test_frame_parse.c` (11 cases), including ACK_ECN range
+Tests: `tests/test_frame_parse.c`, 11 cases when this landed and 13 now — #37
+split the unknown-frame-type case into three. Coverage includes ACK_ECN range
 underflow, ACK_ECN followed by PING in one packet, and the NEW_TOKEN empty /
 overlong cases.
 
@@ -405,6 +405,63 @@ Rust closes after `retransmit_max`; that was not copied.
 **How it was found.** Design review §6.1 #10; `FLOW_CONTROL.md` §4.4.
 
 **Rust port.** Yes.
+
+#### 37. Unknown frame types closed with the wrong error code
+
+**Symptom.** A peer that sent a type outside the set RFC 9000 defines (plus the
+DATAGRAM frames YAWT supports) — an extension frame, or a corrupted first byte
+of a frame — got a `CONNECTION_CLOSE` carrying `PROTOCOL_VIOLATION` (0x01) with
+Frame Type 0, where RFC 9000 §12.4 requires `FRAME_ENCODING_ERROR` (0x07) naming
+the frame. The connection is terminated either way, so the damage is the number
+itself: peers triage by error code, and a framing disagreement gets logged as a
+protocol-state disagreement.
+
+**Root cause.** `YAWT_q_parse_frame`'s `default:` set
+`YAWT_Q_ERR_INVALID_PACKET` — an internal, non-wire code used for packet-header
+faults — and `YAWT_q_con_rx` maps every frame error to `PROTOCOL_VIOLATION`
+through `YAWT_q_con_close(con, err)`, which always reports Frame Type 0.
+
+**Fix.** The `default:` now sets `YAWT_Q_ERR_FRAME_ENCODING_ERROR`. No new code
+was needed downstream, because #1 had already built the path this reuses:
+`_handle_frames` propagates the parse error, and for
+`YAWT_Q_ERR_FRAME_ENCODING_ERROR` it closes directly with
+`_send_connection_close(con, FRAME_ENCODING_ERROR, last_type)`. `last_type`
+comes from `out->type`, which the parser fills in before the frame body can
+fail, so the close names the offending numeric type as §19.19 asks. The generic
+`YAWT_q_con_close(con, PROTOCOL_VIOLATION)` at the rx site then no-ops on
+`_is_closing(con)`.
+
+Two MUSTs, one line: §12.4 (unknown frame type → `FRAME_ENCODING_ERROR`) and
+§19.19 (report the frame that triggered the error). §19.19's "0 when the frame
+type is unknown" still applies where it belongs — if the type varint itself is
+truncated, `out->type` stays 0 from the memset.
+
+Closing rather than dropping stays correct: frames are not length-delimited, so
+no frame after an unknown one can be located (§19.21). This is the reason #1's
+"the connection closes" symptom description was accurate about the action and
+wrong only about the number.
+
+Not taken: §12.4 also permits (MAY) rejecting a frame type encoded longer than
+necessary as `PROTOCOL_VIOLATION`. `YAWT_q_varint_decode` has no minimality
+check, so a two-byte `0x3f` parses to the value 0x3f and lands here as an
+ordinary unknown type. Tolerance costs nothing.
+
+**Tests.** `tests/test_frame_parse.c`: unknown single-byte type asserts
+`FRAME_ENCODING_ERROR` and `frame.type == 0x3f`; the overlong encoding of the
+same type asserts the same pair; a lone `0x40` (truncated type varint) asserts
+`SHORT_BUFFER` with `frame.type == 0`. The close itself is unreachable from a
+unit test — `_handle_frames` and `_send_connection_close` are `static`, and the
+tree has no include-a-.c pattern — so the code the peer actually receives is
+covered by inspection, not assertion.
+
+**How it was found.** Reviewing §12.4 and §13.4 while fixing #1, 2026-11-28.
+
+**Rust port.** Rust got this right from the start: `Frame::parse` returns
+`QuicError::UnknownFrameType(other)` for any type its codec does not know
+(`rust/src/quic/frame.rs:374`), that variant maps to
+`transport::FRAME_ENCODING_ERROR` (`rust/src/quic/error.rs:117-119`), and its
+doc comment names C's `YAWT_Q_ERR_INVALID_PACKET` as the wrong answer
+(`rust/src/quic/error.rs:31-33`). C was the deviating implementation.
 
 ### HTTP/3
 
