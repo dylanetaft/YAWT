@@ -6,7 +6,8 @@ Rust-port review (Localserver-dev and Dylan), or from git history of the C
 tree (mostly Dylan, March–July 2026).
 
 **Status as of 2026-11-28.** #1 (`89bf383`, frame types missing from the
-parser), #37 (the error code for an unknown frame type), #8 (`8685bd6`), #7 (`a1eed7d`), #14
+parser), #37 (`298e214`, the error code for an unknown frame type), #8
+(`8685bd6`), #7 (`a1eed7d`), #14
 (`389ac6d`, retransmit backoff cap), and #13 (`d728f71`, BLOCKED events
 retagged to RX) are fixed in C on `main`. They are local only
 until pushed. The other Rust-port items below are still open in C unless
@@ -68,7 +69,7 @@ API/event mistakes or narrow edge cases.
 | 34 | H3 buffering | Reusing a payload blob across H3 frames was unsafe; later reverted and reworked | Medium | Fixed in C (revert + follow-up buffering patches) | `7723b5d`, `c55f412`, `82363bf` |
 | 35 | WT `src/h3.c` | WT signal was encoded as a raw byte, not a varint | High | Fixed in C | `d33c501` |
 | 36 | WT capsules `src/wt.c` | `CLOSE_SESSION` application error code was parsed as a varint; draft-15 §6 says 32-bit big-endian | High | Fixed in C | `09bfee3` |
-| 37 | QUIC `src/quic.c` | A frame of unknown type closed with `PROTOCOL_VIOLATION`; RFC 9000 §12.4 requires `FRAME_ENCODING_ERROR` | High (MUST) | Fixed in C: `FRAME_ENCODING_ERROR`, reporting the offending frame type (§19.19) | §12.4 review while fixing #1, 2026-11-28 |
+| 37 | QUIC `src/quic.c` | A frame of unknown type closed with `PROTOCOL_VIOLATION`; RFC 9000 §12.4 requires `FRAME_ENCODING_ERROR` | High (MUST) | Fixed in C: `FRAME_ENCODING_ERROR`, reporting the offending frame type (§19.19) | `298e214` |
 
 Rust-only fuzz bugs found after stream freeing was added (local-stream
 resurrection, `8768142`; a finished HTTP/3 stream treated as a pending
@@ -421,7 +422,7 @@ protocol-state disagreement.
 faults — and `YAWT_q_con_rx` maps every frame error to `PROTOCOL_VIOLATION`
 through `YAWT_q_con_close(con, err)`, which always reports Frame Type 0.
 
-**Fix.** The `default:` now sets `YAWT_Q_ERR_FRAME_ENCODING_ERROR`. No new code
+**Fix** (`298e214`). The `default:` now sets `YAWT_Q_ERR_FRAME_ENCODING_ERROR`. No new code
 was needed downstream, because #1 had already built the path this reuses:
 `_handle_frames` propagates the parse error, and for
 `YAWT_Q_ERR_FRAME_ENCODING_ERROR` it closes directly with
