@@ -865,6 +865,12 @@ message.
   default so standard HTTP/3 servers are not sent WT TPs. That is a
   compatibility precaution, not clearly a defect fix.
 
+- **`e30c5aa` (“udp performance - pn windowing dupe check”, 2026-07-05)** wired
+  `tests/test_pn_window.c` into `tests/CMakeLists.txt` and `test_main.c` but
+  never added the file itself, so a fresh clone could not build `yawt_tests`
+  until 2026-11-28. Repo hygiene, not a runtime bug: the eight cases exist only
+  as untracked files, and all eight pass against the current window code.
+
 - **Layering leaks** in the design review (ALPN hard-coded to `"h3"`,
   `security.h` holding H3/WT policy, `con_free` knowing about H3/WT slots,
   GnuTLS types leaking through headers) are design issues, not runtime
