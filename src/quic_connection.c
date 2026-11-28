@@ -346,7 +346,7 @@ YAWT_Q_Context_t *YAWT_q_con_connect(YAWT_Q_Con_Create_Info_t *info, double now)
 static YAWT_Q_MaintenanceConfig_t _maint_cfg = {
   .retransmit_initial = 0.5,
   .retransmit_backoff = 1.5,
-  .retransmit_max = 10,
+  .retransmit_max_wait = 4.0,
   .min_maint_interval = 0.25,
 };
 
@@ -1783,22 +1783,22 @@ static void _maint_ping(YAWT_Q_Context_t *con, double idle_sec, double now) {
 }
 
 // Mark timed-out sent frames for retransmit on a single connection.
+// Backoff grows from retransmit_initial and caps at retransmit_max_wait.
+// Retransmits do not stop: a late ACK can still retire the frame. A peer that
+// has gone silent is reaped by the idle timeout, not by a retry count.
 static void _maint_retransmit(YAWT_Q_Context_t *con, double now) {
   ANB_SlabIter_t iter = {0};
   size_t item_size;
   uint8_t *item;
-
 
   while ((item = ANB_slab_peek_item_iter(con->tx_buffer, &iter, &item_size)) != NULL) {
     if (item_size < sizeof(YAWT_Q_WireFrame_t)) continue;
     YAWT_Q_WireFrame_t *f = (YAWT_Q_WireFrame_t *)item;
     if (f->last_sent == 0) continue; //only consider frames that have been sent at least once
 
-   
-
-   // RFC 9001 §4.9.2: After handshake completion, endpoints discard Handshake keys.
-   // Any unacknowledged Handshake-level frames can never be ACKed, so purge them
-   // to prevent infinite retransmit loops.
+    // RFC 9001 §4.9.2: After handshake completion, endpoints discard Handshake keys.
+    // Any unacknowledged Handshake-level frames can never be ACKed, so purge them
+    // to prevent infinite retransmit loops.
     if (f->level == YAWT_Q_LEVEL_HANDSHAKE && (con->state & YAWT_Q_STATE_ADDR_VALIDATED) != 0)
     {
       ANB_slab_pop_item(con->tx_buffer, &iter);
@@ -1807,14 +1807,14 @@ static void _maint_retransmit(YAWT_Q_Context_t *con, double now) {
       continue;
     }
 
-    if (f->retransmit_count >= _maint_cfg.retransmit_max) {
-      // TODO: give up — close connection
-      continue;
-    }
-
     double timeout = _maint_cfg.retransmit_initial;
+    double cap = _maint_cfg.retransmit_max_wait;
     for (uint32_t i = 0; i < f->retransmit_count; i++) {
       timeout *= _maint_cfg.retransmit_backoff;
+      if (cap > 0.0 && timeout >= cap) {
+        timeout = cap;
+        break;
+      }
     }
 
     if (now - f->last_sent > timeout) {

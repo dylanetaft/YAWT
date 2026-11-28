@@ -1,0 +1,781 @@
+# YAWT C bugs found and addressed
+
+This note is for Dylan's review. It lists C-library bugs in YAWT
+(`~/projects/YAWT`) that we have evidence for: either from the Nov 2026
+Rust-port review (Localserver-dev and Dylan), or from git history of the C
+tree (mostly Dylan, March–July 2026).
+
+**Status as of 2026-11-28.** #8 (`8685bd6`), #7 (`a1eed7d`), and #14
+(retransmit backoff cap) are fixed in C on `main`. They are local only
+until pushed. The other Rust-port items below are still open in C unless
+this note says otherwise. Many of those were fixed only in the Rust port
+(`~/projects/YAWT/rust`).
+
+Sources: conversation notes from Nov 20–27, 2026; `docs/rust-port/quic-layer-design.md`
+(Nov 20); `rust/FLOW_CONTROL.md` (Nov 22); `grok_findings.md` (June 26);
+`git log` / `git show` on `src/`, `include/`, `tests/`, and `examples/`.
+Only items with that evidence are listed. Uncertain items are marked
+**unverified**. Missing features (congestion control, Retry, key update,
+connection migration, QPACK dynamic table, ACK ranges) are documented
+limits, not bugs, and are left out.
+
+Severity is a review judgment, not a formal rating: **high** means crash,
+interop failure, or a security/RFC MUST; **medium** means stalled
+connections, incorrect accounting, or a hostile-peer gap; **low** means
+API/event mistakes or narrow edge cases.
+
+---
+
+## Summary
+
+| # | Area / file | Bug | Severity | Status | Commit or reference |
+|---|-------------|-----|----------|--------|---------------------|
+| 1 | QUIC `src/quic.c` | `YAWT_q_parse_frame` has no cases for ACK_ECN, NEW_TOKEN, STREAMS_BLOCKED, or RETIRE_CONNECTION_ID | High | Fixed only in Rust; still in C | Phase 1 review, 2026-11-21 (t10s2) |
+| 2 | QUIC `src/quic_connection.c` | Stream metadata is never freed; `MAX_STREAMS` is never sent; no RX `STREAM_LIMIT_ERROR` | High | Fixed only in Rust (Phase 2); still in C | Design §6.1 #5; t13s1 |
+| 3 | QUIC `_drain_tx` | Send gate holds *all* STREAM frames once total queued bytes exceed the window | Medium | Fixed only in Rust (Phase 2); still in C | Design §6.1 #6; t13s1; `FLOW_CONTROL.md` §4.4 |
+| 4 | QUIC stats | `tx_count_bytes` / `rx_count_bytes` serve both flow control and anti-amplification, and are reset at handshake completion | Medium | Fixed only in Rust; still in C | Design §6.1 #7; `FLOW_CONTROL.md` §4.4 |
+| 5 | QUIC `_drain_tx` | Anti-amplification is log-only (“TEMPORARILY DISABLED”) | High | Fixed only in Rust (Phase 2); still in C | Design §6.1 #8; t13s1; `quic_connection.c:1397` |
+| 6 | TLS `src/crypt.c` | ChaCha20-Poly1305 header protection uses AES-128 | High | Fixed only in Rust (Phase 3, ring/rustls); still in C | Design §3.3 / §6.1 #9; t33s2; `_hp_cipher_for_aead` |
+| 7 | QUIC `_pn_is_acked` | `largest_ack - first_ack_range` can underflow | Medium | Fixed in C | `a1eed7d` |
+| 8 | QUIC `YAWT_q_con_rx` | `YAWT_q_con_create()` result is used before the NULL check | High | Fixed in C | `8685bd6` |
+| 9 | QUIC `YAWT_q_cid_set` | CIDs longer than 20 bytes are truncated instead of rejected | Low | Reported only; still in C | Design §6.1 #13; `include/quic_types.h:60` |
+| 10 | QUIC transport params | Peer `initial_source_connection_id` / `original_destination_connection_id` and ranges are not validated (RFC 9000 §7.3) | Medium | Reported only; still in C | Design §6.1 #12 |
+| 11 | QUIC flow control | Receive window grows from `rx_highest`, not delivered `rx_next`, so loss can fill the reorder cap and close an honest peer with `PROTOCOL_VIOLATION` | High | Fixed only in Rust (`d138db0`); still in C | `FLOW_CONTROL.md`; t44s2–t50s0 |
+| 12 | QUIC flow control | Auto-raise runs before the hard limit check, so an overshoot can be forgiven | Medium | Fixed only in Rust; still in C | `FLOW_CONTROL.md` §4.4; t48s1 |
+| 13 | QUIC events | `DATA_BLOCKED` / `STREAM_DATA_BLOCKED` are reported as the TX side with the send counters | Low | Fixed only in Rust; still in C | `FLOW_CONTROL.md` §4.4; t48s1 |
+| 14 | QUIC `_maint_retransmit` | Hitting `retransmit_max` stopped retries and left the connection open | Medium | Fixed in C: backoff caps at 4s and retries continue; idle timeout reaps a silent peer. Not Rust's close. | Design §6.1 #10; `FLOW_CONTROL.md` §4.4 |
+| 15 | H3 client / QPACK | `h3_client` against rfc-editor died mid-download with `PROTOCOL_VIOLATION` (framing / QPACK) | High | C later had related fixes; whether the live failure is gone in C is **unverified**. Rust client succeeded 2026-11-25 | `grok_findings.md`; t60s1, t61s2; see also #31–#36 |
+| 16 | QUIC PN / RFC 9000 §12.3 | Packet number 0 was discarded as a duplicate; later, only a high-water mark was kept so reordered PNs were dropped | High | Fixed in C | `eb73b0c`, `4de14ff`, `e30c5aa` |
+| 17 | QUIC frames | PING was not allowed in Initial or Handshake packets | Medium | Fixed in C | `ba50161` |
+| 18 | QUIC flow control | Initial per-stream limits mixed up local vs remote / bidi vs uni | Medium | Fixed in C | `852a4dd`, `0f43c7e` |
+| 19 | QUIC flow control | Credit was not consistently metered by highest offset (retransmits could be counted again) | Medium | Fixed in C | `b78690e`, `71572dc` |
+| 20 | QUIC STREAM reassembly | Overlapping / repacketized STREAM frames were not trimmed to the delivery cursor | Medium | Fixed in C | `120ded4` |
+| 21 | TLS/QUIC CRYPTO | Out-of-order CRYPTO frames were not buffered, then drain missed fragments earlier in the queue | High | Fixed in C | `43dbfa4`, `2ff7039` |
+| 22 | QUIC / TLS PN | AEAD nonce used the truncated packet number instead of the reconstructed full PN | High | Fixed in C | `54cebde` |
+| 23 | QUIC handshake | Handshake-level frames kept retransmitting after those keys were discarded | Medium | Fixed in C | `852a4dd` |
+| 24 | QUIC / H3 | `encode_frame_stream` failed on a header-only uni-stream (stream-type prefix consumed the whole chunk) | Medium | Fixed in C | `0d92e08` |
+| 25 | QUIC ACKs | ACK `first_ack_range` claimed the whole prefix `0..largest_ack`, over-acking gaps | High | Fixed in C (now acks only `largest_ack`; still no multi-range ACKs) | `0f42968` |
+| 26 | TLS `src/crypt.c` | TLS 1.3 middlebox compatibility mode was not disabled (RFC 9001 §8.4) | High | Fixed in C | `6eb00ce` |
+| 27 | TLS transport params | `disable_active_migration` and ClientHello vs EncryptedExtensions direction were wrong | Medium | Fixed in C | `caac716` |
+| 28 | TLS handshake | GnuTLS client handshake / transport-parameter encoding issue found while bringing the client up | Medium | Fixed in C | `2d81deb` |
+| 29 | QUIC padding | Initial packet length / PADDING handling disagreed with peers that set a shorter length | Medium | Fixed in C | `d0761f3` |
+| 30 | QUIC streams / PN | Missing RFC 9000 §4.5 final-size checks; packet numbers were not 64-bit; no close at 2^62−1 | Medium | Fixed in C | `2d91166` |
+| 31 | H3 QPACK `src/qpack.c` | Prefix-integer / static-table bit packing on encode was wrong | High | Fixed in C | `40af3bf` |
+| 32 | H3 headers | Field names were not forced lowercase on the wire (RFC 9114 §4.1.2 / §4.2) | Medium | Fixed in C | `b16eb2e` |
+| 33 | H3 / QUIC stream IDs | H3 hardcoded control/QPACK stream IDs and `YAWT_q_con_next_stream_id` could disagree | Medium | Fixed in C | `09bfee3` |
+| 34 | H3 buffering | Reusing a payload blob across H3 frames was unsafe; later reverted and reworked | Medium | Fixed in C (revert + follow-up buffering patches) | `7723b5d`, `c55f412`, `82363bf` |
+| 35 | WT `src/h3.c` | WT signal was encoded as a raw byte, not a varint | High | Fixed in C | `d33c501` |
+| 36 | WT capsules `src/wt.c` | `CLOSE_SESSION` application error code was parsed as a varint; draft-15 §6 says 32-bit big-endian | High | Fixed in C | `09bfee3` |
+
+Rust-only fuzz bugs found after stream freeing was added (local-stream
+resurrection, `8768142`; a finished HTTP/3 stream treated as a pending
+WebTransport session, `6c9f02d`) are **not** listed above. C never frees
+stream metadata, so the first cannot occur there. The second was not
+confirmed in C.
+
+---
+
+## A. Found during the Rust port (November 2026)
+
+These came out of the C review in `quic-layer-design.md`, Phase 1–3 work,
+and the bulk-throughput / flow-control discussion. They were fixed in Rust
+when they fell inside a port phase, or written up and left for later. **None
+of them were patched in C.**
+
+### QUIC
+
+#### 1. Parser drops several legal frame types
+
+**Symptom.** A packet that contains `ACK_ECN` (0x03), `NEW_TOKEN` (0x07),
+`STREAMS_BLOCKED` (0x16 / 0x17), or `RETIRE_CONNECTION_ID` (0x19) is rejected
+as invalid and the rest of the packet is dropped. `ACK_ECN` is the one most
+likely to break interop with real clients.
+
+**Root cause.** `YAWT_q_parse_frame` in `src/quic.c` defines those types in
+`include/quic_types.h` but the parse `switch` has no cases for them. They
+fall into `default:` and set `YAWT_Q_ERR_INVALID_PACKET`. Confirmed still
+present (the switch ends at `STREAM_DATA_BLOCKED`, then `default`).
+
+**Fix.** Rust's frame parser handles all 22 types and applies some stricter
+RFC checks that C skips. Not changed in C.
+
+**How it was found.** Phase 1 review / corpus work, 2026-11-21.
+
+**Rust port.** Yes, from the start of the wire codec.
+
+#### 2. Streams are never reclaimed; MAX_STREAMS is never sent
+
+**Symptom.** With the default `max_streams_bidi/uni = 16`, a long-lived
+connection can stop opening streams after 16 of each type. On the receive
+side a peer can create unbounded stream state (every lookup is also a linear
+scan).
+
+**Root cause.** `stream_userdata` entries are only destroyed when the whole
+connection is freed. There is no enqueue of `MAX_STREAMS`.
+`_stream_count_by_type` counts every stream ever opened and is used on the
+send path; the receive path does not raise `STREAM_LIMIT_ERROR`.
+
+**Fix.** Rust frees finished streams, sends `MAX_STREAMS`, and rejects
+peer-opened streams past the limit. Each case has a test (Phase 2, t13s1).
+Not changed in C.
+
+**How it was found.** Design review §6.1 #5, 2026-11-20.
+
+**Rust port.** Yes.
+
+#### 3. Send-side flow-control stall
+
+**Symptom.** If the app enqueues more than one window of data, no STREAM
+frames for that stream (or, at the connection level, no STREAM frames at
+all) go out until the peer happens to raise the limit.
+
+**Root cause.** `_drain_tx` gates on total bytes **queued**
+(`tx_next_offset` / `tx_count_bytes`) rather than on each frame's end
+offset. Frames that would fit inside the window are held back with the rest.
+
+**Fix.** Rust checks each frame against `tx_max` and `fc_tx_sent` when
+building a packet (Phase 2). Not changed in C.
+
+**How it was found.** Design review §6.1 #6; later confirmed in
+`FLOW_CONTROL.md` §4.4.
+
+**Rust port.** Yes.
+
+#### 4. Flow-control and anti-amplification share counters
+
+**Symptom.** Connection flow-control counters are reset to 0 when address
+validation completes, because the same fields are used as wire-byte counts
+for anti-amplification.
+
+**Root cause.** `tx_count_bytes` / `rx_count_bytes` do both jobs
+(design §6.1 #7; `FLOW_CONTROL.md` §4.4).
+
+**Fix.** Rust keeps separate `amp_*` and `fc_*` counters. Not changed in C.
+
+**How it was found.** Design review.
+
+**Rust port.** Yes.
+
+#### 5. Anti-amplification is disabled
+
+**Symptom.** A YAWT server can send more than three times the bytes it has
+received before the client's address is validated (RFC 9000 §8.1).
+
+**Root cause.** In `_drain_tx` the check is explicitly log-only:
+
+```c
+// TEMPORARILY DISABLED: log-only for debugging handshake issues
+```
+
+(`src/quic_connection.c:1397`, still present.)
+
+**Fix.** Rust turned the limit back on in Phase 2 (t13s1). Not changed in C.
+
+**How it was found.** Design review §6.1 #8.
+
+**Rust port.** Yes.
+
+#### 6. ChaCha20 header protection is wrong
+
+**Symptom.** If a peer negotiates `TLS_CHACHA20_POLY1305_SHA256` (common on
+ARM clients without AES), header protection is computed with AES-128 and the
+connection fails.
+
+**Root cause.** `_hp_cipher_for_aead` in `src/crypt.c` maps AES-256-GCM to
+AES-256-CBC and **everything else**, including ChaCha20, to AES-128-CBC.
+GnuTLS `NORMAL` priority can still negotiate ChaCha20.
+
+**Fix.** Rust Phase 3 (`aaa21a0`) uses ring for header protection and picks
+AES or ChaCha20 from the negotiated suite. RFC 9001 Appendix A vectors
+pass, including the ChaCha20 short-header case. Not changed in C.
+
+**How it was found.** Design review §3.3 / §6.1 #9, 2026-11-20.
+
+**Rust port.** Yes (via rustls + ring, not a GnuTLS patch).
+
+#### 7. ACK-range underflow
+
+**Symptom.** A malformed ACK with `first_ack_range > largest_ack` makes
+`_pn_is_acked` compute `hi - first_ack_range` with wraparound, so the wrong
+packet numbers can look acked.
+
+**Root cause.** `src/quic_connection.c:79-81` has no underflow check.
+RFC 9000 says this should be `FRAME_ENCODING_ERROR`.
+
+**Fix.** C rejects a computed packet number below zero as
+`YAWT_Q_ERR_FRAME_ENCODING_ERROR` in the parser and again before retiring
+sent frames (`a1eed7d`). A range that lands on packet 0 stays valid.
+
+**How it was found.** Design review §6.1 #13.
+
+**Rust port.** Yes.
+
+#### 8. NULL dereference on failed connection create
+
+**Symptom.** If allocation fails while accepting a new connection, the
+server can crash.
+
+**Root cause.** In `YAWT_q_con_rx`, `con = YAWT_q_con_create(&info)` is
+followed by `con->version = pkt.version` (and a `printf`) **before** any
+NULL check (`src/quic_connection.c:1239-1242`). The client path
+(`YAWT_q_con_connect`) does check.
+
+**Fix.** C null-checks `YAWT_q_con_create` in `YAWT_q_con_rx` before use
+(`8685bd6`).
+
+**How it was found.** Design review §6.1 #13.
+
+**Rust port.** Yes.
+
+#### 9. Over-long CIDs are truncated
+
+**Symptom.** A Connection ID longer than 20 bytes is silently shortened
+instead of rejected.
+
+**Root cause.** `YAWT_q_cid_set` in `include/quic_types.h:60` logs an error
+and truncates to 20.
+
+**Fix.** Reported only. Not changed in C. Rust uses a `Cid` type that
+rejects illegal lengths.
+
+**How it was found.** Design review §6.1 #13.
+
+**Rust port.** Yes (stricter API).
+
+#### 10. Transport-parameter validation is missing
+
+**Symptom.** Peer transport parameters are not checked against the CIDs in
+the packets (RFC 9000 §7.3). Duplicates and out-of-range values are also not
+rejected.
+
+**Root cause.** Design review §6.1 #12. This write-up did not re-audit every
+decode path in `crypt.c`; the finding stands as reported.
+
+**Fix.** Reported only in C. Rust added some encoding checks later
+(`5b51fb2`, and the unwrap audit around `TransportParams::encode`); full
+§7.3 validation should not be assumed complete.
+
+**How it was found.** Design review.
+
+**Rust port.** Partial; do not treat as a complete C fix.
+
+#### 11. Window grows from `rx_highest`, not delivered data
+
+**Symptom.** After a single lost packet at high speed, out-of-order data
+pushes `rx_highest` up, the 75% auto-increase keeps doubling `MAX_DATA` /
+`MAX_STREAM_DATA`, the sender never pauses, the 4 MiB reorder cap is hit in
+tens of milliseconds, and the connection is closed with
+`PROTOCOL_VIOLATION` — long before the 500 ms retransmit timer. The peer
+did nothing wrong; it stayed inside the advertised credit.
+
+**Root cause.** Both C and Rust (at the time) grew the window from
+`rx_highest_offset` / `rx_highest`, and replied to BLOCKED by doubling the
+peer-reported value, with no cap at “delivered + reorder buffer.” C's own
+comment at the cap (`quic_connection.c` around the STREAM handler) assumes
+“legitimate QUIC implementations deliver in-order,” which is false under
+loss or reordering. C's cap is actually tighter than Rust's was, because it
+counts slab slots, not payload bytes, so C dies even sooner in the same
+scenario. `FLOW_CONTROL.md` §4 documents this as inherited from C, not
+introduced by the port.
+
+**Fix.** Rust commit `d138db0`: credit grows from delivered `rx_next`, and
+advertised credit cannot exceed the connection-wide reorder buffer (defaults
+later set to 16 MiB connection / 8 MiB per-stream). BLOCKED replies use the
+same cap. **Not changed in C.**
+
+**How it was found.** Bulk-throughput tests on 2026-11-21 (t44s2), then
+compared with C (t48s1). Written up in `rust/FLOW_CONTROL.md`.
+
+**Rust port.** Yes (`d138db0`).
+
+#### 12. Hard-limit check runs after auto-raise
+
+**Symptom.** A peer that sends past the advertised limit can have the limit
+doubled first, then pass the hard check.
+
+**Root cause.** In C, `_preemptive_fc_*` (which may double the limit) runs
+before the hard `FLOW_CONTROL_ERROR` checks (`quic_connection.c` STREAM
+handler, around 904 then 912).
+
+**Fix.** Rust does the hard checks first, then growth. Not changed in C.
+
+**How it was found.** C vs Rust comparison in `FLOW_CONTROL.md` §4.4 / t48s1.
+
+**Rust port.** Yes.
+
+#### 13. BLOCKED events report the wrong side
+
+**Symptom.** When the peer sends `DATA_BLOCKED` or `STREAM_DATA_BLOCKED`
+(about *our receive* limit), the C event is tagged `YAWT_Q_FC_CONN_TX` /
+`YAWT_Q_FC_STREAM_TX` with `tx_count_bytes` / `tx_next_offset`.
+
+**Root cause.** Event-side mixup in the BLOCKED handlers
+(`quic_connection.c` around 1106–1150).
+
+**Fix.** Rust reports `ConnRx` / `StreamRx` with the receive counters. Not
+changed in C.
+
+**How it was found.** `FLOW_CONTROL.md` §4.4 / t48s1.
+
+**Rust port.** Yes.
+
+#### 14. Retransmit give-up does not close the connection
+
+**Symptom.** After `retransmit_max` retries, frames were left in the queue
+and never sent again. A count-based close would also drop a late ACK.
+
+**Root cause.** `_maint_retransmit` stopped at `retransmit_max` with a
+`TODO: give up — close connection`.
+
+**Fix.** C does not close. Backoff still grows from 0.5s × 1.5, then caps
+at `retransmit_max_wait` (4s). Retransmits continue, so a late ACK can
+recover the frame. A peer that stays silent is reaped by the idle timeout.
+Rust closes after `retransmit_max`; that was not copied.
+
+**How it was found.** Design review §6.1 #10; `FLOW_CONTROL.md` §4.4.
+
+**Rust port.** Yes.
+
+### HTTP/3
+
+#### 15. C `h3_client` vs rfc-editor: mid-download PROTOCOL_VIOLATION
+
+**Symptom.** In June 2026, `./install/bin/examples/h3_client` fetching
+`https://www.rfc-editor.org/rfc/rfc9114.txt` was closed by the peer with
+QUIC `CONNECTION_CLOSE` error 0x0a (`PROTOCOL_VIOLATION`) after a partial
+body. Logs showed `QPACK decode failed` (`DYNAMIC_TABLE_UNSUPPORTED` or
+`MALFORMED`), no `EVT_HEADERS`, and H3 framing that treated body bytes as
+frame types.
+
+**Root cause.** `grok_findings.md` (2026-06-26) ranked several causes: H3
+frame reassembly / cursor desync on bidi stream 0; QPACK capacity advertised
+as 0 while some servers still emit dynamic references; silent decode
+failure with no RESET or H3 error; possible QUIC ACK / flow-control
+contributors. This was a diagnosis, not a single proven line.
+
+**Fix.** In the following two weeks the C tree got QPACK encode fixes
+(`40af3bf`), H3 buffering rework (`c55f412`, `82363bf`, `7723b5d`),
+header-only uni-stream handling (`0d92e08`), lowercase field names
+(`b16eb2e`), and the stream-ID allocator (`09bfee3`). **Whether a current
+C `h3_client` completes the rfc-editor fetch is unverified** — it was not
+re-run for this write-up. On 2026-11-25 the Rust client downloaded the
+full 155,206-byte rfc9114.txt with status 200 and no
+`PROTOCOL_VIOLATION` (t61s2; test in `rust/tests/h3_rfc_editor.rs`,
+commit `039ef7c`).
+
+**How it was found.** Live `h3_client` run; written up in `grok_findings.md`.
+
+**Rust port.** The Rust client does not reproduce the failure. That does
+not by itself prove the C client is fixed.
+
+### TLS
+
+See #6, and the earlier C handshake fixes in section B (#21, #26–#28).
+
+---
+
+## B. Earlier C fixes from git (March–July 2026)
+
+These are C-code bug fixes with a clear commit message and a matching diff.
+Author on these commits is Dylan. Descriptions below are from the diffs,
+not from a re-run of the old failures. Commit dates are America/New_York
+(the commits themselves use UTC-4 in this period).
+
+### QUIC
+
+#### 16. Packet number 0 discarded; reordered PNs dropped (RFC 9000 §12.3)
+
+**Symptom.** The first packet in a space (PN 0) could be treated as already
+seen. Independently, a high-water-only “largest PN” check discarded any
+packet below the highest seen, so a reordered packet was dropped and had to
+be resent.
+
+**Root cause / fix.** `eb73b0c` (2026-06-18) added the §12.3 discard rule
+against a high-water mark. `4de14ff` the same day renamed the counters to
+`next_pkt_num_*` and compared `full_pn < next`, so PN 0 is accepted
+(`largest_pn = next - 1` for reconstruction). `e30c5aa` (2026-07-05) added
+a 128-PN sliding bitmap so a reordered PN inside the window is accepted
+once, while duplicates and PNs below the window are dropped.
+
+**How it was found.** RFC 9000 §12.3 review; later a performance /
+duplicate-check change. There is also an untracked plan at
+`.opencode/plans/fix-pn0-duplicate-discard.md`.
+
+**Rust port.** Rust has `PnWindow` and Appendix A reconstruction from Phase 1.
+
+#### 17. PING forbidden in Initial and Handshake
+
+**Symptom.** A PING in an Initial or Handshake packet would be treated as
+not allowed, even though RFC 9000 permits it (and a probe PING is useful
+when a client is blocked on anti-amplification).
+
+**Root cause / fix.** `ba50161` (2026-06-19) added `YAWT_Q_FRAME_PING` to
+the allowed-frame lists for Initial and Handshake in
+`_frame_allowed_in_packet`.
+
+**How it was found.** Git; message is only “bugfix”. The diff is unambiguous.
+
+**Rust port.** Yes (PING is allowed in those packet types).
+
+#### 18. Flow-control initial-limit mixup
+
+**Symptom.** Newly opened streams could get the wrong `rx_max_data` /
+`tx_max` (local vs remote, bidi vs uni).
+
+**Root cause / fix.** `0f43c7e` (2026-06-20) added hard RFC 9000 §4.1
+enforcement and transport error codes. `852a4dd` (2026-06-23) set initial
+limits from stream type and role, with a comment citing RFC 9000 §18.2
+(`bidi_local` vs `bidi_remote`).
+
+**How it was found.** Git (“flow control mixup fix”, “fixed flow control”).
+
+**Rust port.** Rust uses the same local/remote, bidi/uni mapping.
+
+#### 19. Retransmits counted again for flow-control credit
+
+**Symptom.** If a STREAM frame was retransmitted or overlapped, receive
+or send counters could move as if new bytes had been sent.
+
+**Root cause / fix.** `71572dc` (2026-07-05) and `b78690e` (2026-07-06)
+switched metering to highest offset (`rx_highest_offset` / `tx_next_offset`)
+so each offset is counted once, matching RFC 9000 §4.1 / §4.5. Commit
+message: “FC is based off offset maxes not redelivery of bytes if an ACK
+is missed.”
+
+This is the *correct* RFC metering. It is separate from bug #11, which is
+about growing the *advertised window* from that highest offset instead of
+from delivered data.
+
+**How it was found.** Git / RFC work.
+
+**Rust port.** Rust meters the same way (and later fixed #11 on top).
+
+#### 20. Overlapping STREAM frames not trimmed
+
+**Symptom.** A retransmit that is cut at different offsets can straddle
+`rx_next_offset`. Without trimming, the already-delivered prefix could be
+delivered again or the in-order fast path would miss the new suffix.
+
+**Root cause / fix.** `120ded4` (2026-07-05, “handle reordering of stream
+offsets, they can be repackaged with overlap”). Receive and
+`_drain_stream_rx` now skip a fully delivered range and trim a straddle
+so delivery starts at `rx_next_offset`.
+
+Out-of-order overlapping chunks can still occupy more than one slab slot
+until they drain (C counts slots, not unique payload bytes). That is a
+tighter cap, not the Rust “count unique buffered bytes once” fix in
+`f938992`.
+
+**How it was found.** Git.
+
+**Rust port.** Delivery trimming was ported; unique-byte insertion in the
+reorder map was added later (`f938992`) after a Rust-only accounting gap
+was found. YAWT itself does not repacketize at different offsets.
+
+#### 21. Out-of-order CRYPTO frames
+
+**Symptom.** Handshake bytes that arrived in the wrong order were not
+reassembled, so the TLS handshake could fail. A later drain that only walked
+the FIFO once could still miss a fragment that had just become contiguous
+earlier in the queue.
+
+**Root cause / fix.** `43dbfa4` (2026-07-01) started buffering CRYPTO frames
+for out-of-order processing. `2ff7039` (2026-07-03) re-scans the buffer until
+a pass makes no progress, and silently ignores CRYPTO at a level whose keys
+are already retired (RFC 9000 §12.4).
+
+**How it was found.** Git (“crypto fix for out of order frames”).
+
+**Rust port.** Rust reassembles CRYPTO frames as well.
+
+#### 22. AEAD nonce used the truncated packet number
+
+**Symptom.** Header protection has to be removed before the full PN is
+known. If decryption uses the truncated on-wire PN in the nonce, AEAD fails
+or (worse) is computed wrongly.
+
+**Root cause / fix.** `54cebde` (2026-07-05, “fix pn”). After unmasking, the
+code re-reads the PN length, reconstructs the full packet number (RFC 9000
+Appendix A), and only then builds the AEAD nonce.
+
+**How it was found.** Git.
+
+**Rust port.** Yes; RFC 9001 Appendix A test vectors are part of Phase 3.
+
+#### 23. Handshake frames retransmitted after keys are dropped
+
+**Symptom.** After the handshake completes, Handshake keys are discarded
+(RFC 9001 §4.9.2). Unacked Handshake frames can never be acknowledged, so
+they would retransmit until the retry cap.
+
+**Root cause / fix.** `852a4dd` (2026-06-23) also purges Handshake-level
+frames once the address is validated / the handshake is done.
+
+**How it was found.** Same “flow control mixup” commit; the CRYPTO/Handshake
+purge is in that diff.
+
+**Rust port.** Rust drops Handshake frames after the keys are discarded.
+
+#### 24. Header-only uni-stream encode failed
+
+**Symptom.** Opening an H3 uni stream that is only the stream-type varint
+(no payload yet) could fail inside `encode_frame_stream`.
+
+**Root cause / fix.** `0d92e08` (2026-06-26, “encode_frame_stream and
+header-only uniframe bugfix”). After the stream-type prefix is consumed, a
+zero-length remaining chunk is now treated as success.
+
+**How it was found.** Git.
+
+**Rust port.** Uni-stream opens in Rust allow a type-only first write.
+
+#### 25. ACK claimed every packet from 0 through largest
+
+**Symptom.** With `range_count = 0` and `first_ack_range = largest_ack`, an
+ACK says “I have received every PN from 0 through largest.” If anything in
+that range was lost, the sender will never retransmit it.
+
+**Root cause / fix.** `0f42968` (2026-06-26, “fix ack handling, better debug
+logging”) sets `first_ack_range = 0`, so the ACK covers only `largest_ack`.
+The stack still does not send multi-range ACKs. That is a known limit, but
+it no longer over-acks holes.
+
+**How it was found.** Git; also discussed in `grok_findings.md` the same day
+(that note may describe the pre-fix behavior).
+
+**Rust port.** Early Rust also sent simple single-PN ACKs; richer ranges
+were left out on purpose to match C.
+
+#### 29. Initial padding / length
+
+**Symptom.** Some peers set the Initial length shorter than YAWT expected,
+or PADDING was not treated as a normal frame, so parsing or TX packing
+failed.
+
+**Root cause / fix.** `d0761f3` (2026-06-22, “padding handling”). Comments in
+the diff note that some implementations set Initial length shorter, and that
+PADDING belongs in packets.
+
+**How it was found.** Git / interop.
+
+**Rust port.** Rust parses and emits PADDING.
+
+#### 30. Final size, 64-bit packet numbers, PN exhaustion
+
+**Symptom.** FIN / `RESET_STREAM` final-size was not checked (RFC 9000
+§4.5). Packet numbers were not consistently 64-bit. Sending a PN of 2^62−1
+must close the connection without another packet (RFC 9000 §12.3).
+
+**Root cause / fix.** `2d91166` (2026-06-20, “fin checking, pn upgrade to
+64 bit”) added `rx_final_size`, final-size checks on STREAM (a RESET
+validation TODO was left in a comment), 64-bit PNs, and a close when the
+send PN would overflow. That overflow close is still in C
+(`quic_connection.c:1465`).
+
+**How it was found.** Git / RFC work.
+
+**Rust port.** Yes.
+
+### HTTP/3 and QPACK
+
+#### 31. QPACK encode bit packing
+
+**Symptom.** Encoded field lines could be malformed (wrong prefix-integer
+packing or static-table bits), so a peer would fail QPACK decode.
+
+**Root cause / fix.** `40af3bf` (2026-07-02, “qpack fix”) reworked
+`src/qpack.c` encode paths (indexed lines, literal with name reference,
+literal name) and how `encode_prefix_int` fills the prefix bits.
+
+**How it was found.** Git; likely related to the rfc-editor / QPACK work
+around the same time (#15).
+
+**Rust port.** Rust has its own static-only QPACK encoder/decoder with
+tests and an `h3_codecs` fuzz target.
+
+#### 32. Header field names not lowercased
+
+**Symptom.** Mixed-case field names on the wire violate RFC 9114 §4.1.2 /
+§4.2 and can be rejected.
+
+**Root cause / fix.** `b16eb2e` (2026-07-02, “fixes from opus”) — a
+two-line change in `src/h3.c` to lowercase field names. “Opus” here is the
+review source named in the commit message.
+
+**How it was found.** Review, then that commit.
+
+**Rust port.** Rust lowercases (or only emits lowercase) header names.
+
+#### 33. H3 stream IDs vs `next_stream_id`
+
+**Symptom.** H3 opened the control and QPACK uni streams with hardcoded IDs
+(client 2/6/10, server 3/7/11), while `YAWT_q_con_next_stream_id` scanned
+live metadata. The two could get out of step; `h3_client` also used
+`stream_id = 0` for the request instead of the allocator.
+
+**Root cause / fix.** `09bfee3` (2026-07-08, “bugfixes”) added monotonic
+`next_local_stream_id_bidi/uni` counters, advanced them from
+`_stream_meta_add` as well as `next_stream_id`, and switched
+`YAWT_h3_send_settings`, `YAWT_h3_open_qpack_streams`, and `h3_client` to
+the allocator.
+
+**How it was found.** Git (“bugfixes”).
+
+**Rust port.** Rust allocates local stream IDs from counters and creates
+skipped lower IDs (RFC 9000 §2.1).
+
+#### 34. H3 payload-blob reuse
+
+**Symptom.** Reusing a payload blob across H3 frames led to incorrect
+buffering (stale or already-consumed data). The commit is a revert, which
+is the evidence that the reuse was wrong.
+
+**Root cause / fix.** `7723b5d` (2026-07-05) reverts “reusing payload blob
+for h3 streams.” `c55f412` and `82363bf` the same day adjust H3 frame
+buffering (reset / destroy the payload after dispatch, keep a header
+scratch buffer).
+
+**How it was found.** Git. Exact crash-or-desync symptom is not spelled out
+beyond the revert; treat details of the failure mode as slightly thin, but
+the revert itself is a real fix.
+
+**Rust port.** Rust H3 parsing does not share a recycled payload blob this
+way.
+
+### WebTransport
+
+#### 35. WT signal was a raw byte, not a varint
+
+**Symptom.** The WebTransport session / stream signal on the HTTP/3 stream
+was written or read as a single raw byte. Peers that encode it as a varint
+(as the draft requires) would not interoperate.
+
+**Root cause / fix.** `d33c501` (2026-07-02, “wt signal is a varint, not a
+raw byte”) in `src/h3.c`.
+
+**How it was found.** Git / draft review.
+
+**Rust port.** Rust treats the signal as a varint.
+
+#### 36. CLOSE_SESSION error code parsed as a varint
+
+**Symptom.** A `CLOSE_SESSION` capsule from a peer would be parsed wrongly:
+the application error code and the message would be misaligned.
+
+**Root cause / fix.** `09bfee3` (2026-07-08) in `YAWT_wt_parse_capsule`:
+draft-ietf-webtrans-http3-15 §6 says the application error code is a
+fixed 32-bit big-endian integer, not a varint.
+
+**How it was found.** Git (same “bugfixes” commit as #33).
+
+**Rust port.** Rust should be checked against the same draft text; the
+intent of the C fix was carried into the port, but this write-up did not
+re-verify the Rust capsule parser line-by-line.
+
+### TLS
+
+#### 26. TLS 1.3 middlebox compatibility mode left on
+
+**Symptom.** GnuTLS may send a non-empty `legacy_session_id` /
+ChangeCipherSpec, which RFC 9001 §8.4 prohibits for QUIC, and a strict peer
+will abort the handshake.
+
+**Root cause / fix.** `6eb00ce` (2026-06-22) sets
+`%DISABLE_TLS13_COMPAT_MODE` so GnuTLS sends an empty `legacy_session_id`.
+
+**How it was found.** Git (“tls handshake bugfixing”).
+
+**Rust port.** rustls's QUIC API does not use middlebox compatibility mode.
+
+#### 27. Transport-parameter direction
+
+**Symptom.** Parameters such as `disable_active_migration` (0x0c, server-only
+in RFC 9000 §18.2) could be sent or expected in the wrong handshake message
+(ClientHello vs EncryptedExtensions) depending on role.
+
+**Root cause / fix.** `caac716` (2026-06-22), also “tls handshake bugfixing.”
+
+**How it was found.** Git.
+
+**Rust port.** Rust carries transport parameters through rustls's QUIC TP
+hook with role-appropriate encode/decode.
+
+#### 28. GnuTLS client handshake / TP encoding
+
+**Symptom.** Client handshake work exposed a GnuTLS / transport-parameter
+encoding problem (IDs and lengths need to be varints).
+
+**Root cause / fix.** `2d81deb` (2026-06-21, “gnutls handshake issue
+discovered with client work”) in `src/crypt.c` and `src/quic.c`. The diff
+encodes transport-parameter ID and length as varints and includes
+`max_udp_payload_size` and `active_connection_id_limit`. Fine-grained
+“what exactly failed on the wire” is only as specific as the commit
+message.
+
+**How it was found.** Client bring-up, then that commit.
+
+**Rust port.** Rust encodes TPs with varints.
+
+---
+
+## C. Ambiguous, reported-only, or not included
+
+- **Two “unpack” bugs.** On 2026-11-25 Dylan asked for the call sites of
+  two critical “unpack” bugs in YAWT. Nothing in the repo, commit messages,
+  notes, or this conversation named them. They are still an open question
+  on `~/yawt-worklist.md`. **Unverified; not listed in the table.**
+
+- **CID truncation (#9) and TP validation (#10)** were reported in the
+  design review and #9 is still visible in the C headers. They were not
+  fixed in C.
+
+- **`445dfce` (“bug fixes, fuzzers”, 2026-07-03)** mainly adds fuzz
+  targets and a few small source guards. The exact bugs, if any, are not
+  described. Not listed as a numbered fix.
+
+- **`ae1227c` (“fixes”, 2026-06-25)** turns WebTransport settings off by
+  default so standard HTTP/3 servers are not sent WT TPs. That is a
+  compatibility precaution, not clearly a defect fix.
+
+- **Layering leaks** in the design review (ALPN hard-coded to `"h3"`,
+  `security.h` holding H3/WT policy, `con_free` knowing about H3/WT slots,
+  GnuTLS types leaking through headers) are design issues, not runtime
+  bugs, and are omitted from the table.
+
+- **CRYPTO TX offsets restarting at 0** on each `_push_crypto_frames` call
+  was flagged as wrong for rustls but “fine with GnuTLS's batching today”
+  (design §6.1 #13). Not treated as a current C runtime bug.
+
+- **`printf` in library RX-accept path** (`quic_connection.c:1241`) is
+  still there; it is messy and sits next to bug #8, but it is not a
+  separate functional bug.
+
+- **Rust fuzz bugs** `8768142` and `6c9f02d` are Rust-only, as noted under
+  the table.
+
+---
+
+## What this suggests, if you want a next step
+
+Remaining open items, in the agreed order: **#13**, **#1**, **#12**,
+**#4** then **#5**, **#3**, **#11**, **#6**, **#9**, **#10**, **#2**,
+then **#15** as a live `h3_client` check. Do not start #5 alone; it
+shares counters with #4. The spin-bit RTT improvement below comes after
+all of those.
+
+## Later improvement
+
+Not a bug. Do this last, after the remaining items above.
+
+### Smoothed spin-bit RTT as the retransmit start
+
+The 1-RTT spin bit (RFC 9000 §17.4) is parsed and written, but nothing
+sets it on send and nothing measures it. The server should reflect the
+bit; the client should spin it. From the edges, keep a smoothed average
+RTT.
+
+Once a sample exists, the retransmit timeout should start at 3× that
+smoothed RTT instead of the fixed 0.5s, then still grow by 1.5 and cap
+at `retransmit_max_wait` (4s). Until the first sample, keep 0.5s. A peer
+that stays silent is still reaped by the idle timeout. This does not
+replace that.

@@ -59,7 +59,7 @@ typedef struct YAWT_Q_Con_Create_Info_t {
 typedef struct {
   double retransmit_initial;   // initial retransmit timeout (default 0.5s)
   double retransmit_backoff;   // per-attempt multiplier of the timeout (default 1.5)
-  uint32_t retransmit_max;     // max attempts before giving up (default 10)
+  double retransmit_max_wait;  // cap on the backoff timeout (default 4s); retransmits continue
   double min_maint_interval;   // smallest maintenance interval across all connections
 } YAWT_Q_MaintenanceConfig_t;
 
