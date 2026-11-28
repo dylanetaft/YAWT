@@ -5,6 +5,7 @@
 #include "test_qpack_literal_literal.h"
 #include "test_pn_window.h"
 #include "test_ack_range.h"
+#include "test_frame_parse.h"
 
 void setUp(void) {}
 void tearDown(void) {}
@@ -18,6 +19,7 @@ int main(void) {
     test_qpack_literal_literal_register();
     test_pn_window_register();
     test_ack_range_register();
+    test_frame_parse_register();
 
     return UNITY_END();
 }

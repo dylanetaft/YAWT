@@ -747,15 +747,21 @@ static int _frame_allowed_in_packet(YAWT_Q_Frame_Type_t frame, YAWT_Q_Packet_Typ
   switch (pkt_type) {
     case YAWT_Q_PKT_TYPE_INITIAL:
       return frame == YAWT_Q_FRAME_PADDING || frame == YAWT_Q_FRAME_PING ||
-             frame == YAWT_Q_FRAME_ACK || frame == YAWT_Q_FRAME_CRYPTO ||
-             frame == YAWT_Q_FRAME_CONNECTION_CLOSE;
+             frame == YAWT_Q_FRAME_ACK || frame == YAWT_Q_FRAME_ACK_ECN ||
+             frame == YAWT_Q_FRAME_CRYPTO || frame == YAWT_Q_FRAME_CONNECTION_CLOSE;
     case YAWT_Q_PKT_TYPE_HANDSHAKE:
+      // ACK_ECN is allowed wherever ACK is (§12.4 Table 3): an ECN-enabled peer
+      // answers our Handshake packets with it, and rejecting it would close the
+      // connection over a frame we can otherwise process fine.
       return frame == YAWT_Q_FRAME_PADDING || frame == YAWT_Q_FRAME_PING ||
-             frame == YAWT_Q_FRAME_ACK || frame == YAWT_Q_FRAME_CRYPTO ||
-             frame == YAWT_Q_FRAME_CONNECTION_CLOSE || frame == YAWT_Q_FRAME_HANDSHAKE_DONE;
+             frame == YAWT_Q_FRAME_ACK || frame == YAWT_Q_FRAME_ACK_ECN ||
+             frame == YAWT_Q_FRAME_CRYPTO || frame == YAWT_Q_FRAME_CONNECTION_CLOSE ||
+             frame == YAWT_Q_FRAME_HANDSHAKE_DONE;
     case YAWT_Q_PKT_TYPE_0RTT:
+      // App CONNECTION_CLOSE (0x1d) IS allowed in 0-RTT ("IH01"); honouring a
+      // peer's close beats turning it into our own PROTOCOL_VIOLATION.
       return frame != YAWT_Q_FRAME_CRYPTO && frame != YAWT_Q_FRAME_CONNECTION_CLOSE &&
-             frame != YAWT_Q_FRAME_CONNECTION_CLOSE_APP && frame != YAWT_Q_FRAME_HANDSHAKE_DONE &&
+             frame != YAWT_Q_FRAME_HANDSHAKE_DONE &&
              frame != YAWT_Q_FRAME_NEW_TOKEN;
     case YAWT_Q_PKT_TYPE_1RTT:
       return 1; 
@@ -771,10 +777,16 @@ static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
   YAWT_Q_FrameHandler_Res_t res = { .err = YAWT_Q_OK, .requires_ack = 0 };
   YAWT_Q_ReadCursor_t frc = { .data = pkt->payload, .len = pkt->payload_len, .cursor = 0, .err = YAWT_Q_OK };
   int frame_count = 0;
+  // Frame type the parser last looked at. YAWT_q_parse_frame sets .type before
+  // it can fail, so this names the offending frame in the CONNECTION_CLOSE even
+  // when the parse aborted mid-frame. 0 (PADDING) if the type varint itself was
+  // unreadable, which is what RFC 9000 §19.19 wants for an unknown frame.
+  YAWT_Q_Frame_Type_t last_type = 0;
 
   while (frc.cursor < frc.len && frc.err == YAWT_Q_OK) {
     YAWT_Q_Frame_t frame;
     YAWT_q_parse_frame(&frc, pkt->type, &frame);
+    last_type = frame.type;
     if (frc.err != YAWT_Q_OK) break;
     YAWT_LOG(YAWT_LOG_DEBUG, "Parsed Frame: type=0x%02x, cursor=%zu, len=%zu",
              frame.type, frc.cursor, frc.len);
@@ -788,8 +800,10 @@ static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
       return res;
     }
 
-    // RFC 9000 §13.2: only ACK and PADDING are non-ack-eliciting
-    if (frame.type != YAWT_Q_FRAME_ACK && frame.type != YAWT_Q_FRAME_PADDING &&
+    // RFC 9000 §13.2: only ACK (and PADDING) are non-ack-eliciting; ACK_ECN is
+    // an ACK, so answering it with another ACK would ping-pong.
+    if (frame.type != YAWT_Q_FRAME_ACK && frame.type != YAWT_Q_FRAME_ACK_ECN &&
+        frame.type != YAWT_Q_FRAME_PADDING &&
         frame.type != YAWT_Q_FRAME_CONNECTION_CLOSE && frame.type != YAWT_Q_FRAME_CONNECTION_CLOSE_APP) {
       res.requires_ack = 1;
     }
@@ -799,13 +813,20 @@ static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
       case YAWT_Q_FRAME_PING:
         break;
 
+      // ACK_ECN's ECN counts are parsed and dropped (YAWT has no ECN support),
+      // but its ACK ranges still retire sent frames — leaving them unprocessed
+      // would retransmit the whole window.
       case YAWT_Q_FRAME_ACK:
-        YAWT_LOG(YAWT_LOG_DEBUG, "ACK: largest=%lu, first_range=%lu",
-                 frame.ack.largest_ack, frame.ack.first_ack_range);
-        if (_process_ack(con, YAWT_q_pkt_type_to_level(pkt->type), &frame.ack) != 0) {
+      case YAWT_Q_FRAME_ACK_ECN: {
+        const YAWT_Q_Frame_ACK_t *ack =
+            frame.type == YAWT_Q_FRAME_ACK_ECN ? &frame.ack_ecn.ack : &frame.ack;
+        YAWT_LOG(YAWT_LOG_DEBUG, "ACK%s: largest=%lu, first_range=%lu",
+                 frame.type == YAWT_Q_FRAME_ACK_ECN ? "_ECN" : "",
+                 ack->largest_ack, ack->first_ack_range);
+        if (_process_ack(con, YAWT_q_pkt_type_to_level(pkt->type), ack) != 0) {
           YAWT_LOG(YAWT_LOG_ERROR, "FRAME_ENCODING_ERROR: ACK range underflow (largest=%lu, first_range=%lu)",
-                   frame.ack.largest_ack, frame.ack.first_ack_range);
-          _send_connection_close(con, YAWT_Q_ERR_FRAME_ENCODING_ERROR, YAWT_Q_FRAME_ACK);
+                   ack->largest_ack, ack->first_ack_range);
+          _send_connection_close(con, YAWT_Q_ERR_FRAME_ENCODING_ERROR, frame.type);
           _record_close(con, YAWT_Q_ERR_FRAME_ENCODING_ERROR, "ACK range underflow",
                         sizeof("ACK range underflow") - 1,
                         YAWT_Q_STATE_SELF_CLOSE_CLOSING);
@@ -813,6 +834,7 @@ static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
           return res;
         }
         break;
+      }
 
       case YAWT_Q_FRAME_CRYPTO: {
         YAWT_LOG(YAWT_LOG_INFO, "Received CRYPTO frame (pkt=%d): offset=%lu, len=%lu",
@@ -1200,6 +1222,40 @@ static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
         break;
       }
 
+      case YAWT_Q_FRAME_NEW_TOKEN:
+        // RFC 9000 §19.7: only a server sends NEW_TOKEN. As a client we have no
+        // resumption store for the token (no session reuse in this tree), so it
+        // is consumed and dropped.
+        if (con->role == YAWT_Q_ROLE_SERVER) {
+          YAWT_LOG(YAWT_LOG_WARN, "PROTOCOL_VIOLATION: NEW_TOKEN from a client");
+          _send_connection_close(con, YAWT_Q_ERR_PROTOCOL_VIOLATION, YAWT_Q_FRAME_NEW_TOKEN);
+          _record_close(con, YAWT_Q_ERR_PROTOCOL_VIOLATION, "NEW_TOKEN sent by client",
+                        sizeof("NEW_TOKEN sent by client") - 1,
+                        YAWT_Q_STATE_SELF_CLOSE_CLOSING);
+          res.err = YAWT_Q_ERR_PROTOCOL_VIOLATION;
+          return res;
+        }
+        YAWT_LOG(YAWT_LOG_INFO, "NEW_TOKEN received: len=%lu (ignored)",
+                 frame.new_token.token_len);
+        break;
+
+      case YAWT_Q_FRAME_STREAMS_BLOCKED_BIDI:
+      case YAWT_Q_FRAME_STREAMS_BLOCKED_UNI:
+        // RFC 9000 §19.14: informational only. Granting more streams would need
+        // MAX_STREAMS, which this tree never sends yet (see #2).
+        YAWT_LOG(YAWT_LOG_INFO, "STREAMS_BLOCKED(%s) received: max_streams=%lu",
+                 frame.type == YAWT_Q_FRAME_STREAMS_BLOCKED_BIDI ? "bidi" : "uni",
+                 frame.streams_blocked.max_streams);
+        break;
+
+      case YAWT_Q_FRAME_RETIRE_CONNECTION_ID:
+        // Ignored: YAWT advertises one connection ID and never sends
+        // NEW_CONNECTION_ID, so there is no issued-CID pool to retire from.
+        // Acting on this needs the CID set work (#9).
+        YAWT_LOG(YAWT_LOG_INFO, "RETIRE_CONNECTION_ID received: seq=%lu (ignored)",
+                 frame.retire_connection_id.seq_num);
+        break;
+
       default:
         YAWT_LOG(YAWT_LOG_WARN, "Unhandled frame type: 0x%02lx", (uint64_t)frame.type);
         break;
@@ -1212,9 +1268,11 @@ static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
     // YAWT_q_con_rx maps every frame error to PROTOCOL_VIOLATION. Close here with
     // FRAME_ENCODING_ERROR so that later close is a no-op (_is_closing).
     if (frc.err == YAWT_Q_ERR_FRAME_ENCODING_ERROR && !_is_closing(con)) {
-      _send_connection_close(con, YAWT_Q_ERR_FRAME_ENCODING_ERROR, YAWT_Q_FRAME_ACK);
-      _record_close(con, YAWT_Q_ERR_FRAME_ENCODING_ERROR, "ACK range underflow",
-                    sizeof("ACK range underflow") - 1,
+      // Reachable from ACK/ACK_ECN range underflow (§19.3.1) and an empty
+      // NEW_TOKEN (§19.7), so report the frame that actually failed.
+      _send_connection_close(con, YAWT_Q_ERR_FRAME_ENCODING_ERROR, last_type);
+      _record_close(con, YAWT_Q_ERR_FRAME_ENCODING_ERROR, "frame encoding error",
+                    sizeof("frame encoding error") - 1,
                     YAWT_Q_STATE_SELF_CLOSE_CLOSING);
     }
   }

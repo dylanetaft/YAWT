@@ -5,7 +5,8 @@ This note is for Dylan's review. It lists C-library bugs in YAWT
 Rust-port review (Localserver-dev and Dylan), or from git history of the C
 tree (mostly Dylan, March–July 2026).
 
-**Status as of 2026-11-28.** #8 (`8685bd6`), #7 (`a1eed7d`), #14
+**Status as of 2026-11-28.** #1 (frame types missing from the parser),
+#8 (`8685bd6`), #7 (`a1eed7d`), #14
 (`389ac6d`, retransmit backoff cap), and #13 (`d728f71`, BLOCKED events
 retagged to RX) are fixed in C on `main`. They are local only
 until pushed. The other Rust-port items below are still open in C unless
@@ -31,7 +32,7 @@ API/event mistakes or narrow edge cases.
 
 | # | Area / file | Bug | Severity | Status | Commit or reference |
 |---|-------------|-----|----------|--------|---------------------|
-| 1 | QUIC `src/quic.c` | `YAWT_q_parse_frame` has no cases for ACK_ECN, NEW_TOKEN, STREAMS_BLOCKED, or RETIRE_CONNECTION_ID | High | Fixed only in Rust; still in C | Phase 1 review, 2026-11-21 (t10s2) |
+| 1 | QUIC `src/quic.c` | `YAWT_q_parse_frame` has no cases for ACK_ECN, NEW_TOKEN, STREAMS_BLOCKED, or RETIRE_CONNECTION_ID | High | Fixed in C: all four parse and dispatch; ACK_ECN's ACK is processed, its ECN counts ignored | Phase 1 review, 2026-11-21 (t10s2) |
 | 2 | QUIC `src/quic_connection.c` | Stream metadata is never freed; `MAX_STREAMS` is never sent; no RX `STREAM_LIMIT_ERROR` | High | Fixed only in Rust (Phase 2); still in C | Design §6.1 #5; t13s1 |
 | 3 | QUIC `_drain_tx` | Send gate holds *all* STREAM frames once total queued bytes exceed the window | Medium | Fixed only in Rust (Phase 2); still in C | Design §6.1 #6; t13s1; `FLOW_CONTROL.md` §4.4 |
 | 4 | QUIC stats | `tx_count_bytes` / `rx_count_bytes` serve both flow control and anti-amplification, and are reset at handshake completion | Medium | Fixed only in Rust; still in C | Design §6.1 #7; `FLOW_CONTROL.md` §4.4 |
@@ -89,16 +90,51 @@ of them were patched in C.**
 
 **Symptom.** A packet that contains `ACK_ECN` (0x03), `NEW_TOKEN` (0x07),
 `STREAMS_BLOCKED` (0x16 / 0x17), or `RETIRE_CONNECTION_ID` (0x19) is rejected
-as invalid and the rest of the packet is dropped. `ACK_ECN` is the one most
-likely to break interop with real clients.
+and **the connection closes**, not merely the packet dropped: the parser's
+`default:` set `YAWT_Q_ERR_INVALID_PACKET` and `YAWT_q_con_rx` maps every frame
+error to `YAWT_q_con_close(con, PROTOCOL_VIOLATION)`
+(`quic_connection.c:1462-1465`). `ACK_ECN` is the one most likely to break
+interop with real clients: quic-go and Chrome enable ECN by default, so their
+Handshake-space ACKs killed the connection on arrival.
 
 **Root cause.** `YAWT_q_parse_frame` in `src/quic.c` defines those types in
-`include/quic_types.h` but the parse `switch` has no cases for them. They
-fall into `default:` and set `YAWT_Q_ERR_INVALID_PACKET`. Confirmed still
-present (the switch ends at `STREAM_DATA_BLOCKED`, then `default`).
+`include/quic_types.h` but the parse `switch` had no cases for them. They
+fell into `default:` and set `YAWT_Q_ERR_INVALID_PACKET`. Confirmed still
+present (the switch ended at `STREAM_DATA_BLOCKED`, then `default`).
 
-**Fix.** Rust's frame parser handles all 22 types and applies some stricter
-RFC checks that C skips. Not changed in C.
+**Fix.** C now parses and dispatches all four:
+
+- `ACK_ECN` shares one parse branch with `ACK` (the struct nests
+  `YAWT_Q_Frame_ACK_t ack;` plus three counts), so the §19.3.1 range-underflow
+  guard from #7 applies to 0x03 as well as 0x02. The dispatcher runs the same
+  `_process_ack`, because an unprocessed ACK never retires sent frames. The ECN
+  counts are consumed so the next frame in the packet parses, and otherwise
+  dropped — ECN itself stays out of scope.
+- `NEW_TOKEN` parses with the §19.7 empty-token `FRAME_ENCODING_ERROR` check; a
+  client ignores it (no resumption store), a server treats it as
+  `PROTOCOL_VIOLATION`.
+- `STREAMS_BLOCKED` (0x16 / 0x17) parses and logs; reacting would need
+  `MAX_STREAMS`, which is #2.
+- `RETIRE_CONNECTION_ID` parses and logs; acting on it needs an issued-CID
+  pool, which is #9.
+- `ACK_ECN` is accepted in Initial and Handshake packets wherever `ACK` is
+  (§12.4 Table 3), and app-level `CONNECTION_CLOSE` is no longer rejected in
+  0-RTT, so a peer's close is honoured instead of converted into our own
+  `PROTOCOL_VIOLATION`.
+- `FRAME_ENCODING_ERROR` reporting names the frame that actually failed
+  instead of hardcoding ACK.
+
+Deliberately *not* done: Rust also tightens §12.4 by rejecting
+`HANDSHAKE_DONE` in Handshake and `RETIRE_CONNECTION_ID` / `PATH_RESPONSE` /
+`NEW_CONNECTION_ID` / `PATH_CHALLENGE` in 0-RTT. Those add close paths, cannot
+be hit by a conforming peer, and are inert here because TLS early data is never
+enabled in this tree. Likewise §19.14's `Maximum Streams > 2^60` check.
+Unknown frame types still close the connection: frames carry no length field,
+so a frame after one cannot be located (§19.21).
+
+Tests: `tests/test_frame_parse.c` (11 cases), including ACK_ECN range
+underflow, ACK_ECN followed by PING in one packet, and the NEW_TOKEN empty /
+overlong cases.
 
 **How it was found.** Phase 1 review / corpus work, 2026-11-21.
 
@@ -769,9 +805,8 @@ message.
 
 ## What this suggests, if you want a next step
 
-Remaining open items, in the agreed order: **#1**, **#12**,
-**#4** then **#5**, **#3**, **#11**, **#6**, **#9**, **#10**, **#2**,
-**#4** then **#5**, **#3**, **#11**, **#6**, **#9**, **#10**, **#2**,
+Remaining open items, in the agreed order: **#12**, **#4** then **#5**,
+**#3**, **#11**, **#6**, **#9**, **#10**, **#2**,
 then **#15** as a live `h3_client` check. Do not start #5 alone; it
 shares counters with #4. The spin-bit RTT improvement below comes after
 all of those.

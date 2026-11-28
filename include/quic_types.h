@@ -263,13 +263,14 @@ typedef struct {
 /**
  * @ingroup QUIC_FRAME_TYPES
  * @brief ACK with ECN Counts frame (0x03).
+ * @note RFC 9000 Figure 25: ACK (0x02) and ACK_ECN (0x03) share the leading
+ *       fields and the ACK ranges; the three ECN counts trail the ranges. The
+ *       ACK is therefore nested instead of duplicated, so one parse and range
+ *       validation path covers both frame types.
  */
 typedef struct {
-  uint64_t largest_ack;
-  uint64_t ack_delay;
-  uint64_t ack_range_count;
-  uint64_t first_ack_range;
-  uint64_t ect0_count;
+  YAWT_Q_Frame_ACK_t ack;
+  uint64_t ect0_count;    /**< Parsed, unused: YAWT has no ECN support. */
   uint64_t ect1_count;
   uint64_t ecn_ce_count;
 } YAWT_Q_Frame_ACK_ECN_t;
@@ -524,13 +525,16 @@ typedef struct {
   YAWT_Q_Packet_Type_t pkt_type;
   union {
     YAWT_Q_Frame_ACK_t ack;
+    YAWT_Q_Frame_ACK_ECN_t ack_ecn;
     YAWT_Q_Frame_Reset_Stream_t reset_stream;
     YAWT_Q_Frame_Stop_Sending_t stop_sending;
     YAWT_Q_Frame_Crypto_t crypto;
+    YAWT_Q_Frame_New_Token_t new_token;
     YAWT_Q_Frame_Stream_t stream;
     YAWT_Q_Frame_Connection_Close_t connection_close;
     YAWT_Q_Frame_Connection_Close_App_t connection_close_app;
     YAWT_Q_Frame_New_Connection_ID_t new_connection_id;
+    YAWT_Q_Frame_Retire_Connection_ID_t retire_connection_id;
     YAWT_Q_Frame_Max_Data_t max_data;
     YAWT_Q_Frame_Max_Stream_Data_t max_stream_data;
     YAWT_Q_Frame_Max_Streams_t max_streams;
@@ -539,6 +543,7 @@ typedef struct {
     YAWT_Q_Frame_Datagram_t datagram;
     YAWT_Q_Frame_Data_Blocked_t data_blocked;
     YAWT_Q_Frame_Stream_Data_Blocked_t stream_data_blocked;
+    YAWT_Q_Frame_Streams_Blocked_t streams_blocked;  // 0x16 bidi and 0x17 uni share it
   };
 } YAWT_Q_Frame_t;
 

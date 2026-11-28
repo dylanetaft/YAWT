@@ -606,20 +606,27 @@ void YAWT_q_parse_frame(YAWT_Q_ReadCursor_t *rc, YAWT_Q_Packet_Type_t pkt_type,
       YAWT_q_varint_decode(rc, &out->stop_sending.app_error_code);
       break;
 
+    // RFC 9000 §19.3: ACK (0x02) and ACK_ECN (0x03) are the same frame plus
+    // three trailing counts. One path parses and validates both, so the
+    // §19.3.1 range checks can never be applied to one type and skipped for
+    // the other.
     case YAWT_Q_FRAME_ACK:
-      YAWT_q_varint_decode(rc, &out->ack.largest_ack);
-      YAWT_q_varint_decode(rc, &out->ack.ack_delay);
-      YAWT_q_varint_decode(rc, &out->ack.ack_range_count);
-      YAWT_q_varint_decode(rc, &out->ack.first_ack_range);
+    case YAWT_Q_FRAME_ACK_ECN: {
+      YAWT_Q_Frame_ACK_t *a =
+          (frame_type == YAWT_Q_FRAME_ACK_ECN) ? &out->ack_ecn.ack : &out->ack;
+      YAWT_q_varint_decode(rc, &a->largest_ack);
+      YAWT_q_varint_decode(rc, &a->ack_delay);
+      YAWT_q_varint_decode(rc, &a->ack_range_count);
+      YAWT_q_varint_decode(rc, &a->first_ack_range);
       if (rc->err != YAWT_Q_OK) return;
       // RFC 9000 §19.3.1: a computed packet number below zero is FRAME_ENCODING_ERROR.
-      if (out->ack.first_ack_range > out->ack.largest_ack) {
+      if (a->first_ack_range > a->largest_ack) {
         rc->err = YAWT_Q_ERR_FRAME_ENCODING_ERROR;
         return;
       }
-      uint64_t smallest = out->ack.largest_ack - out->ack.first_ack_range;
+      uint64_t smallest = a->largest_ack - a->first_ack_range;
       size_t ranges_start = rc->cursor;
-      for (uint64_t i = 0; i < out->ack.ack_range_count; i++) {
+      for (uint64_t i = 0; i < a->ack_range_count; i++) {
         uint64_t gap, range;
         YAWT_q_varint_decode(rc, &gap);
         YAWT_q_varint_decode(rc, &range);
@@ -631,10 +638,18 @@ void YAWT_q_parse_frame(YAWT_Q_ReadCursor_t *rc, YAWT_Q_Packet_Type_t pkt_type,
         }
         smallest = smallest - gap - 2 - range;
       }
-      if (out->ack.ack_range_count > 0) {
-        out->ack.ranges = (uint8_t *)(rc->data + ranges_start);
+      if (a->ack_range_count > 0) {
+        a->ranges = (uint8_t *)(rc->data + ranges_start);
+      }
+      if (frame_type == YAWT_Q_FRAME_ACK_ECN) {
+        // YAWT never marks ECN codepoints, so the counts are unused; they must
+        // still be consumed or the next frame in the packet parses as garbage.
+        YAWT_q_varint_decode(rc, &out->ack_ecn.ect0_count);
+        YAWT_q_varint_decode(rc, &out->ack_ecn.ect1_count);
+        YAWT_q_varint_decode(rc, &out->ack_ecn.ecn_ce_count);
       }
       break;
+    }
 
     case YAWT_Q_FRAME_CRYPTO:
       YAWT_q_varint_decode(rc, &out->crypto.offset);
@@ -643,6 +658,21 @@ void YAWT_q_parse_frame(YAWT_Q_ReadCursor_t *rc, YAWT_Q_Packet_Type_t pkt_type,
       if (rc->cursor + out->crypto.len > rc->len) { rc->err = YAWT_Q_ERR_SHORT_BUFFER; return; }
       out->crypto.data = (uint8_t *)(rc->data + rc->cursor);
       rc->cursor += out->crypto.len;
+      break;
+
+    case YAWT_Q_FRAME_NEW_TOKEN:
+      // RFC 9000 §19.7: Token Length, then Token. The token MUST NOT be empty.
+      YAWT_q_varint_decode(rc, &out->new_token.token_len);
+      if (rc->err != YAWT_Q_OK) return;
+      if (out->new_token.token_len == 0) {
+        rc->err = YAWT_Q_ERR_FRAME_ENCODING_ERROR;
+        return;
+      }
+      if (rc->cursor + out->new_token.token_len > rc->len) {
+        rc->err = YAWT_Q_ERR_SHORT_BUFFER; return;
+      }
+      out->new_token.token = (uint8_t *)(rc->data + rc->cursor);
+      rc->cursor += out->new_token.token_len;
       break;
 
     case YAWT_Q_FRAME_CONNECTION_CLOSE:
@@ -686,6 +716,11 @@ void YAWT_q_parse_frame(YAWT_Q_ReadCursor_t *rc, YAWT_Q_Packet_Type_t pkt_type,
       rc->cursor += 16;
       break;
 
+    case YAWT_Q_FRAME_RETIRE_CONNECTION_ID:
+      // RFC 9000 §19.16: Sequence Number of the connection ID being retired.
+      YAWT_q_varint_decode(rc, &out->retire_connection_id.seq_num);
+      break;
+
     case YAWT_Q_FRAME_MAX_DATA:
       YAWT_q_varint_decode(rc, &out->max_data.max_data);
       break;
@@ -719,6 +754,13 @@ void YAWT_q_parse_frame(YAWT_Q_ReadCursor_t *rc, YAWT_Q_Packet_Type_t pkt_type,
     case YAWT_Q_FRAME_STREAM_DATA_BLOCKED:
       YAWT_q_varint_decode(rc, &out->stream_data_blocked.stream_id);
       YAWT_q_varint_decode(rc, &out->stream_data_blocked.max_stream_data);
+      break;
+
+    case YAWT_Q_FRAME_STREAMS_BLOCKED_BIDI:
+    case YAWT_Q_FRAME_STREAMS_BLOCKED_UNI:
+      // RFC 9000 §19.14: Maximum Streams. out->type keeps 0x16 / 0x17, so the
+      // handler can tell which stream type hit the limit.
+      YAWT_q_varint_decode(rc, &out->streams_blocked.max_streams);
       break;
 
     default:
