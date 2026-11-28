@@ -4,6 +4,7 @@
 #include "test_h3.h"
 #include "test_qpack_literal_literal.h"
 #include "test_pn_window.h"
+#include "test_ack_range.h"
 
 void setUp(void) {}
 void tearDown(void) {}
@@ -16,6 +17,7 @@ int main(void) {
     test_h3_register();
     test_qpack_literal_literal_register();
     test_pn_window_register();
+    test_ack_range_register();
 
     return UNITY_END();
 }

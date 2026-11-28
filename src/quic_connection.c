@@ -74,9 +74,33 @@ static void _record_close(YAWT_Q_Context_t *con, uint64_t code,
   con->closing_rx_count = 0;
 }
 
+// RFC 9000 §19.3.1: smallest = largest - ack_range; next largest = smallest - gap - 2.
+// A computed packet number below zero is FRAME_ENCODING_ERROR. Returns 0 if the
+// ranges underflow or cannot be decoded, 1 if they are well-formed.
+static int _ack_ranges_valid(const YAWT_Q_Frame_ACK_t *ack) {
+  if (!ack) return 0;
+  if (ack->first_ack_range > ack->largest_ack) return 0;
+  uint64_t smallest = ack->largest_ack - ack->first_ack_range;
+  if (ack->ack_range_count == 0) return 1;
+  if (!ack->ranges) return 0;
+
+  YAWT_Q_ReadCursor_t rc = { .data = ack->ranges, .len = (size_t)-1, .cursor = 0, .err = YAWT_Q_OK };
+  for (uint64_t i = 0; i < ack->ack_range_count; i++) {
+    uint64_t gap, range;
+    YAWT_q_varint_decode(&rc, &gap);
+    YAWT_q_varint_decode(&rc, &range);
+    if (rc.err != YAWT_Q_OK) return 0;
+    if (gap > smallest || smallest - gap < 2 || (smallest - gap - 2) < range) return 0;
+    smallest = smallest - gap - 2 - range;
+  }
+  return 1;
+}
+
 // Check if a packet number falls within any range acknowledged by an ACK frame.
 // Walks the first range then the gap/range pairs from ack->ranges.
+// Underflow is not treated as acknowledged; the caller must reject the frame.
 static int _pn_is_acked(uint64_t pn, const YAWT_Q_Frame_ACK_t *ack) {
+  if (ack->first_ack_range > ack->largest_ack) return 0;
   uint64_t hi = ack->largest_ack;
   uint64_t lo = hi - ack->first_ack_range;
   if (pn >= lo && pn <= hi) return 1;
@@ -84,13 +108,14 @@ static int _pn_is_acked(uint64_t pn, const YAWT_Q_Frame_ACK_t *ack) {
   if (ack->ack_range_count == 0 || !ack->ranges) return 0;
 
   // Walk additional ranges: each is a gap/range varint pair
-  // RFC 9000 §19.3.1: smallest = lo - gap - 2, then range gives count below that
+  // RFC 9000 §19.3.1: next largest = previous smallest - gap - 2
   YAWT_Q_ReadCursor_t rc = { .data = ack->ranges, .len = (size_t)-1, .cursor = 0, .err = YAWT_Q_OK };
   for (uint64_t i = 0; i < ack->ack_range_count; i++) {
     uint64_t gap, range;
     YAWT_q_varint_decode(&rc, &gap);
     YAWT_q_varint_decode(&rc, &range);
     if (rc.err != YAWT_Q_OK) break;
+    if (gap > lo || lo - gap < 2 || (lo - gap - 2) < range) return 0;
     hi = lo - gap - 2;
     lo = hi - range;
     if (pn >= lo && pn <= hi) return 1;
@@ -98,9 +123,11 @@ static int _pn_is_acked(uint64_t pn, const YAWT_Q_Frame_ACK_t *ack) {
   return 0;
 }
 
-// Remove ACK'd frames from tx_buffer
-static void _process_ack(YAWT_Q_Context_t *con, uint8_t level,
-                          const YAWT_Q_Frame_ACK_t *ack) {
+// Remove ACK'd frames from tx_buffer.
+// Returns -1 if the ACK ranges underflow (FRAME_ENCODING_ERROR); nothing is retired.
+static int _process_ack(YAWT_Q_Context_t *con, uint8_t level,
+                         const YAWT_Q_Frame_ACK_t *ack) {
+  if (!_ack_ranges_valid(ack)) return -1;
   ANB_SlabIter_t iter = {0};
   size_t item_size;
   uint8_t *item;
@@ -113,6 +140,7 @@ static void _process_ack(YAWT_Q_Context_t *con, uint8_t level,
       ANB_slab_pop_item(con->tx_buffer, &iter);
     }
   }
+  return 0;
 }
 
 
@@ -774,7 +802,16 @@ static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
       case YAWT_Q_FRAME_ACK:
         YAWT_LOG(YAWT_LOG_DEBUG, "ACK: largest=%lu, first_range=%lu",
                  frame.ack.largest_ack, frame.ack.first_ack_range);
-        _process_ack(con, YAWT_q_pkt_type_to_level(pkt->type), &frame.ack);
+        if (_process_ack(con, YAWT_q_pkt_type_to_level(pkt->type), &frame.ack) != 0) {
+          YAWT_LOG(YAWT_LOG_ERROR, "FRAME_ENCODING_ERROR: ACK range underflow (largest=%lu, first_range=%lu)",
+                   frame.ack.largest_ack, frame.ack.first_ack_range);
+          _send_connection_close(con, YAWT_Q_ERR_FRAME_ENCODING_ERROR, YAWT_Q_FRAME_ACK);
+          _record_close(con, YAWT_Q_ERR_FRAME_ENCODING_ERROR, "ACK range underflow",
+                        sizeof("ACK range underflow") - 1,
+                        YAWT_Q_STATE_SELF_CLOSE_CLOSING);
+          res.err = YAWT_Q_ERR_FRAME_ENCODING_ERROR;
+          return res;
+        }
         break;
 
       case YAWT_Q_FRAME_CRYPTO: {
@@ -1168,6 +1205,14 @@ static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
   if (frc.err != YAWT_Q_OK) {
     YAWT_LOG(YAWT_LOG_ERROR, "Frame parse error: %s (%d)", YAWT_err_str(frc.err), frc.err);
     res.err = frc.err;
+    // YAWT_q_con_rx maps every frame error to PROTOCOL_VIOLATION. Close here with
+    // FRAME_ENCODING_ERROR so that later close is a no-op (_is_closing).
+    if (frc.err == YAWT_Q_ERR_FRAME_ENCODING_ERROR && !_is_closing(con)) {
+      _send_connection_close(con, YAWT_Q_ERR_FRAME_ENCODING_ERROR, YAWT_Q_FRAME_ACK);
+      _record_close(con, YAWT_Q_ERR_FRAME_ENCODING_ERROR, "ACK range underflow",
+                    sizeof("ACK range underflow") - 1,
+                    YAWT_Q_STATE_SELF_CLOSE_CLOSING);
+    }
   }
   // RFC 9000 §12.4: packets with no frames are a protocol violation
   if (frame_count == 0 && res.err == YAWT_Q_OK) {

@@ -612,12 +612,24 @@ void YAWT_q_parse_frame(YAWT_Q_ReadCursor_t *rc, YAWT_Q_Packet_Type_t pkt_type,
       YAWT_q_varint_decode(rc, &out->ack.ack_range_count);
       YAWT_q_varint_decode(rc, &out->ack.first_ack_range);
       if (rc->err != YAWT_Q_OK) return;
+      // RFC 9000 §19.3.1: a computed packet number below zero is FRAME_ENCODING_ERROR.
+      if (out->ack.first_ack_range > out->ack.largest_ack) {
+        rc->err = YAWT_Q_ERR_FRAME_ENCODING_ERROR;
+        return;
+      }
+      uint64_t smallest = out->ack.largest_ack - out->ack.first_ack_range;
       size_t ranges_start = rc->cursor;
-      // This is ensuring the packet is well formed
       for (uint64_t i = 0; i < out->ack.ack_range_count; i++) {
-        YAWT_q_varint_decode(rc, NULL);
-        YAWT_q_varint_decode(rc, NULL);
+        uint64_t gap, range;
+        YAWT_q_varint_decode(rc, &gap);
+        YAWT_q_varint_decode(rc, &range);
         if (rc->err != YAWT_Q_OK) return;
+        // next largest = previous smallest - gap - 2; next smallest = that - range
+        if (gap > smallest || smallest - gap < 2 || (smallest - gap - 2) < range) {
+          rc->err = YAWT_Q_ERR_FRAME_ENCODING_ERROR;
+          return;
+        }
+        smallest = smallest - gap - 2 - range;
       }
       if (out->ack.ack_range_count > 0) {
         out->ack.ranges = (uint8_t *)(rc->data + ranges_start);
