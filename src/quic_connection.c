@@ -1144,14 +1144,16 @@ static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
         YAWT_LOG(YAWT_LOG_INFO, "DATA_BLOCKED received: max_data=%lu",
                  frame.data_blocked.max_data);
         {
-          // Peer is blocked on our advertised limit. We shouldn't normally hit this
-          // because we proactively update limits at threshold, but if we do, try
-          // to auto-adjust to unblock the peer.
+          // Peer is blocked on our advertised receive limit, so this is an RX
+          // event: report our own limit and receive counters, not our send
+          // progress. We shouldn't normally hit this because we proactively
+          // update limits at threshold, but if we do, auto-adjust to unblock
+          // the peer.
           YAWT_Q_FlowControlInfo_t info = {
-            .type = YAWT_Q_FC_CONN_TX,
+            .type = YAWT_Q_FC_CONN_RX,
             .stream_id = 0,
-            .current_limit = frame.data_blocked.max_data,
-            .consumed = con->stats.tx_count_bytes
+            .current_limit = con->local_fc.max_data,
+            .consumed = con->stats.rx_count_bytes
           };
           YAWT_Q_EventParam_t param;
           param.P_EVT_FLOW_CONTROL.info = &info;
@@ -1176,12 +1178,14 @@ static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
         }
         YAWT_LOG(YAWT_LOG_INFO, "STREAM_DATA_BLOCKED received: stream=%lu, max_stream_data=%lu",
                  frame.stream_data_blocked.stream_id, frame.stream_data_blocked.max_stream_data);
+        // RX event: the peer is stopped by OUR advertised per-stream limit,
+        // so report our limit and this stream's RX meter, not TX counters.
         YAWT_Q_StreamUserData_t *sud = _stream_meta_find(con->stream_userdata, frame.stream_data_blocked.stream_id);
-        uint64_t consumed = sud ? SUD_META(sud)->tx_next_offset : 0;
+        uint64_t consumed = sud ? SUD_META(sud)->rx_highest_offset : 0;
         YAWT_Q_FlowControlInfo_t info = {
-          .type = YAWT_Q_FC_STREAM_TX,
+          .type = YAWT_Q_FC_STREAM_RX,
           .stream_id = frame.stream_data_blocked.stream_id,
-          .current_limit = frame.stream_data_blocked.max_stream_data,
+          .current_limit = sud ? SUD_META(sud)->fc.rx_max_data : 0,
           .consumed = consumed
         };
         YAWT_Q_EventParam_t param;

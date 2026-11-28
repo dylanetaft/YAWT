@@ -626,13 +626,16 @@ typedef enum {
   YAWT_Q_EVT_STREAM_STOP_SENDING,
 
   /**
-   * @brief Flow control threshold reached or peer blocked.
-   * Fired when:
-   * - RX consumption reaches fc_threshold_percent of the advertised limit (STREAM_RX/CONN_RX).
-   *   App should call YAWT_q_con_set_stream_rx_limit() or YAWT_q_con_set_conn_rx_limit()
-   *   to update the limit, or library auto-increases by fc_auto_increase_factor.
-   * - Peer sent DATA_BLOCKED or STREAM_DATA_BLOCKED (STREAM_TX/CONN_TX), indicating they
-   *   are blocked on our advertised limits. App may raise limits to unblock peer.
+   * @brief Flow control window pressure on our RX or our TX side.
+   * RX/TX are from OUR point of view: RX = data coming in (limit we advertise),
+   * TX = data going out (limit the peer advertises). Fired when:
+   * - Our RX consumption reaches fc_threshold_percent of the advertised limit,
+   *   or the peer sent DATA_BLOCKED / STREAM_DATA_BLOCKED (it is stopped by our
+   *   advertised limit). Both fire STREAM_RX/CONN_RX with our RX counters.
+   *   App may call YAWT_q_con_set_stream_rx_limit() or YAWT_q_con_set_conn_rx_limit()
+   *   to raise the limit; the library also auto-increases by fc_auto_increase_factor.
+   * - Our TX consumption reaches fc_threshold_percent of the peer's advertised
+   *   limit (STREAM_TX/CONN_TX). Informational: only the peer can raise that limit.
    * Check the type field in YAWT_Q_FlowControlInfo_t to determine the trigger.
    */
   YAWT_Q_EVT_FLOW_CONTROL,
@@ -641,19 +644,21 @@ typedef enum {
 /**
  * @ingroup QUIC
  * @brief Flow control threshold type for EVT_FLOW_CONTROL.
- * @note Each type indicates what triggered the event:
- *       - STREAM_RX: Our RX consumption on a stream reached fc_threshold_percent
- *                    of the advertised limit. App should call YAWT_q_con_set_stream_rx_limit()
- *                    or library auto-increases.
- *       - STREAM_TX: Peer sent STREAM_DATA_BLOCKED for a stream, indicating they are
- *                    blocked from sending due to our advertised max_stream_data limit.
- *                    App may call YAWT_q_con_set_stream_rx_limit() to raise the limit.
- *       - CONN_RX: Our connection-level RX consumption reached fc_threshold_percent
- *                  of the advertised limit. App should call YAWT_q_con_set_conn_rx_limit()
- *                  or library auto-increases.
- *       - CONN_TX: Peer sent DATA_BLOCKED, indicating they are blocked from sending
- *                  due to our advertised max_data limit. App may call
- *                  YAWT_q_con_set_conn_rx_limit() to raise the limit.
+ * @note RX/TX name OUR window: RX = we are receiving, bounded by the limit we
+ *       advertise; TX = we are sending, bounded by the peer's limit.
+ *       - STREAM_RX: Our per-stream RX window is running low — our RX
+ *                    consumption reached fc_threshold_percent of the advertised
+ *                    limit, or the peer sent STREAM_DATA_BLOCKED. App may call
+ *                    YAWT_q_con_set_stream_rx_limit() or library auto-increases.
+ *       - CONN_RX: Same, connection level: our RX consumption reached the
+ *                  threshold, or the peer sent DATA_BLOCKED. App may call
+ *                  YAWT_q_con_set_conn_rx_limit() or library auto-increases.
+ *       - STREAM_TX: Our TX consumption on a stream reached fc_threshold_percent
+ *                    of the peer's advertised limit. Informational — only the
+ *                    peer can raise it.
+ *       - CONN_TX: Our connection-level TX consumption reached
+ *                  fc_threshold_percent of the peer's advertised max_data.
+ *                  Informational.
  */
 typedef enum {
   YAWT_Q_FC_UNSET = 0x0,
