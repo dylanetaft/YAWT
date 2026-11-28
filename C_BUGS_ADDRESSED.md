@@ -6,8 +6,8 @@ Rust-port review (Localserver-dev and Dylan), or from git history of the C
 tree (mostly Dylan, March–July 2026).
 
 **Status as of 2026-11-28.** #8 (`8685bd6`), #7 (`a1eed7d`), #14
-(retransmit backoff cap), and #13 (BLOCKED events retagged to RX) are
-fixed in C on `main`. They are local only
+(`389ac6d`, retransmit backoff cap), and #13 (`d728f71`, BLOCKED events
+retagged to RX) are fixed in C on `main`. They are local only
 until pushed. The other Rust-port items below are still open in C unless
 this note says otherwise. Many of those were fixed only in the Rust port
 (`~/projects/YAWT/rust`).
@@ -43,7 +43,7 @@ API/event mistakes or narrow edge cases.
 | 10 | QUIC transport params | Peer `initial_source_connection_id` / `original_destination_connection_id` and ranges are not validated (RFC 9000 §7.3) | Medium | Reported only; still in C | Design §6.1 #12 |
 | 11 | QUIC flow control | Receive window grows from `rx_highest`, not delivered `rx_next`, so loss can fill the reorder cap and close an honest peer with `PROTOCOL_VIOLATION` | High | Fixed only in Rust (`d138db0`); still in C | `FLOW_CONTROL.md`; t44s2–t50s0 |
 | 12 | QUIC flow control | Auto-raise runs before the hard limit check, so an overshoot can be forgiven | Medium | Fixed only in Rust; still in C | `FLOW_CONTROL.md` §4.4; t48s1 |
-| 13 | QUIC events | `DATA_BLOCKED` / `STREAM_DATA_BLOCKED` are reported as the TX side with the send counters | Low | Fixed in C: BLOCKED events are now `*_RX` with our advertised limit and RX counters; preemptive send checks keep `*_TX`. Not an RFC violation; wire behavior was already correct | `FLOW_CONTROL.md` §4.4; t48s1 |
+| 13 | QUIC events | `DATA_BLOCKED` / `STREAM_DATA_BLOCKED` are reported as the TX side with the send counters | Low | Fixed in C: BLOCKED events are now `*_RX` with our advertised limit and RX counters; preemptive send checks keep `*_TX`. Not an RFC violation; wire behavior was already correct | `d728f71` |
 | 14 | QUIC `_maint_retransmit` | Hitting `retransmit_max` stopped retries and left the connection open | Medium | Fixed in C: backoff caps at 4s and retries continue; idle timeout reaps a silent peer. Not Rust's close. | Design §6.1 #10; `FLOW_CONTROL.md` §4.4 |
 | 15 | H3 client / QPACK | `h3_client` against rfc-editor died mid-download with `PROTOCOL_VIOLATION` (framing / QPACK) | High | C later had related fixes; whether the live failure is gone in C is **unverified**. Rust client succeeded 2026-11-25 | `grok_findings.md`; t60s1, t61s2; see also #31–#36 |
 | 16 | QUIC PN / RFC 9000 §12.3 | Packet number 0 was discarded as a duplicate; later, only a high-water mark was kept so reordered PNs were dropped | High | Fixed in C | `eb73b0c`, `4de14ff`, `e30c5aa` |
@@ -319,7 +319,7 @@ send progress for an event about our receive window. Not an RFC 9000
 violation; the wire handling (§4.1, §4.2, §19.12–19.13, including the
 send-only-stream `STREAM_STATE_ERROR`) was already correct.
 
-**Fix.** C now matches Rust's our-side convention: a received BLOCKED
+**Fix.** C now matches Rust's our-side convention (`d728f71`): a received BLOCKED
 frame fires `YAWT_Q_FC_CONN_RX` / `YAWT_Q_FC_STREAM_RX` with
 `current_limit` = our advertised limit and `consumed` = `rx_count_bytes`
 / `rx_highest_offset`. Preemptive send-path checks stay `*_TX`. Header
