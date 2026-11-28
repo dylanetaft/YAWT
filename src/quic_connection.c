@@ -1237,6 +1237,10 @@ void YAWT_q_con_rx(uint8_t *data, size_t len, YAWT_Q_Crypto_Cred_t *cred,
       YAWT_q_cid_set(&info.original_dcid, pkt.dest_cid.id, pkt.dest_cid.len);
       info.peer_addr = *peer_addr;
       con = YAWT_q_con_create(&info);
+      if (!con) {
+        YAWT_LOG(YAWT_LOG_ERROR, "Failed to create connection for CID=%s", YAWT_q_cid_to_hex(&pkt.dest_cid));
+        continue;
+      }
       con->version = pkt.version;
       printf("  captured peer CID=%s, version=0x%08x\n",
              YAWT_q_cid_to_hex(&con->peer_cid), con->version);
