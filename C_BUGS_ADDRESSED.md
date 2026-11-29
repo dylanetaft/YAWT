@@ -6,13 +6,13 @@ Rust-port review (Localserver-dev and Dylan), or from git history of the C
 tree (mostly Dylan, March–July 2026).
 
 **Status as of 2026-11-28.** #1 (`89bf383`, frame types missing from the
-parser), #12 (the §4.1 hard-limit checks now run before any auto-raise; hash
-recorded in its section), #37 (`298e214`, the error code for an unknown frame
-type), #8 (`8685bd6`), #7 (`a1eed7d`), #14 (`389ac6d`, retransmit backoff cap),
-and #13 (`d728f71`, BLOCKED events retagged to RX) are fixed in C on `main`.
-Everything but #12 is pushed. The other Rust-port items below are still open in C
-unless this note says otherwise. Many of those were fixed only in the Rust port
-(`~/projects/YAWT/rust`).
+parser), #12 (`b820d75`, the §4.1 hard-limit checks now run before any
+auto-raise; harness in `5b3e6b1`), #37 (`298e214`, the error code for an unknown
+frame type), #8 (`8685bd6`), #7 (`a1eed7d`), #14 (`389ac6d`, retransmit backoff
+cap), and #13 (`d728f71`, BLOCKED events retagged to RX) are fixed in C on
+`main`. Only #12 is local until pushed. The other Rust-port items below are still
+open in C unless this note says otherwise. Many of those were fixed only in the
+Rust port (`~/projects/YAWT/rust`).
 
 Sources: conversation notes from Nov 20–27, 2026; `docs/rust-port/quic-layer-design.md`
 (Nov 20); `rust/FLOW_CONTROL.md` (Nov 22); `grok_findings.md` (June 26);
@@ -44,7 +44,7 @@ API/event mistakes or narrow edge cases.
 | 9 | QUIC `YAWT_q_cid_set` | CIDs longer than 20 bytes are truncated instead of rejected | Low | Reported only; still in C | Design §6.1 #13; `include/quic_types.h:60` |
 | 10 | QUIC transport params | Peer `initial_source_connection_id` / `original_destination_connection_id` and ranges are not validated (RFC 9000 §7.3) | Medium | Reported only; still in C | Design §6.1 #12 |
 | 11 | QUIC flow control | Receive window grows from `rx_highest`, not delivered `rx_next`, so loss can fill the reorder cap and close an honest peer with `PROTOCOL_VIOLATION` | High | Fixed only in Rust (`d138db0`); still in C | `FLOW_CONTROL.md`; t44s2–t50s0 |
-| 12 | QUIC flow control | Auto-raise runs before the hard limit check, so an overshoot can be forgiven | Medium | Fixed in C: §4.1 checks now run before any limit growth, covered by `tests/test_fc_limits.c` | `FLOW_CONTROL.md` §4.4; t48s1 |
+| 12 | QUIC flow control | Auto-raise runs before the hard limit check, so an overshoot can be forgiven | Medium | Fixed in C: §4.1 checks now run before any limit growth, covered by `tests/test_fc_limits.c` | `b820d75` |
 | 13 | QUIC events | `DATA_BLOCKED` / `STREAM_DATA_BLOCKED` are reported as the TX side with the send counters | Low | Fixed in C: BLOCKED events are now `*_RX` with our advertised limit and RX counters; preemptive send checks keep `*_TX`. Not an RFC violation; wire behavior was already correct | `d728f71` |
 | 14 | QUIC `_maint_retransmit` | Hitting `retransmit_max` stopped retries and left the connection open | Medium | Fixed in C: backoff caps at 4s and retries continue; idle timeout reaps a silent peer. Not Rust's close. | Design §6.1 #10; `FLOW_CONTROL.md` §4.4 |
 | 15 | H3 client / QPACK | `h3_client` against rfc-editor died mid-download with `PROTOCOL_VIOLATION` (framing / QPACK) | High | C later had related fixes; whether the live failure is gone in C is **unverified**. Rust client succeeded 2026-11-25 | `grok_findings.md`; t60s1, t61s2; see also #31–#36 |
@@ -369,7 +369,7 @@ double `fc.rx_max_data` / `local_fc.max_data` via `_fc_auto_adjust_*_rx`), and t
 two §4.1 checks sat *below* it. So the values being compared were the ones the
 violation had just produced.
 
-**Fix** (this commit). Counting first, then both §4.1 checks, then the threshold
+**Fix** (`b820d75`). Counting first, then both §4.1 checks, then the threshold
 path. The preemptive calls keep their original gate — they now run `if (grew)`,
 so a duplicate or overlapping frame still cannot fire the event repeatedly — and
 they run only if the frame was legal, which means a violating frame neither
