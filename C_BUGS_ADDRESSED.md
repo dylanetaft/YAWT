@@ -6,12 +6,12 @@ Rust-port review (Localserver-dev and Dylan), or from git history of the C
 tree (mostly Dylan, March–July 2026).
 
 **Status as of 2026-11-28.** #1 (`89bf383`, frame types missing from the
-parser), #37 (`298e214`, the error code for an unknown frame type), #8
-(`8685bd6`), #7 (`a1eed7d`), #14
-(`389ac6d`, retransmit backoff cap), and #13 (`d728f71`, BLOCKED events
-retagged to RX) are fixed in C on `main`. They are local only
-until pushed. The other Rust-port items below are still open in C unless
-this note says otherwise. Many of those were fixed only in the Rust port
+parser), #12 (the §4.1 hard-limit checks now run before any auto-raise; hash
+recorded in its section), #37 (`298e214`, the error code for an unknown frame
+type), #8 (`8685bd6`), #7 (`a1eed7d`), #14 (`389ac6d`, retransmit backoff cap),
+and #13 (`d728f71`, BLOCKED events retagged to RX) are fixed in C on `main`.
+Everything but #12 is pushed. The other Rust-port items below are still open in C
+unless this note says otherwise. Many of those were fixed only in the Rust port
 (`~/projects/YAWT/rust`).
 
 Sources: conversation notes from Nov 20–27, 2026; `docs/rust-port/quic-layer-design.md`
@@ -44,7 +44,7 @@ API/event mistakes or narrow edge cases.
 | 9 | QUIC `YAWT_q_cid_set` | CIDs longer than 20 bytes are truncated instead of rejected | Low | Reported only; still in C | Design §6.1 #13; `include/quic_types.h:60` |
 | 10 | QUIC transport params | Peer `initial_source_connection_id` / `original_destination_connection_id` and ranges are not validated (RFC 9000 §7.3) | Medium | Reported only; still in C | Design §6.1 #12 |
 | 11 | QUIC flow control | Receive window grows from `rx_highest`, not delivered `rx_next`, so loss can fill the reorder cap and close an honest peer with `PROTOCOL_VIOLATION` | High | Fixed only in Rust (`d138db0`); still in C | `FLOW_CONTROL.md`; t44s2–t50s0 |
-| 12 | QUIC flow control | Auto-raise runs before the hard limit check, so an overshoot can be forgiven | Medium | Fixed only in Rust; still in C | `FLOW_CONTROL.md` §4.4; t48s1 |
+| 12 | QUIC flow control | Auto-raise runs before the hard limit check, so an overshoot can be forgiven | Medium | Fixed in C: §4.1 checks now run before any limit growth, covered by `tests/test_fc_limits.c` | `FLOW_CONTROL.md` §4.4; t48s1 |
 | 13 | QUIC events | `DATA_BLOCKED` / `STREAM_DATA_BLOCKED` are reported as the TX side with the send counters | Low | Fixed in C: BLOCKED events are now `*_RX` with our advertised limit and RX counters; preemptive send checks keep `*_TX`. Not an RFC violation; wire behavior was already correct | `d728f71` |
 | 14 | QUIC `_maint_retransmit` | Hitting `retransmit_max` stopped retries and left the connection open | Medium | Fixed in C: backoff caps at 4s and retries continue; idle timeout reaps a silent peer. Not Rust's close. | Design §6.1 #10; `FLOW_CONTROL.md` §4.4 |
 | 15 | H3 client / QPACK | `h3_client` against rfc-editor died mid-download with `PROTOCOL_VIOLATION` (framing / QPACK) | High | C later had related fixes; whether the live failure is gone in C is **unverified**. Rust client succeeded 2026-11-25 | `grok_findings.md`; t60s1, t61s2; see also #31–#36 |
@@ -351,18 +351,62 @@ compared with C (t48s1). Written up in `rust/FLOW_CONTROL.md`.
 
 #### 12. Hard-limit check runs after auto-raise
 
-**Symptom.** A peer that sends past the advertised limit can have the limit
-doubled first, then pass the hard check.
+**Symptom.** A peer that sends past an advertised limit had that limit doubled
+first, then passed the hard check that was supposed to close it. Reproduced over
+a real handshake: against a 2000-byte stream limit, a peer that writes through
+offset 2568 got `auto-increased RX FC limit -> 4000`, no `CONNECTION_CLOSE`, all
+2568 bytes delivered to the application, and one `EVT_FLOW_CONTROL` — plus a
+MAX_STREAM_DATA telling it to keep going. Same story at the connection level
+(`Connection: auto-increased RX FC limit -> 4000`). RFC 9000 §4.1 makes exceeding
+the limit a `FLOW_CONTROL_ERROR`, and an endpoint that advertises a limit has to
+be able to mean it: the whole point is that the receiver commits memory it may
+not want to commit.
 
-**Root cause.** In C, `_preemptive_fc_*` (which may double the limit) runs
-before the hard `FLOW_CONTROL_ERROR` checks (`quic_connection.c` STREAM
-handler, around 904 then 912).
+**Root cause.** In `src/quic_connection.c`'s STREAM handler,
+`_preemptive_fc_stream_rx_limit_check` and `_preemptive_fc_conn_rx_limit_check`
+were called from inside the credit-accounting block (which is where they could
+double `fc.rx_max_data` / `local_fc.max_data` via `_fc_auto_adjust_*_rx`), and the
+two §4.1 checks sat *below* it. So the values being compared were the ones the
+violation had just produced.
 
-**Fix.** Rust does the hard checks first, then growth. Not changed in C.
+**Fix** (this commit). Counting first, then both §4.1 checks, then the threshold
+path. The preemptive calls keep their original gate — they now run `if (grew)`,
+so a duplicate or overlapping frame still cannot fire the event repeatedly — and
+they run only if the frame was legal, which means a violating frame neither
+closes-and-then-grows nor grows-and-then-passes. No new close path: §4.1 mandates
+this one, and the code inside the two checks is unchanged.
+
+Enforcing first is not the same as fully enforcing §4.1. A peer that *creeps* —
+writes through 1284, then through 1600 — crosses the threshold in a legal frame,
+so the doubling happens legitimately and its later overshoot is absorbed. That is
+the auto-raise policy, not the check order: C grows the window from
+`rx_highest_offset` (what the peer consumed) rather than from what the
+application has actually delivered, which is #11. What this commit buys is that a
+single frame cannot be forgiven by a limit written in the same breath.
+
+Not copied from Rust: its 16 MiB / 8 MiB flow-control defaults. Untouched: the
+`rx_count_bytes` double duty as the anti-amplification counter (#4), which this
+change only moves lines around, so that split stays mechanical.
+
+**Tests.** `tests/test_fc_limits.c` — its own ctest
+(`fc_flow_control_integration`), two processes over UDP loopback, real handshake,
+real STREAM frames. Five cases: stream-level overshoot and connection-level
+overshoot (both must close with `FLOW_CONTROL_ERROR`, leave both limits
+untouched, and fire no courtesy event), then threshold-still-warns-and-grows,
+exactly-at-the-limit-is-legal, and below-the-threshold-stays-quiet (the honest
+path, which must not pay for the reorder). The overshoot cases were run and
+confirmed failing before the reorder and passing after it. Why two processes is
+written up in that file's header: a single process cannot route both ends,
+because `YAWT_q_con_connect` indexes the client's own random DCID in the same
+process-wide `_hash_odcid` the server lookup uses.
 
 **How it was found.** C vs Rust comparison in `FLOW_CONTROL.md` §4.4 / t48s1.
 
-**Rust port.** Yes.
+**Rust port.** Rust had it right and said so: `on_stream` counts, hard-checks
+`rx_highest > rx_max` and `fc_rx_used > local_max_data`, and only then grows —
+`rust/src/quic/connection.rs:1880-1893`, whose comment names this C bug
+explicitly ("C auto-raised the limit before this check, forgiving a peer that
+broke the advertised one").
 
 #### 13. BLOCKED events report the wrong side
 
@@ -930,7 +974,7 @@ message.
 
 ## What this suggests, if you want a next step
 
-Remaining open items, in the agreed order: **#12**, **#4** then **#5**,
+Remaining open items, in the agreed order: **#4** then **#5**,
 **#3**, **#11**, **#6**, **#9**, **#10**, **#2**,
 then **#15** as a live `h3_client` check. Do not start #5 alone; it
 shares counters with #4. The spin-bit RTT improvement below comes after
@@ -938,7 +982,7 @@ all of those.
 
 **#38** was found while writing the #12 harness and is not in that agreed
 order yet. It is one line on either side of the encoder contract and it breaks
-every stream write over 1284 bytes, so it is worth slotting in right after #12.
+every stream write over 1284 bytes, so it is worth slotting in next.
 `tests/test_fc_limits.c` can carry its regression test with no new scaffolding.
 
 ## Later improvement

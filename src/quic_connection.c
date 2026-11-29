@@ -966,15 +966,19 @@ static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
         // consume no new credit (the sender meters by largest offset sent too).
         // Count only the amount by which this frame extends the highest offset
         // ever seen; gaps still count, per the buffering commitment they imply.
+        int grew = 0;
         if (end > SUD_META(sud)->rx_highest_offset) {
           uint64_t new_bytes = end - SUD_META(sud)->rx_highest_offset;
           SUD_META(sud)->rx_highest_offset = end;
           con->stats.rx_count_bytes += new_bytes;
-          _preemptive_fc_stream_rx_limit_check(con, sud);
-          _preemptive_fc_conn_rx_limit_check(con);
+          grew = 1;
         }
 
-        // RFC 9000 §4.1: Hard enforcement - peer MUST NOT exceed advertised limits
+        // RFC 9000 §4.1: Hard enforcement - peer MUST NOT exceed advertised limits.
+        // This runs before the threshold checks below on purpose: those may double
+        // the very limit being compared, which forgave a peer that had just broken
+        // it and answered the violation with a larger MAX_DATA / MAX_STREAM_DATA.
+        // C_BUGS_ADDRESSED.md #12; tests/test_fc_limits.c holds the order.
         if (SUD_META(sud)->rx_highest_offset > SUD_META(sud)->fc.rx_max_data) {
           YAWT_LOG(YAWT_LOG_ERROR, "FLOW_CONTROL_ERROR: stream %lu exceeded limit (%lu > %lu)",
                    SUD_META(sud)->stream_id, SUD_META(sud)->rx_highest_offset, SUD_META(sud)->fc.rx_max_data);
@@ -993,6 +997,15 @@ static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
                         sizeof("connection flow control violation") - 1,
                         YAWT_Q_STATE_SELF_CLOSE_CLOSING);
           break;
+        }
+
+        // Only a violation-free frame earns the courtesy path: warn the application
+        // as the window edge approaches, and grow it if the application did not.
+        // Gated on the meter having moved so a duplicate or overlapping frame cannot
+        // fire the event repeatedly.
+        if (grew) {
+          _preemptive_fc_stream_rx_limit_check(con, sud);
+          _preemptive_fc_conn_rx_limit_check(con);
         }
 
         // RFC 9000 §2.2: an overlapping retransmit may re-frame data so the frame
