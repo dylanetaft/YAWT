@@ -1718,13 +1718,19 @@ YAWT_Err_t YAWT_q_con_send_stream(YAWT_Q_Context_t *con, uint64_t stream_id,
     total_len += iov[i].len;
   }
 
+  /* The offset of iov[0] byte 0, i.e. the base of this whole write. The encoder
+   * adds iov_offset to it (src/quic.c:811), so it must NOT be the advancing
+   * tx_next_offset: that already contains the chunks queued so far, which put
+   * chunk k on the wire at 2*k*CHUNK and left gaps no retransmission fills.
+   * C_BUGS_ADDRESSED.md #38; tests/test_fc_limits.c holds it. */
+  uint64_t stream_base = SUD_META(sud)->tx_next_offset;
   size_t iov_pos = 0;
   while (iov_pos < total_len || (total_len == 0 && fin)) {
     YAWT_Q_Frame_BufferedStream_t sf = {0};
     size_t new_iov_pos = 0;
     YAWT_Err_t err = YAWT_q_encode_frame_stream(iov, iov_count, iov_pos,
                                                        YAWT_Q_STREAM_CHUNK_MAX,
-                                                       stream_id, SUD_META(sud)->tx_next_offset,
+                                                       stream_id, stream_base,
                                                        fin, &sf, &new_iov_pos);
     if (err != YAWT_Q_OK) return err;
 
