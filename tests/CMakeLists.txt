@@ -31,6 +31,19 @@ endif()
 add_dependencies(yawt_tests yawt)
 add_test(NAME yawt_tests COMMAND yawt_tests)
 
+# Flow-control enforcement: forks a second process and speaks real QUIC over UDP
+# loopback, so it is its own test rather than a yawt_tests case. Needs openssl to
+# mint a short-lived self-signed cert, the same way the python integration tests do.
+find_program(OPENSSL_EXECUTABLE openssl REQUIRED)
+add_executable(fc_limits test_fc_limits.c)
+target_link_libraries(fc_limits PRIVATE yawt)
+target_include_directories(fc_limits PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src
+)
+add_dependencies(fc_limits yawt)
+add_test(NAME fc_flow_control_integration COMMAND fc_limits)
+set_tests_properties(fc_flow_control_integration PROPERTIES SKIP_RETURN_CODE 77)
+
 if(BUILD_EXAMPLES)
   find_program(PYTHON3 python3 REQUIRED)
   # Integration tests default YAWT_BUILD_DIR to ../../build relative to the

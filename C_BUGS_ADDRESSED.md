@@ -70,6 +70,7 @@ API/event mistakes or narrow edge cases.
 | 35 | WT `src/h3.c` | WT signal was encoded as a raw byte, not a varint | High | Fixed in C | `d33c501` |
 | 36 | WT capsules `src/wt.c` | `CLOSE_SESSION` application error code was parsed as a varint; draft-15 §6 says 32-bit big-endian | High | Fixed in C | `09bfee3` |
 | 37 | QUIC `src/quic.c` | A frame of unknown type closed with `PROTOCOL_VIOLATION`; RFC 9000 §12.4 requires `FRAME_ENCODING_ERROR` | High (MUST) | Fixed in C: `FRAME_ENCODING_ERROR`, reporting the offending frame type (§19.19) | `298e214` |
+| 38 | QUIC `src/quic_connection.c` | In a multi-chunk write, every STREAM frame after the first carries twice its intended offset, so the stream never reassembles | High | Fixed only in Rust; still in C | found by the `tests/test_fc_limits.c` harness, 2026-11-28 |
 
 Rust-only fuzz bugs found after stream freeing was added (local-stream
 resurrection, `8768142`; a finished HTTP/3 stream treated as a pending
@@ -463,6 +464,44 @@ covered by inspection, not assertion.
 `transport::FRAME_ENCODING_ERROR` (`rust/src/quic/error.rs:117-119`), and its
 doc comment names C's `YAWT_Q_ERR_INVALID_PACKET` as the wrong answer
 (`rust/src/quic/error.rs:31-33`). C was the deviating implementation.
+
+#### 38. Multi-chunk stream writes emit offsets at twice their real position
+
+**Symptom.** `YAWT_q_con_send_stream()` chunks anything larger than
+`YAWT_Q_STREAM_CHUNK_MAX` (1284 bytes), and every chunk after the first carries
+twice the offset it should. A 2568-byte write emits a frame at offset 0 and a
+frame at offset 2568 rather than 1284; a 1600-byte write emits 1284 bytes at
+offset 0 and the remaining 316 at offset 2568. The receiving side delivers the
+first chunk and then buffers the rest as a gap that can never be filled, so an
+application waiting for the whole write hangs. With FIN set the stream is
+undeliverable forever; with a large enough write the buffered chunks also walk
+into the §21.7 reorder cap and the connection dies with `PROTOCOL_VIOLATION`.
+Nothing on the sending side reports a problem, and the byte count is right — only
+the offsets are not.
+
+**Root cause.** The send loop in `src/quic_connection.c` passes
+`SUD_META(sud)->tx_next_offset` as the encoder's `initial_stream_offset` on every
+iteration, while `YAWT_q_encode_frame_stream()` computes
+`stream_offset = initial_stream_offset + iov_offset`. Its documented contract is
+"the stream offset corresponding to `iov[0]` byte 0" (`include/quic.h:166`), i.e.
+the base of the whole write. `tx_next_offset` has already absorbed the previous
+chunks, so `iov_offset` is added to a base that already contains it: chunk *k*
+lands at `2 · k · 1284` instead of `k · 1284`.
+
+**Fix.** Not applied. Either side can carry the one-line change: hoist the base
+above the loop and pass that, or pass `tx_next_offset - iov_pos`.
+
+**How it was found.** Writing `tests/test_fc_limits.c` for #12. That harness
+needed a 2568-byte stream to cross the flow-control limit mid-write, and the
+receiver reported `consumed 2884` for a 1600-byte send. The test now writes one
+chunk per `YAWT_q_con_send_stream()` call so that it measures the §4.1 check
+order instead of this.
+
+**Rust port.** Rust is correct. `send_stream` hoists the base before advancing the
+counter — `let start = s.tx_next; ... s.tx_next += total;`
+(`rust/src/quic/connection.rs:2435-2441`) — then walks a local `offset` across
+`data.chunks(STREAM_CHUNK_MAX)`, so chunk *k* gets `start + k · chunk` as it must.
+C deviates.
 
 ### HTTP/3
 
@@ -896,6 +935,11 @@ Remaining open items, in the agreed order: **#12**, **#4** then **#5**,
 then **#15** as a live `h3_client` check. Do not start #5 alone; it
 shares counters with #4. The spin-bit RTT improvement below comes after
 all of those.
+
+**#38** was found while writing the #12 harness and is not in that agreed
+order yet. It is one line on either side of the encoder contract and it breaks
+every stream write over 1284 bytes, so it is worth slotting in right after #12.
+`tests/test_fc_limits.c` can carry its regression test with no new scaffolding.
 
 ## Later improvement
 
