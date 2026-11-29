@@ -1,12 +1,21 @@
 /*
  * tests/test_fc_limits.c — receive-side flow control over a real handshake.
  *
+ * Two bugs, both of which need a wire to be seen:
+ *
  * C_BUGS_ADDRESSED.md #12: the RFC 9000 §4.1 hard-limit checks ran *after*
  * _preemptive_fc_*_rx_limit_check, which may double the very limit it is about to
  * compare against. A peer that writes past the advertised limit therefore gets
  * forgiven — and rewarded with a larger MAX_DATA — instead of closed. Check order
  * is the whole difference between the two behaviors, so this drives an actual
  * handshake and an actual overshoot on the wire.
+ *
+ * C_BUGS_ADDRESSED.md #38: a write larger than YAWT_Q_STREAM_CHUNK_MAX is split
+ * into several STREAM frames by YAWT_q_con_send_stream, and every frame after the
+ * first used twice its intended offset. Nothing on the sending side notices; the
+ * receiver delivers the first chunk and then waits forever on a gap. The last case
+ * here makes exactly one send_stream call for MULTIFRAME bytes, so the library has
+ * to do the chunking itself, and then checks what arrived.
  *
  * Two processes over real UDP loopback: the parent is the client and the receiver
  * of the test data (its §4.1 enforcement is what is under test); the child is the
@@ -17,8 +26,8 @@
  * packet. Two address spaces also give the two ends the separate CID namespaces
  * real peers have.
  *
- * Frame sizing is what makes the ordering observable. The sender splits stream
- * data into YAWT_Q_STREAM_CHUNK_MAX (1284) byte frames, so a 2568-byte write
+ * Frame sizing is what makes the ordering observable. The #12 sender splits its
+ * stream data into YAWT_Q_STREAM_CHUNK_MAX (1284) byte frames, so a 2568-byte write
  * arrives as one frame ending at 1284 and one ending at 2568. Against a
  * 2000-byte advertised limit with fc_threshold_percent at 75% (1500), the first
  * frame clears both checks and the second crosses both at once. Enforcing first
@@ -58,6 +67,7 @@
 #define EXACT     FC_LIMIT       /* 2000: §4.1 forbids exceeding, not reaching */
 #define QUIET     1000ULL        /* below both threshold and limit: nothing should happen */
 #define BIG       (1ULL << 20)   /* a limit this test never approaches */
+#define MULTIFRAME (2 * CHUNK + 432)  /* 3000: three frames, so the last one is a partial */
 
 typedef struct {
   int closing;
@@ -65,6 +75,9 @@ typedef struct {
   uint64_t conn_limit;      /* local_fc.max_data as the receiver still holds it */
   uint64_t stream_limit;    /* that stream's fc.rx_max_data */
   uint64_t delivered;
+  uint64_t rx_next;         /* reassembly position the receiver reached */
+  uint64_t rx_highest;      /* highest offset ever — what the peer's frames actually said */
+  int offset_discontiguous; /* delivered frames not starting where the previous ended */
   int fc_events;
   int fc_type;
   uint64_t fc_current_limit;
@@ -82,6 +95,7 @@ static YAWT_Q_Context_t *g_con;      /* parent: the client con; child: captured 
 static int g_is_server;
 static int g_connected;
 static int g_sent;
+static int g_split_writes;    /* sender: one con_send_stream per CHUNK, or one call for all */
 static uint64_t g_expect_bytes;
 static uint64_t g_rx_stream_id;
 static uint8_t g_payload[4096];
@@ -137,6 +151,11 @@ static void _on_event(YAWT_Q_Context_t *con, YAWT_Q_EventType_t evt, YAWT_Q_Even
       break;
 
     case YAWT_Q_EVT_STREAM:
+      /* EVT_STREAM is documented as gap-free delivery (impl/quic_types.h), so each
+       * frame must begin exactly where the last one ended. A doubled offset on the
+       * wire shows up here as a frame that is buffered forever instead: delivered
+       * stops growing while rx_highest runs ahead of it. */
+      if (param.P_EVT_STREAM.frame->offset != g_out.delivered) g_out.offset_discontiguous++;
       g_out.delivered += param.P_EVT_STREAM.frame->data_len;
       g_rx_stream_id = param.P_EVT_STREAM.frame->stream_id;
       break;
@@ -229,23 +248,27 @@ static int _server_main(uint64_t send_bytes, double deadline) {
 
   uint64_t sid = YAWT_q_con_next_stream_id(g_con, true);
 
-  /* Written one sub-chunk per call, deliberately. YAWT_q_con_send_stream passes
-   * its already-advanced tx_next_offset as the encoder's initial_stream_offset,
-   * while YAWT_q_encode_frame_stream adds iov_offset on top of it, so a single
-   * write bigger than YAWT_Q_STREAM_CHUNK_MAX emits frames at twice their real
-   * offsets (second frame at 2568 instead of 1284) and leaves gaps the receiver
-   * can never fill. That is its own defect, logged as #38; reproducing it here
-   * would replace the §4.1 question this file exists to answer with a
-   * reassembly question. */
-  uint64_t off = 0;
-  while (off < send_bytes) {
-    uint64_t n = send_bytes - off;
-    if (n > CHUNK) n = CHUNK;
+  /* The #12 cases split the write into one sub-chunk per call on purpose: a single
+   * call bigger than YAWT_Q_STREAM_CHUNK_MAX hits #38 (every frame after the first
+   * carries twice its intended offset), and that would answer a reassembly question
+   * instead of the §4.1 ordering question these cases exist for. The #38 case asks
+   * for the split to be off, and must not need it once the bug is fixed. */
+  if (!g_split_writes) {
     YAWT_Q_IoVec_t iov;
-    iov.buf = g_payload + off;
-    iov.len = (size_t)n;
+    iov.buf = g_payload;
+    iov.len = (size_t)send_bytes;
     if (YAWT_q_con_send_stream(g_con, sid, &iov, 1, 0) != YAWT_Q_OK) return 4;
-    off += n;
+  } else {
+    uint64_t off = 0;
+    while (off < send_bytes) {
+      uint64_t n = send_bytes - off;
+      if (n > CHUNK) n = CHUNK;
+      YAWT_Q_IoVec_t iov;
+      iov.buf = g_payload + off;
+      iov.len = (size_t)n;
+      if (YAWT_q_con_send_stream(g_con, sid, &iov, 1, 0) != YAWT_Q_OK) return 4;
+      off += n;
+    }
   }
   g_sent = 1;
 
@@ -275,16 +298,24 @@ static void _snapshot(Outcome_t *out) {
   YAWT_Q_StreamUserData_t *sud = YAWT_q_con_get_stream_userdata(g_con, g_rx_stream_id);
   if (sud) {
     YAWT_Q_Stream_t *m = (YAWT_Q_Stream_t *)sud->user_data[YAWT_UD_QUIC];
-    if (m) out->stream_limit = m->fc.rx_max_data;
+    if (m) {
+      out->stream_limit = m->fc.rx_max_data;
+      out->rx_next = m->rx_next_offset;
+      out->rx_highest = m->rx_highest_offset;
+    }
   }
 }
 
-/* One end-to-end scenario: the client advertises conn_limit and stream_limit,
- * the server then writes peer_send bytes, and the caller says what the client
- * must do about it. expect_fc_event is the honest-peer half of the same ordering:
- * crossing 75% has to warn and grow even when enforcing comes first. */
+/* One end-to-end scenario: the client advertises conn_limit and stream_limit, the
+ * server then writes peer_send bytes, and the caller says what the client must do
+ * about it. expect_fc_event is the honest-peer half of the same ordering: crossing
+ * 75% has to warn and grow even when enforcing comes first. split_writes controls
+ * the sender: 1 issues one con_send_stream per CHUNK (the #12 cases, which need the
+ * frames to be addressed correctly to be about flow control at all), 0 issues the
+ * whole write in one call and lets the library chunk it, which is #38's subject. */
 static void _run_case(const char *label, uint64_t conn_limit, uint64_t stream_limit,
-                      uint64_t peer_send, int expect_close, int expect_fc_event) {
+                      uint64_t peer_send, int expect_close, int expect_fc_event,
+                      int split_writes) {
   int failures_before = g_failures;
   g_cases++;
   int case_no = g_cases;
@@ -292,6 +323,7 @@ static void _run_case(const char *label, uint64_t conn_limit, uint64_t stream_li
   g_expect_bytes = peer_send;
   g_connected = 0;
   g_sent = 0;
+  g_split_writes = split_writes;
   g_rx_stream_id = 0;
   g_is_server = 0;
   g_con = NULL;
@@ -384,6 +416,19 @@ static void _run_case(const char *label, uint64_t conn_limit, uint64_t stream_li
             (unsigned long long)snap.close_code);
     _expect(snap.delivered == peer_send, "delivered %llu of %llu bytes",
             (unsigned long long)snap.delivered, (unsigned long long)peer_send);
+
+    /* Offset integrity, the #38 invariant. Both hold for every honest peer: the
+     * highest offset the wire claimed is the size of the write (a doubled offset
+     * pushes it past the end and strands the tail as a gap), and nothing was
+     * delivered out of order. */
+    _expect(snap.rx_highest == peer_send,
+            "peer frames reached offset %llu for a %llu byte write: offsets doubled on the wire (#38)",
+            (unsigned long long)snap.rx_highest, (unsigned long long)peer_send);
+    _expect(snap.rx_next == peer_send, "reassembly stopped at %llu of %llu bytes",
+            (unsigned long long)snap.rx_next, (unsigned long long)peer_send);
+    _expect(snap.offset_discontiguous == 0,
+            "%d delivered frame(s) did not start where the previous one ended",
+            snap.offset_discontiguous);
 
     if (expect_fc_event) {
       _expect(snap.fc_events >= 1, "crossing the 75%% threshold fired no flow-control event");
@@ -485,13 +530,17 @@ int main(void) {
 
   /* #12: a frame that breaks the limit has to be caught before the auto-raise
    * can forgive it, at both levels of §4.1. */
-  _run_case("stream limit overshoot", BIG, FC_LIMIT, OVERSHOOT, 1, 0);
-  _run_case("connection limit overshoot", FC_LIMIT, BIG, OVERSHOOT, 1, 0);
+  _run_case("stream limit overshoot", BIG, FC_LIMIT, OVERSHOOT, 1, 0, 1);
+  _run_case("connection limit overshoot", FC_LIMIT, BIG, OVERSHOOT, 1, 0, 1);
 
   /* And enforcing first must cost an honest peer nothing. */
-  _run_case("threshold warns and grows", BIG, FC_LIMIT, NEAR, 0, 1);
-  _run_case("exactly at the limit is legal", BIG, FC_LIMIT, EXACT, 0, 1);
-  _run_case("below the threshold stays quiet", BIG, FC_LIMIT, QUIET, 0, 0);
+  _run_case("threshold warns and grows", BIG, FC_LIMIT, NEAR, 0, 1, 1);
+  _run_case("exactly at the limit is legal", BIG, FC_LIMIT, EXACT, 0, 1, 1);
+  _run_case("below the threshold stays quiet", BIG, FC_LIMIT, QUIET, 0, 0, 1);
+
+  /* #38: the library's own chunking has to address those chunks correctly. Limits
+   * are wide open here so this can only fail on offsets, never on flow control. */
+  _run_case("one write, several frames", BIG, BIG, MULTIFRAME, 0, 0, 0);
 
   if (g_failures) {
     printf("%d check(s) failed across %d cases\n", g_failures, g_cases);
