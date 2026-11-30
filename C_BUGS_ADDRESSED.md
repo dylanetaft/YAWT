@@ -47,7 +47,7 @@ API/event mistakes or narrow edge cases.
 | 12 | QUIC flow control | Auto-raise runs before the hard limit check, so an overshoot can be forgiven | Medium | Fixed in C: §4.1 checks now run before any limit growth, covered by `tests/test_fc_limits.c` | `b820d75` |
 | 13 | QUIC events | `DATA_BLOCKED` / `STREAM_DATA_BLOCKED` are reported as the TX side with the send counters | Low | Fixed in C: BLOCKED events are now `*_RX` with our advertised limit and RX counters; preemptive send checks keep `*_TX`. Not an RFC violation; wire behavior was already correct | `d728f71` |
 | 14 | QUIC `_maint_retransmit` | Hitting `retransmit_max` stopped retries and left the connection open | Medium | Fixed in C: backoff caps at 4s and retries continue; idle timeout reaps a silent peer. Not Rust's close. | Design §6.1 #10; `FLOW_CONTROL.md` §4.4 |
-| 15 | H3 client / QPACK | `h3_client` against rfc-editor died mid-download with `PROTOCOL_VIOLATION` (framing / QPACK) | High | C later had related fixes; whether the live failure is gone in C is **unverified**. Rust client succeeded 2026-11-25 | `grok_findings.md`; t60s1, t61s2; see also #31–#36 |
+| 15 | H3 client / QPACK | `h3_client` against rfc-editor died mid-download with `PROTOCOL_VIOLATION` (framing / QPACK) | High | Verified fixed in C: live rfc-editor fetch 2026-11-30, 3/3 clean (200, full body, no violation) | `grok_findings.md`; t60s1, t61s2; fixed by #31–#36 |
 | 16 | QUIC PN / RFC 9000 §12.3 | Packet number 0 was discarded as a duplicate; later, only a high-water mark was kept so reordered PNs were dropped | High | Fixed in C | `eb73b0c`, `4de14ff`, `e30c5aa` |
 | 17 | QUIC frames | PING was not allowed in Initial or Handshake packets | Medium | Fixed in C | `ba50161` |
 | 18 | QUIC flow control | Initial per-stream limits mixed up local vs remote / bidi vs uni | Medium | Fixed in C | `852a4dd`, `0f43c7e` |
@@ -71,7 +71,7 @@ API/event mistakes or narrow edge cases.
 | 36 | WT capsules `src/wt.c` | `CLOSE_SESSION` application error code was parsed as a varint; draft-15 §6 says 32-bit big-endian | High | Fixed in C | `09bfee3` |
 | 37 | QUIC `src/quic.c` | A frame of unknown type closed with `PROTOCOL_VIOLATION`; RFC 9000 §12.4 requires `FRAME_ENCODING_ERROR` | High (MUST) | Fixed in C: `FRAME_ENCODING_ERROR`, reporting the offending frame type (§19.19) | `298e214` |
 | 38 | QUIC `src/quic_connection.c` | In a multi-chunk write, every STREAM frame after the first carries twice its intended offset, so the stream never reassembles | High | Fixed in C: encoder base hoisted above the chunking loop, covered by `tests/test_fc_limits.c` | `31c0b99` |
-| 39 | QUIC `src/quic_connection.c` | The client's own odcid entry in the process-wide `_hash_odcid` shadows the server connection's identical key, so one process cannot host both ends of a connection | High | Fixed in C: generation-namespaced composite CID keys (`YAWT_Q_CidKey_t`); `con_listen` anchors server endpoints, `con_rx`/`find_by_cid` require a parent scope; `tests/test_fc_limits.c` now single-process with two-clients and two-servers regression cases | `86b0fd6` |
+| 39 | QUIC `src/quic_connection.c` | The client's own odcid entry in the process-wide `_hash_odcid` shadows the server connection's identical key, so one process cannot host both ends of a connection | High | Fixed in C: generation-namespaced composite CID keys (`YAWT_Q_CidKey_t`); `con_listen` anchors server endpoints, `con_rx`/`find_by_cid` require a parent scope; `tests/test_fc_limits.c` now single-process with two-clients and two-servers regression cases | `d031d72` |
 
 Rust-only fuzz bugs found after stream freeing was added (local-stream
 resurrection, `8768142`; a finished HTTP/3 stream treated as a pending
@@ -633,6 +633,15 @@ commit `039ef7c`).
 
 **Rust port.** The Rust client does not reproduce the failure. That does
 not by itself prove the C client is fixed.
+
+**Verification (2026-11-30).** Re-run live against the current C tree
+(`d031d72`): three consecutive `h3_client` fetches of
+`https://www.rfc-editor.org/rfc/rfc9114.txt` — HTTP `:status` 200, the full
+155,206-byte body reassembled (stream totals identical across runs; the
+644-byte surplus over the file size is H3 HEADERS/DATA framing counted in
+the stream offset), `fin` delivered, exit 0. Zero `PROTOCOL_VIOLATION`
+occurrences; the peer never sent a CONNECTION_CLOSE. The June failure did
+not reproduce; #31–#36 resolved it. Item closed.
 
 ### TLS
 
