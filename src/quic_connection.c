@@ -267,12 +267,19 @@ static uint64_t _next_generation = 1;
 
 YAWT_Q_Context_t *YAWT_q_con_create(YAWT_Q_Con_Create_Info_t *info) {
   if (info == NULL) return NULL;
+  // Public entry: reject illegal CID lengths up front, before any allocation,
+  // so the cid_set calls below are infallible (RFC 9000 §5.1, max 20).
+  if (info->peer_cid.len > YAWT_Q_CID_LEN || info->original_dcid.len > YAWT_Q_CID_LEN) {
+    YAWT_LOG(YAWT_LOG_ERROR, "con_create: illegal CID length (peer=%u odcid=%u)",
+             info->peer_cid.len, info->original_dcid.len);
+    return NULL;
+  }
   YAWT_Q_Context_t *con = calloc(1, sizeof(YAWT_Q_Context_t));
   if (!con) return NULL;
   con->cid.generation = info->generation;
   con->cid.cid.len = YAWT_Q_CID_LEN;
   YAWT_q_crypto_random_nonce(con->cid.cid.id, con->cid.cid.len);
-  YAWT_q_cid_set(&con->peer_cid, info->peer_cid.id, info->peer_cid.len);
+  (void)YAWT_q_cid_set(&con->peer_cid, info->peer_cid.id, info->peer_cid.len);
   con->version = 0;
   con->recv_buffer = ANB_slab_create(4096);
   con->tx_buffer = ANB_slab_create(4096);
@@ -306,7 +313,7 @@ YAWT_Q_Context_t *YAWT_q_con_create(YAWT_Q_Con_Create_Info_t *info) {
 
   // Temporary index by original DCID (removed once client uses our real CID)
   con->original_dcid.generation = info->generation;
-  YAWT_q_cid_set(&con->original_dcid.cid, info->original_dcid.id, info->original_dcid.len);
+  (void)YAWT_q_cid_set(&con->original_dcid.cid, info->original_dcid.id, info->original_dcid.len);
   if (con->original_dcid.cid.len > 0) {
     HASH_ADD(hh_odcid, _hash_odcid, original_dcid, sizeof(uint64_t) + con->original_dcid.cid.len, con);
   }
@@ -328,8 +335,8 @@ YAWT_Q_Context_t *YAWT_q_con_connect(YAWT_Q_Con_Create_Info_t *info, double now)
   YAWT_Q_Cid_t dcid;
   dcid.len = YAWT_Q_CID_LEN;
   YAWT_q_crypto_random_nonce(dcid.id, dcid.len);
-  YAWT_q_cid_set(&info->peer_cid, dcid.id, dcid.len);
-  YAWT_q_cid_set(&info->original_dcid, dcid.id, dcid.len);
+  (void)YAWT_q_cid_set(&info->peer_cid, dcid.id, dcid.len);   // minted 20, legal by construction
+  (void)YAWT_q_cid_set(&info->original_dcid, dcid.id, dcid.len);
 
   YAWT_Q_Context_t *con = YAWT_q_con_create(info);
   if (!con) return NULL;
@@ -496,10 +503,12 @@ void YAWT_q_con_close(YAWT_Q_Context_t *con, uint64_t error_code) {
             YAWT_q_cid_to_hex(&con->cid.cid), error_code);
 }
 
-void YAWT_q_con_update_peer_cid(YAWT_Q_Context_t *con, const YAWT_Q_Cid_t *new_cid) {
-  if (!con || !new_cid || new_cid->len == 0) return;
-  YAWT_q_cid_set(&con->peer_cid, new_cid->id, new_cid->len);
+YAWT_Err_t YAWT_q_con_update_peer_cid(YAWT_Q_Context_t *con, const YAWT_Q_Cid_t *new_cid) {
+  if (!con || !new_cid || new_cid->len == 0) return YAWT_Q_ERR_INVALID_PARAM;
+  YAWT_Err_t err = YAWT_q_cid_set(&con->peer_cid, new_cid->id, new_cid->len);
+  if (err != YAWT_Q_OK) return err;   // peer_cid untouched on rejection
   YAWT_LOG(YAWT_LOG_INFO, "Peer CID updated: %s", YAWT_q_cid_to_hex(&con->peer_cid));
+  return YAWT_Q_OK;
 }
 
 void YAWT_q_con_set_user_data(YAWT_Q_Context_t *con, YAWT_Q_UserDataSlot_t slot, void *p) {
@@ -1315,7 +1324,8 @@ static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
       case YAWT_Q_FRAME_RETIRE_CONNECTION_ID:
         // Ignored: YAWT advertises one connection ID and never sends
         // NEW_CONNECTION_ID, so there is no issued-CID pool to retire from.
-        // Acting on this needs the CID set work (#9).
+        // Acting on this needs the CID pool (migration) work, not just the
+        // length validation landed for #9.
         YAWT_LOG(YAWT_LOG_INFO, "RETIRE_CONNECTION_ID received: seq=%lu (ignored)",
                  frame.retire_connection_id.seq_num);
         break;
@@ -1419,8 +1429,8 @@ void YAWT_q_con_rx(uint8_t *data, size_t len, YAWT_Q_Crypto_Cred_t *cred,
       info.is_server = 1;
       info.cred = cred;
       info.generation = generation;  // server children share the endpoint namespace
-      YAWT_q_cid_set(&info.peer_cid, pkt.src_cid.id, pkt.src_cid.len);
-      YAWT_q_cid_set(&info.original_dcid, pkt.dest_cid.id, pkt.dest_cid.len);
+      (void)YAWT_q_cid_set(&info.peer_cid, pkt.src_cid.id, pkt.src_cid.len);       // parser-validated <= 20
+      (void)YAWT_q_cid_set(&info.original_dcid, pkt.dest_cid.id, pkt.dest_cid.len);
       info.peer_addr = *peer_addr;
       con = YAWT_q_con_create(&info);
       if (!con) {
@@ -1440,7 +1450,7 @@ void YAWT_q_con_rx(uint8_t *data, size_t len, YAWT_Q_Crypto_Cred_t *cred,
     if (con->role == YAWT_Q_ROLE_CLIENT && pkt.type == YAWT_Q_PKT_TYPE_INITIAL
         && con->peer_cid.len > 0 && pkt.src_cid.len > 0
         && memcmp(con->peer_cid.id, pkt.src_cid.id, pkt.src_cid.len) != 0) {
-      YAWT_q_cid_set(&con->peer_cid, pkt.src_cid.id, pkt.src_cid.len);
+      (void)YAWT_q_cid_set(&con->peer_cid, pkt.src_cid.id, pkt.src_cid.len);   // parser-validated <= 20
       YAWT_LOG(YAWT_LOG_INFO, "Client: updated peer CID to server SCID=%s",
                 YAWT_q_cid_to_hex(&con->peer_cid));
     }
@@ -1540,10 +1550,11 @@ void YAWT_q_con_rx(uint8_t *data, size_t len, YAWT_Q_Crypto_Cred_t *cred,
 
     // The frame errors still reaching here all map to PROTOCOL_VIOLATION: a
     // frame in a packet type where it is not permitted (§12.4 MUST), a packet
-    // with no frames (§12.4 MUST), or a truncated frame body (the spec names no
-    // code for that; it stays a framing error). FRAME_ENCODING_ERROR never
-    // arrives, because _handle_frames closed with it already and
-    // YAWT_q_con_close is a no-op once _is_closing(con).
+    // with no frames (§12.4 MUST), a truncated frame body (the spec names no
+    // code for that; it stays a framing error), or an illegal-length CID in
+    // NEW_CONNECTION_ID (§5.1; the peer proved its keys, so closing is safe).
+    // FRAME_ENCODING_ERROR never arrives, because _handle_frames closed with
+    // it already and YAWT_q_con_close is a no-op once _is_closing(con).
     if (res.err != YAWT_Q_OK) {
       YAWT_q_con_close(con, YAWT_Q_ERR_PROTOCOL_VIOLATION);
       continue;

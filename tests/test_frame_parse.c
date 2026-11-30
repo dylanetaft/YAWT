@@ -163,6 +163,44 @@ void test_frame_unknown_type_varint_unreadable(void) {
   TEST_ASSERT_EQUAL_UINT64(0, frame.type);
 }
 
+// NEW_CONNECTION_ID (§19.15): 0x18, seq, retire_prior_to, len, CID, 16-byte
+// reset token. The parser accepts the frame (it was dropped on #1), and #9
+// splits its length checks: an over-long CID is an illegal VALUE (§5.1) and
+// must be distinguishable from a truncated body, because con_rx closes on it.
+void test_frame_new_cid_valid(void) {
+  uint8_t buf[2 + 1 + 1 + 20 + 16] = {0x18, 0x01, 0x00, 20};
+  for (int i = 0; i < 20; i++) buf[4 + i] = (uint8_t)i;
+  YAWT_Q_ReadCursor_t rc;
+  YAWT_Q_Frame_t frame;
+  parse(&rc, buf, sizeof(buf), &frame);
+  TEST_ASSERT_EQUAL(YAWT_Q_OK, rc.err);
+  TEST_ASSERT_EQUAL(YAWT_Q_FRAME_NEW_CONNECTION_ID, frame.type);
+  TEST_ASSERT_EQUAL_UINT64(1, frame.new_connection_id.seq_num);
+  TEST_ASSERT_EQUAL_UINT8(20, frame.new_connection_id.cid.len);
+  TEST_ASSERT_EQUAL_INT(sizeof(buf), (int)rc.cursor);
+}
+
+void test_frame_new_cid_overlong(void) {
+  /* len 21 > RFC 9000 §5.1 max: a value error, not a short buffer. */
+  uint8_t buf[2 + 1 + 1 + 21 + 16];
+  memset(buf, 0, sizeof(buf));
+  buf[0] = 0x18; buf[1] = 0x01; buf[2] = 0x00; buf[3] = 21;
+  YAWT_Q_ReadCursor_t rc;
+  YAWT_Q_Frame_t frame;
+  parse(&rc, buf, sizeof(buf), &frame);
+  TEST_ASSERT_EQUAL(YAWT_Q_ERR_CID_TOO_LONG, rc.err);
+}
+
+void test_frame_new_cid_truncated(void) {
+  /* Claims an 18-byte CID + token but the buffer ends early: still SHORT_BUFFER,
+   * the distinction from test_frame_new_cid_overlong is the point. */
+  uint8_t buf[] = {0x18, 0x01, 0x00, 18, 0x01, 0x02, 0x03};
+  YAWT_Q_ReadCursor_t rc;
+  YAWT_Q_Frame_t frame;
+  parse(&rc, buf, sizeof(buf), &frame);
+  TEST_ASSERT_EQUAL(YAWT_Q_ERR_SHORT_BUFFER, rc.err);
+}
+
 void test_frame_parse_register(void) {
   RUN_TEST(test_frame_ack_ecn_valid);
   RUN_TEST(test_frame_ack_ecn_range_underflow);
@@ -174,6 +212,9 @@ void test_frame_parse_register(void) {
   RUN_TEST(test_frame_streams_blocked_bidi);
   RUN_TEST(test_frame_streams_blocked_uni);
   RUN_TEST(test_frame_retire_connection_id);
+  RUN_TEST(test_frame_new_cid_valid);
+  RUN_TEST(test_frame_new_cid_overlong);
+  RUN_TEST(test_frame_new_cid_truncated);
   RUN_TEST(test_frame_unknown_is_frame_encoding_error);
   RUN_TEST(test_frame_unknown_overlong_type);
   RUN_TEST(test_frame_unknown_type_varint_unreadable);

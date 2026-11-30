@@ -55,15 +55,21 @@ typedef struct YAWT_Q_Cid_t {
  * @brief Set a Connection ID.
  * @param dst Destination CID struct.
  * @param id Source byte array.
- * @param len Length of the source byte array. Truncated to 20 if > 20.
+ * @param len Length of the source byte array. Must be <= 20 (RFC 9000 §5.1).
+ * @return YAWT_Q_OK, or YAWT_Q_ERR_CID_TOO_LONG if len is illegal.
+ * @note Over-long CIDs are rejected, never truncated: a length byte above 20
+ *       is a protocol violation, and copying it into the 20-byte id[] would
+ *       read past the source. On rejection dst is left untouched.
  */
-static inline void YAWT_q_cid_set(YAWT_Q_Cid_t *dst, const uint8_t *id, uint8_t len) {
-  if (len > 20) {
-    len = 20;
-    YAWT_LOG(YAWT_LOG_ERROR, "CID length %u exceeds max, truncating to 20", len);
+static inline YAWT_Err_t YAWT_q_cid_set(YAWT_Q_Cid_t *dst, const uint8_t *id, uint8_t len) {
+  if (len > sizeof(dst->id)) {
+    YAWT_LOG(YAWT_LOG_ERROR, "CID length %u exceeds max %u, rejecting",
+             len, (unsigned)sizeof(dst->id));
+    return YAWT_Q_ERR_CID_TOO_LONG;
   }
   dst->len = len;
   memcpy(dst->id, id, len);
+  return YAWT_Q_OK;
 }
 
 /**

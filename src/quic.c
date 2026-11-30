@@ -706,8 +706,12 @@ void YAWT_q_parse_frame(YAWT_Q_ReadCursor_t *rc, YAWT_Q_Packet_Type_t pkt_type,
       if (rc->err != YAWT_Q_OK) return;
       if (rc->cursor >= rc->len) { rc->err = YAWT_Q_ERR_SHORT_BUFFER; return; }
       out->new_connection_id.cid.len = rc->data[rc->cursor++];
-      if (out->new_connection_id.cid.len > 20 ||
-          rc->cursor + out->new_connection_id.cid.len + 16 > rc->len) {
+      // RFC 9000 §5.1: a CID is at most 20 bytes. Unlike a truncated body,
+      // this is an illegal VALUE — the frame was decrypted under Application
+      // keys, so the peer is proven; _handle_frames con_rx maps it to a
+      // PROTOCOL_VIOLATION close (§19.19).
+      if (out->new_connection_id.cid.len > 20) { rc->err = YAWT_Q_ERR_CID_TOO_LONG; return; }
+      if (rc->cursor + out->new_connection_id.cid.len + 16 > rc->len) {
         rc->err = YAWT_Q_ERR_SHORT_BUFFER; return;
       }
       memcpy(out->new_connection_id.cid.id, rc->data + rc->cursor, out->new_connection_id.cid.len);

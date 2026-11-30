@@ -6,6 +6,7 @@
 #include "test_pn_window.h"
 #include "test_ack_range.h"
 #include "test_frame_parse.h"
+#include "test_cid.h"
 
 void setUp(void) {}
 void tearDown(void) {}
@@ -20,6 +21,7 @@ int main(void) {
     test_pn_window_register();
     test_ack_range_register();
     test_frame_parse_register();
+    test_cid_register();
 
     return UNITY_END();
 }

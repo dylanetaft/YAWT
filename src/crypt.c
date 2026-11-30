@@ -509,6 +509,14 @@ YAWT_Q_Crypto_t *YAWT_q_crypto_init(YAWT_Q_Con_Role_t role, YAWT_Q_Crypto_Cred_t
     if (err) *err = YAWT_Q_ERR_INVALID_PARAM;
     return NULL;
   }
+  // Public entry: reject illegal CID lengths before copying them (RFC 9000
+  // §5.1, max 20 — also bounds the cid_set memcpy below).
+  if (original_dcid->len > YAWT_Q_CID_LEN || our_cid->len > YAWT_Q_CID_LEN) {
+    YAWT_LOG(YAWT_LOG_ERROR, "YAWT_q_crypto_init: illegal CID length (odcid=%u ours=%u)",
+             original_dcid->len, our_cid->len);
+    if (err) *err = YAWT_Q_ERR_CID_TOO_LONG;
+    return NULL;
+  }
 
   YAWT_Q_Crypto_t *crypto = calloc(1, sizeof(YAWT_Q_Crypto_t));
   if (!crypto) {

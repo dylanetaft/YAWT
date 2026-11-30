@@ -243,9 +243,12 @@ void YAWT_q_con_set_conn_rx_limit(YAWT_Q_Context_t *con, uint64_t new_limit);
  * @ingroup QUIC_Internal
  * @brief Update the peer's Connection ID.
  * @param con The QUIC connection.
- * @param new_cid The new peer Connection ID.
+ * @param new_cid The new peer Connection ID; must be 1..20 bytes (RFC 9000 §5.1).
+ * @return YAWT_Q_OK, or YAWT_Q_ERR_INVALID_PARAM (NULL/zero length) or
+ *         YAWT_Q_ERR_CID_TOO_LONG — in both error cases con->peer_cid is
+ *         left unchanged.
  */
-void YAWT_q_con_update_peer_cid(YAWT_Q_Context_t *con, const YAWT_Q_Cid_t *new_cid);
+YAWT_Err_t YAWT_q_con_update_peer_cid(YAWT_Q_Context_t *con, const YAWT_Q_Cid_t *new_cid);
 
 /**
  * @ingroup QUIC_Connection
