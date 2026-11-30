@@ -41,7 +41,7 @@ API/event mistakes or narrow edge cases.
 | 6 | TLS `src/crypt.c` | ChaCha20-Poly1305 header protection uses AES-128 | High | Fixed only in Rust (Phase 3, ring/rustls); still in C | Design §3.3 / §6.1 #9; t33s2; `_hp_cipher_for_aead` |
 | 7 | QUIC `_pn_is_acked` | `largest_ack - first_ack_range` can underflow | Medium | Fixed in C | `a1eed7d` |
 | 8 | QUIC `YAWT_q_con_rx` | `YAWT_q_con_create()` result is used before the NULL check | High | Fixed in C | `8685bd6` |
-| 9 | QUIC `YAWT_q_cid_set` | CIDs longer than 20 bytes are truncated instead of rejected | Low | Reported only; still in C | Design §6.1 #13; `include/quic_types.h:60` |
+| 9 | QUIC `YAWT_q_cid_set` | CIDs longer than 20 bytes are truncated instead of rejected | Low | Fixed in C: `cid_set` rejects (`CID_TOO_LONG`) leaving dst untouched; create/update/crypto-init guard; `NEW_CONNECTION_ID` illegal value splits from truncation, closes `PROTOCOL_VIOLATION`; `tests/test_cid.c` + frame-parse cases | `29f9c39` |
 | 10 | QUIC transport params | Peer `initial_source_connection_id` / `original_destination_connection_id` and ranges are not validated (RFC 9000 §7.3) | Medium | Reported only; still in C | Design §6.1 #12 |
 | 11 | QUIC flow control | Receive window grows from `rx_highest`, not delivered `rx_next`, so loss can fill the reorder cap and close an honest peer with `PROTOCOL_VIOLATION` | High | Fixed only in Rust (`d138db0`); still in C | `FLOW_CONTROL.md`; t44s2–t50s0 |
 | 12 | QUIC flow control | Auto-raise runs before the hard limit check, so an overshoot can be forgiven | Medium | Fixed in C: §4.1 checks now run before any limit growth, covered by `tests/test_fc_limits.c` | `b820d75` |
@@ -122,7 +122,7 @@ present (the switch ended at `STREAM_DATA_BLOCKED`, then `default`).
 - `STREAMS_BLOCKED` (0x16 / 0x17) parses and logs; reacting would need
   `MAX_STREAMS`, which is #2.
 - `RETIRE_CONNECTION_ID` parses and logs; acting on it needs an issued-CID
-  pool, which is #9.
+  pool (migration work), not #9's length validation.
 - `ACK_ECN` is accepted in Initial and Handshake packets wherever `ACK` is
   (§12.4 Table 3), and app-level `CONNECTION_CLOSE` is no longer rejected in
   0-RTT, so a peer's close is honoured instead of converted into our own
@@ -294,11 +294,27 @@ NULL check (`src/quic_connection.c:1239-1242`). The client path
 **Symptom.** A Connection ID longer than 20 bytes is silently shortened
 instead of rejected.
 
-**Root cause.** `YAWT_q_cid_set` in `include/quic_types.h:60` logs an error
-and truncates to 20.
+**Root cause.** `YAWT_q_cid_set` in `include/quic_types.h:60` logged an error
+and truncated to 20. Beyond corrupting the value, a lying `len` could make
+the truncating `memcpy` read past a 20-byte `id[]` — the public entries
+(`YAWT_q_con_create`, `YAWT_q_con_update_peer_cid`, `YAWT_q_crypto_init`)
+accepted lengths up to 255.
 
-**Fix.** Reported only. Not changed in C. Rust uses a `Cid` type that
-rejects illegal lengths.
+**Fix.** `YAWT_q_cid_set` now returns `YAWT_Err_t` and rejects
+`len > sizeof(id)` with `YAWT_Q_ERR_CID_TOO_LONG`, leaving `dst`
+untouched — no truncation mode exists. The public entries guard their
+inputs: `con_create` returns NULL before allocating,
+`YAWT_q_con_update_peer_cid` propagates the error (its signature changed
+`void` → `YAWT_Err_t`), and `crypto_init` fails with `CID_TOO_LONG`.
+Wire ingress was already safe — the long-header parser rejects over-long
+DCID/SCID length bytes (`quic.c:156/165`, pre-dates this change) — and
+`NEW_CONNECTION_ID` parsing now distinguishes the illegal *value*
+(`CID_TOO_LONG`, which closes `PROTOCOL_VIOLATION` per §19.19; safe
+because the frame decrypted under Application keys, so the peer is
+authenticated) from a truncated body (`SHORT_BUFFER`, packet dropped).
+A pre-handshake Initial with an oversized DCID stays a silent discard
+(§9), never a close. Transport-parameter CID validation (`_tp_recv`
+ignores 0x00/0x0f/0x11 entirely) remains item #10's scope.
 
 **How it was found.** Design review §6.1 #13.
 
@@ -1001,8 +1017,9 @@ message.
   on `~/yawt-worklist.md`. **Unverified; not listed in the table.**
 
 - **CID truncation (#9) and TP validation (#10)** were reported in the
-  design review and #9 is still visible in the C headers. They were not
-  fixed in C.
+  design review. #9 is fixed (see its entry); #10 is still open — the C
+  headers now reject over-long CIDs, but `_tp_recv` ignores the CID
+  transport parameters entirely.
 
 - **`445dfce` (“bug fixes, fuzzers”, 2026-07-03)** mainly adds fuzz
   targets and a few small source guards. The exact bugs, if any, are not
@@ -1039,10 +1056,11 @@ message.
 ## What this suggests, if you want a next step
 
 Remaining open items, in the agreed order: **#4** then **#5**,
-**#3**, **#11**, **#6**, **#9**, **#10**, **#2**,
-then **#15** as a live `h3_client` check. Do not start #5 alone; it
-shares counters with #4. The spin-bit RTT improvement below comes after
-all of those.
+**#3**, **#11**, **#6**, **#10**, **#2**.
+Do not start #5 alone; it shares counters with #4. The spin-bit RTT
+improvement below comes after all of those. **#9** is fixed (see its
+entry), and **#15** was verified closed by a live `h3_client` fetch of
+rfc9114.txt on 2026-11-30 (3/3 clean).
 
 **#38** was found while writing the #12 harness and has since been fixed
 (`31c0b99`); its regression case lives in `tests/test_fc_limits.c`.
