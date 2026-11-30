@@ -125,8 +125,25 @@ typedef struct {
  * @brief Connection-level counters and packet number tracking.
  */
 typedef struct {
-  uint64_t tx_count_bytes;  // Pre-validation: cumulative wire bytes for anti-amplification (RFC 9000 §8.1). Post-validation: cumulative stream body bytes for connection flow control (RFC 9000 §4.1). Zeroed on address validation.
-  uint64_t rx_count_bytes;  // Pre-validation: cumulative payload bytes for anti-amplification (RFC 9000 §8.1). Post-validation: cumulative stream body bytes for connection flow control (RFC 9000 §4.1). Zeroed on address validation.
+  // Connection flow-control meter (RFC 9000 §4.5/§19.9): stream body bytes
+  // ONLY — the MAX_DATA/initial_max_data limit is defined on the sum of
+  // stream final sizes. CRYPTO bytes, packet headers, and padding never
+  // enter these fields; §4 names the crypto layer's own buffering regime
+  // (§7.5) as the control for handshake data. Ungated and never zeroed: a
+  // STREAM frame counts whenever it is processed, including 1-RTT data that
+  // overtakes the local handshake-completion signal (§19.9 "remembered
+  // limits in Early Data" makes the validation seam irrelevant).
+  // fc_tx_bytes counts payload at enqueue time, not wire size; the
+  // enqueue-vs-send stall is C_BUGS_ADDRESSED.md #3, separate from this.
+  uint64_t fc_rx_bytes;  // stream body bytes consumed, largest-offset metering
+  uint64_t fc_tx_bytes;  // stream body bytes queued for send
+  // Anti-amplification meter (RFC 9000 §8.1): WIRE bytes — headers, CRYPTO,
+  // padding, everything on the socket — while the peer's address is
+  // unvalidated. Accumulation is self-limiting: both writers are gated on
+  // !YAWT_Q_STATE_ADDR_VALIDATED, so the values freeze at validation and
+  // remain for observability. Never used for flow control.
+  uint64_t amp_rx_bytes; // wire payload bytes received, pre-validation
+  uint64_t amp_tx_bytes; // wire bytes sent, pre-validation
   // RFC 9000 Section 12.3 - Counters for each space, indexed by YAWT_Q_Encryption_Level_t
   uint64_t next_pkt_num_tx[4];   // per encryption level: next TX packet number to send
   uint64_t next_pkt_num_rx[4];   // per encryption level: high-water RX PN + 1 (drives PN reconstruction, RFC 9000 App. A); monotonic

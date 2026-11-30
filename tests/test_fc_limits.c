@@ -1,7 +1,7 @@
 /*
- * tests/test_fc_limits.c — receive-side flow control over a real handshake.
+ * tests/test_fc_limits.c — flow control and counter accounting over a real handshake.
  *
- * Two bugs, both of which need a wire to be seen:
+ * Three things, all of which need a wire to be seen:
  *
  * C_BUGS_ADDRESSED.md #12: the RFC 9000 §4.1 hard-limit checks ran *after*
  * _preemptive_fc_*_rx_limit_check, which may double the very limit it is about to
@@ -16,6 +16,12 @@
  * receiver delivers the first chunk and then waits forever on a gap. The last case
  * here makes exactly one send_stream call for MULTIFRAME bytes, so the library has
  * to do the chunking itself, and then checks what arrived.
+ *
+ * C_BUGS_ADDRESSED.md #4: tx_count_bytes/rx_count_bytes double-counted as the
+ * §8.1 wire meter and the §4.5/§19.9 stream meter, and were zeroed at address
+ * validation. They are now split into dedicated amp_ and fc_ fields with no
+ * reset; the counter case checks the freeze, the unit purity, and that the
+ * seam is lossless.
  *
  * Single process over real UDP loopback: each case hosts the client (receiver of
  * the test data, whose §4.1 enforcement is under test) and the server (sender) in
@@ -96,6 +102,22 @@ typedef struct {
   YAWT_Q_Context_t *listener;
 } Srv_t;
 
+/* Snapshot of the four §4.5/§8.1 counters (C_BUGS_ADDRESSED.md #4), taken at
+ * EVT_CONNECTED — the instant address validation runs. amp_* must freeze
+ * there; fc_* must be intact and must never be reset. */
+typedef struct {
+  uint64_t fc_rx, fc_tx, amp_rx, amp_tx;
+} Counters_t;
+
+static Counters_t _counters(const YAWT_Q_Context_t *con) {
+  Counters_t c;
+  c.fc_rx = con->stats.fc_rx_bytes;
+  c.fc_tx = con->stats.fc_tx_bytes;
+  c.amp_rx = con->stats.amp_rx_bytes;
+  c.amp_tx = con->stats.amp_tx_bytes;
+  return c;
+}
+
 /* One client (receiver) and the server connection paired with it (sender).
  * A server con belongs to the pair whose client address it talks to. */
 typedef struct {
@@ -112,6 +134,8 @@ typedef struct {
 
   YAWT_Q_Context_t *srv_con;      /* server con serving this client; captured from events */
   int srv_connected;
+  Counters_t cli_at_conn;         /* counter snapshots at the validation seam */
+  Counters_t srv_at_conn;
 } Pair_t;
 
 static char g_tmpdir[64];
@@ -206,9 +230,11 @@ static void _on_event(YAWT_Q_Context_t *con, YAWT_Q_EventType_t evt, YAWT_Q_Even
     case YAWT_Q_EVT_CONNECTED:
       if (is_client) {
         p->connected = 1;
+        p->cli_at_conn = _counters(con);
       } else {
         p->srv_con = con;
         p->srv_connected = 1;
+        p->srv_at_conn = _counters(con);
       }
       break;
 
@@ -665,6 +691,101 @@ static void _run_two_servers_case(void) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Counter split regression (#4): amp_* freezes at validation, fc_* never resets */
+/* ------------------------------------------------------------------ */
+
+/* The shared tx_count_bytes/rx_count_bytes fields counted wire bytes while
+ * pre-validation, stream bytes after, and were zeroed at the seam. The split
+ * gives each RFC meter its own field (§8.1 wire vs §4.5/§19.9 stream), and
+ * deleting the reset closes the erasure race: a stream frame that overtakes
+ * the local handshake-completion signal — UDP reordering today, 0-RTT if it
+ * is ever implemented — keeps counting.
+ *
+ * The reordering itself cannot be produced by an in-order loopback socket, so
+ * the case stands in for it by pre-loading the client's fc_rx_bytes before
+ * the handshake finishes: the old code zeroed exactly that field moments
+ * before EVT_CONNECTED fired, so the seam assertion is what a reset reintroduction
+ * would trip. The rest pins the unit purity on the honest path. */
+static void _run_counter_case(void) {
+  const char *label = "amp/fc counter split";
+  int failures_before = g_failures;
+  _case_begin(label);
+  Srv_t *srv = _srv_add();
+  if (!srv) { _case_end(); return; }
+
+  const uint64_t POKED = 12345;   /* < BIG: neither enforcement nor threshold reacts */
+
+  YAWT_q_con_set_event_handler(_on_event);
+  _pair_add(srv, BIG, BIG, MULTIFRAME, 0);
+  Pair_t *p = &g_pairs[0];
+  if (!p->con) { _case_end(); return; }
+  p->con->stats.fc_rx_bytes = POKED;
+
+  double t0 = _now();
+  _pump(t0 + 5.0, _pred_all_connected);
+  if (!_pred_all_connected()) { _report("handshake did not complete"); _case_end(); return; }
+
+  /* The seam: bytes counted before validation survive it (the erasure fix),
+   * and the amp window has real wire bytes in it — Initial/Handshake traffic
+   * both directions, which no longer shares a field with flow control. */
+  _expect(p->cli_at_conn.fc_rx == POKED,
+          "fc_rx_bytes was %llu at EVT_CONNECTED, expected poked %llu: the reset is back",
+          (unsigned long long)p->cli_at_conn.fc_rx, (unsigned long long)POKED);
+  _expect(p->cli_at_conn.amp_tx > 0, "client sent pre-validation wire but amp_tx froze at 0");
+  _expect(p->cli_at_conn.amp_rx > 0, "client received pre-validation wire but amp_rx is 0");
+  _expect(p->srv_at_conn.amp_rx > 0, "server saw no wire bytes before validation");
+  _expect(p->srv_at_conn.fc_rx == 0,
+          "server fc_rx is %llu before any stream data: wire bytes are polluting it",
+          (unsigned long long)p->srv_at_conn.fc_rx);
+  _expect(p->cli_at_conn.fc_tx == 0,
+          "client fc_tx is %llu, expected 0: its pre-validation handshake wire bytes are "
+          "flow-control-polluting again",
+          (unsigned long long)p->cli_at_conn.fc_tx);
+
+  _server_send(p);
+  _pump(t0 + 5.0, _pred_decided);
+
+  /* Steady state: fc is stream body bytes exactly, on both sides of the
+   * metering (rx by largest offset, tx by queued payload), and includes the
+   * pre-seam stand-in. delivered == fc_rx - POKED ties it to the wire. */
+  _expect(p->out.delivered == MULTIFRAME, "delivered %llu of %llu bytes",
+          (unsigned long long)p->out.delivered, (unsigned long long)MULTIFRAME);
+  _expect(p->con->stats.fc_rx_bytes == POKED + MULTIFRAME,
+          "client fc_rx_bytes is %llu, expected %llu (poked + stream bytes, never reset)",
+          (unsigned long long)p->con->stats.fc_rx_bytes,
+          (unsigned long long)(POKED + MULTIFRAME));
+  _expect(p->srv_con->stats.fc_tx_bytes == MULTIFRAME,
+          "server fc_tx_bytes is %llu, expected %llu (queued payload, not wire size)",
+          (unsigned long long)p->srv_con->stats.fc_tx_bytes,
+          (unsigned long long)MULTIFRAME);
+  _expect(p->con->stats.fc_tx_bytes == 0,
+          "client fc_tx_bytes is %llu, expected 0: the client queued no stream data",
+          (unsigned long long)p->con->stats.fc_tx_bytes);
+  _expect(p->srv_con->stats.fc_rx_bytes == 0,
+          "server fc_rx_bytes is %llu, expected 0: CRYPTO handshake bytes must not count",
+          (unsigned long long)p->srv_con->stats.fc_rx_bytes);
+
+  /* Frozen: the ADDR_VALIDATED gates hold the amp pair still forever after. */
+  Counters_t cli_now = _counters(p->con), srv_now = _counters(p->srv_con);
+  _expect(cli_now.amp_rx == p->cli_at_conn.amp_rx && cli_now.amp_tx == p->cli_at_conn.amp_tx,
+          "client amp pair moved after validation: %llu/%llu -> %llu/%llu",
+          (unsigned long long)p->cli_at_conn.amp_rx, (unsigned long long)p->cli_at_conn.amp_tx,
+          (unsigned long long)cli_now.amp_rx, (unsigned long long)cli_now.amp_tx);
+  _expect(srv_now.amp_rx == p->srv_at_conn.amp_rx && srv_now.amp_tx == p->srv_at_conn.amp_tx,
+          "server amp pair moved after validation: %llu/%llu -> %llu/%llu",
+          (unsigned long long)p->srv_at_conn.amp_rx, (unsigned long long)p->srv_at_conn.amp_tx,
+          (unsigned long long)srv_now.amp_rx, (unsigned long long)srv_now.amp_tx);
+
+  /* fc monotonic across and past the seam — nothing decreases, ever. */
+  _expect(cli_now.fc_rx >= p->cli_at_conn.fc_rx, "client fc_rx went backwards");
+  _expect(srv_now.fc_tx >= p->srv_at_conn.fc_tx, "server fc_tx went backwards");
+
+  _pump(_now() + 0.3, NULL);
+  _case_end();
+  if (g_failures == failures_before) printf("PASS [%s]\n", label);
+}
+
+/* ------------------------------------------------------------------ */
 /* Scaffolding                                                         */
 /* ------------------------------------------------------------------ */
 
@@ -734,6 +855,10 @@ int main(void) {
   /* Generation-namespaced CID lookup: endpoints coexisting in one process. */
   _run_two_clients_case();
   _run_two_servers_case();
+
+  /* #4: the amp/fc split — validation freezes the amp window, flow
+   * control is stream-only, and the seam no longer erases counted bytes. */
+  _run_counter_case();
 
   gnutls_global_deinit();
   if (g_failures) {

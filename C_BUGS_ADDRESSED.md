@@ -36,7 +36,7 @@ API/event mistakes or narrow edge cases.
 | 1 | QUIC `src/quic.c` | `YAWT_q_parse_frame` has no cases for ACK_ECN, NEW_TOKEN, STREAMS_BLOCKED, or RETIRE_CONNECTION_ID | High | Fixed in C: all four parse and dispatch; ACK_ECN's ACK is processed, its ECN counts ignored | `89bf383` |
 | 2 | QUIC `src/quic_connection.c` | Stream metadata is never freed; `MAX_STREAMS` is never sent; no RX `STREAM_LIMIT_ERROR` | High | Fixed only in Rust (Phase 2); still in C | Design §6.1 #5; t13s1 |
 | 3 | QUIC `_drain_tx` | Send gate holds *all* STREAM frames once total queued bytes exceed the window | Medium | Fixed only in Rust (Phase 2); still in C | Design §6.1 #6; t13s1; `FLOW_CONTROL.md` §4.4 |
-| 4 | QUIC stats | `tx_count_bytes` / `rx_count_bytes` serve both flow control and anti-amplification, and are reset at handshake completion | Medium | Fixed only in Rust; still in C | Design §6.1 #7; `FLOW_CONTROL.md` §4.4 |
+| 4 | QUIC stats | Flow-control and anti-amplification counters shared the same fields, and were zeroed at address validation | Medium | Fixed in C: split into `fc_rx_bytes`/`fc_tx_bytes` (§4.5 stream bodies, never reset) and `amp_rx_bytes`/`amp_tx_bytes` (§8.1 wire, gated at validation); reset deleted at the completion seam; `test_fc_limits.c` counter case | this change |
 | 5 | QUIC `_drain_tx` | Anti-amplification is log-only (“TEMPORARILY DISABLED”) | High | Fixed only in Rust (Phase 2); still in C | Design §6.1 #8; t13s1; `quic_connection.c:1397` |
 | 6 | TLS `src/crypt.c` | ChaCha20-Poly1305 header protection uses AES-128 | High | Fixed only in Rust (Phase 3, ring/rustls); still in C | Design §3.3 / §6.1 #9; t33s2; `_hp_cipher_for_aead` |
 | 7 | QUIC `_pn_is_acked` | `largest_ack - first_ack_range` can underflow | Medium | Fixed in C | `a1eed7d` |
@@ -192,7 +192,7 @@ frames for that stream (or, at the connection level, no STREAM frames at
 all) go out until the peer happens to raise the limit.
 
 **Root cause.** `_drain_tx` gates on total bytes **queued**
-(`tx_next_offset` / `tx_count_bytes`) rather than on each frame's end
+(`tx_next_offset` / `fc_tx_bytes`, named `tx_count_bytes` before the #4 split) rather than on each frame's end
 offset. Frames that would fit inside the window are held back with the rest.
 
 **Fix.** Rust checks each frame against `tx_max` and `fc_tx_sent` when
@@ -205,18 +205,56 @@ building a packet (Phase 2). Not changed in C.
 
 #### 4. Flow-control and anti-amplification share counters
 
-**Symptom.** Connection flow-control counters are reset to 0 when address
-validation completes, because the same fields are used as wire-byte counts
-for anti-amplification.
+**Symptom.** `tx_count_bytes` / `rx_count_bytes` carried two different
+quantities: wire bytes for anti-amplification before address validation,
+stream body bytes for connection flow control after, zeroed at the
+transition. The flow-control total therefore lost any stream bytes
+counted before the seam, and handshake wire bytes polluted the
+flow-control checks while still pre-validation.
 
-**Root cause.** `tx_count_bytes` / `rx_count_bytes` do both jobs
-(design §6.1 #7; `FLOW_CONTROL.md` §4.4).
+**Root cause.** One field, two meters. `include/quic.h` documented the
+phase switch as a choice, and it was one — but the choice was only
+safe under an unstated precondition: no stream data before validation.
+That held while 0-RTT was unimplemented, and it never held under
+reordering — the 1-RTT read keys exist as soon as the server processes
+the ClientHello, so an app-data packet overtaking the Client Finished
+was counted (`quic_connection.c` STREAM handler) and then zeroed at
+completion. RFC 9000 §19.9: "All data sent in STREAM frames counts
+toward this limit ... This includes violations of remembered limits in
+Early Data" — the fc meter spans the whole connection, the seam means
+nothing to it. In the other direction §4 excludes CRYPTO bytes from
+flow control entirely, so the pre-validation pollution was equally
+wrong; with 0-RTT the same payload would have entered both meters,
+inflating the 3× denominator at the §8.1 check. Design §6.1 #7;
+`FLOW_CONTROL.md` §4.4.
 
-**Fix.** Rust keeps separate `amp_*` and `fc_*` counters. Not changed in C.
+**Fix.** `YAWT_Q_Stats_t` now carries four single-purpose fields.
+`fc_rx_bytes` / `fc_tx_bytes` count stream body bytes only (§4.5/§19.9:
+largest-offset extension on receive, queued payload on send — not
+frame headers, not wire size), are written un-gated, and are never
+reset; the zeroing in the completion block is deleted.
+`amp_rx_bytes` / `amp_tx_bytes` count wire bytes (§8.1) and keep the
+`!YAWT_Q_STATE_ADDR_VALIDATED` gates, so the pair freezes at validation
+rather than being erased. Common-path numbers are unchanged —
+post-validation the old code already metered stream bytes — the
+difference is exactly the three broken corners: pollution, erasure,
+and the double-count. All enforcement, preemptive events, `.consumed`
+reporting, and the send gates follow `fc_*`; only the §8.1 check at
+`_drain_tx` reads `amp_*`, and its inputs are now honest. Enforcing
+that check is still #5.
 
-**How it was found.** Design review.
+**Tests.** New `tests/test_fc_limits.c` case "amp/fc counter split":
+`fc_rx_bytes` poked before completion must survive EVT_CONNECTED (the
+deleted reset is what the case regresses against); the amp pair is
+nonzero pre-validation and frozen after; server `fc_rx` stays 0 across
+a CRYPTO-carrying handshake; server `fc_tx` equals the exact queued
+payload; `fc_*` never decreases.
 
-**Rust port.** Yes.
+**How it was found.** Design review §6.1 #7; reclassified from
+"documented choice" to fix in the 2026-11-30 reordering analysis,
+which also made it a stated precondition for any future 0-RTT work.
+
+**Rust port.** Yes — this change adopts Rust's `amp_*`/`fc_*` split.
 
 #### 5. Anti-amplification is disabled
 
@@ -401,9 +439,9 @@ the auto-raise policy, not the check order: C grows the window from
 application has actually delivered, which is #11. What this commit buys is that a
 single frame cannot be forgiven by a limit written in the same breath.
 
-Not copied from Rust: its 16 MiB / 8 MiB flow-control defaults. Untouched: the
-`rx_count_bytes` double duty as the anti-amplification counter (#4), which this
-change only moves lines around, so that split stays mechanical.
+Not copied from Rust: its 16 MiB / 8 MiB flow-control defaults. Untouched at
+the time: the `rx_count_bytes` double duty as the anti-amplification counter,
+which this change only moved lines around; that split became #4, since fixed.
 
 **Tests.** `tests/test_fc_limits.c` — its own ctest
 (`fc_flow_control_integration`), two processes over UDP loopback, real handshake,
@@ -442,8 +480,8 @@ send-only-stream `STREAM_STATE_ERROR`) was already correct.
 
 **Fix.** C now matches Rust's our-side convention (`d728f71`): a received BLOCKED
 frame fires `YAWT_Q_FC_CONN_RX` / `YAWT_Q_FC_STREAM_RX` with
-`current_limit` = our advertised limit and `consumed` = `rx_count_bytes`
-/ `rx_highest_offset`. Preemptive send-path checks stay `*_TX`. Header
+`current_limit` = our advertised limit and `consumed` = `fc_rx_bytes`
+(then `rx_count_bytes`) / `rx_highest_offset`. Preemptive send-path checks stay `*_TX`. Header
 docs in `quic_types.h` updated to the our-side convention. The
 auto-adjust reply is untouched; basing the raise on the peer's reported
 number instead of our delivered bytes stays with #11.
@@ -1055,12 +1093,14 @@ message.
 
 ## What this suggests, if you want a next step
 
-Remaining open items, in the agreed order: **#4** then **#5**,
+Remaining open items, in the agreed order: **#5**,
 **#3**, **#11**, **#6**, **#10**, **#2**.
-Do not start #5 alone; it shares counters with #4. The spin-bit RTT
-improvement below comes after all of those. **#9** is fixed (see its
-entry), and **#15** was verified closed by a live `h3_client` fetch of
-rfc9114.txt on 2026-11-30 (3/3 clean).
+The #4 split is done, so the old "never start #5 alone" constraint is
+gone: all §8.1 inputs are dedicated `amp_*` counters now, and #5 only
+has to turn enforcement back on. The spin-bit RTT improvement below
+comes after all of those. **#9** is fixed (see its entry), and
+**#15** was verified closed by a live `h3_client` fetch of rfc9114.txt
+on 2026-11-30 (3/3 clean).
 
 **#38** was found while writing the #12 harness and has since been fixed
 (`31c0b99`); its regression case lives in `tests/test_fc_limits.c`.

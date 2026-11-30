@@ -175,12 +175,12 @@ static void _preemptive_fc_conn_rx_limit_check(YAWT_Q_Context_t *con)
   uint64_t pct = YAWT_q_security_get()->fc_threshold_percent;
   if (con->local_fc.max_data > 0 && pct > 0 && pct <= 100) {
     uint64_t conn_threshold = con->local_fc.max_data * pct / 100;
-    if (con->stats.rx_count_bytes >= conn_threshold) {
+    if (con->stats.fc_rx_bytes >= conn_threshold) {
       YAWT_Q_FlowControlInfo_t conn_info = {
         .type = YAWT_Q_FC_CONN_RX,
         .stream_id = 0,
         .current_limit = con->local_fc.max_data,
-        .consumed = con->stats.rx_count_bytes
+        .consumed = con->stats.fc_rx_bytes
       };
       YAWT_Q_EventParam_t conn_param;
       conn_param.P_EVT_FLOW_CONTROL.info = &conn_info;
@@ -221,12 +221,12 @@ static void _preemptive_fc_conn_tx_limit_check(YAWT_Q_Context_t *con)
   uint64_t pct = YAWT_q_security_get()->fc_threshold_percent;
   if (con->peer_fc.max_data > 0 && pct > 0 && pct <= 100) {
     uint64_t conn_threshold = con->peer_fc.max_data * pct / 100;
-    if (con->stats.tx_count_bytes >= conn_threshold) {
+    if (con->stats.fc_tx_bytes >= conn_threshold) {
       YAWT_Q_FlowControlInfo_t conn_info = {
         .type = YAWT_Q_FC_CONN_TX,
         .stream_id = 0,
         .current_limit = con->peer_fc.max_data,
-        .consumed = con->stats.tx_count_bytes
+        .consumed = con->stats.fc_tx_bytes
       };
       YAWT_Q_EventParam_t conn_param;
       conn_param.P_EVT_FLOW_CONTROL.info = &conn_info;
@@ -931,10 +931,14 @@ static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
         if (YAWT_q_crypto_is_handshake_complete(con->crypto) && con->original_dcid.cid.len > 0) {
           YAWT_q_con_clear_odcid(con);
 
-          // RFC 9000 §8.1: address validated after successful handshake
+          // RFC 9000 §8.1: address validated after successful handshake.
+          // This freezes the amp_* meter — its two writers are gated on the
+          // flag, so validation ends the anti-amplification window without
+          // a reset here. The fc_* counters need no transition: §4.5/§19.9
+          // meter stream bytes over the connection's whole life, and the
+          // seam previously erased stream data that overtook the local
+          // completion signal (C_BUGS_ADDRESSED.md #4).
           con->state |= YAWT_Q_STATE_ADDR_VALIDATED;
-          con->stats.rx_count_bytes = 0;
-          con->stats.tx_count_bytes = 0;
 
           YAWT_LOG(YAWT_LOG_INFO, "Peer flow control: max_data=%lu, streams_bidi=%lu, streams_uni=%lu",
                     con->peer_fc.max_data, con->peer_fc.max_streams_bidi, con->peer_fc.max_streams_uni);
@@ -1024,7 +1028,7 @@ static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
         if (end > SUD_META(sud)->rx_highest_offset) {
           uint64_t new_bytes = end - SUD_META(sud)->rx_highest_offset;
           SUD_META(sud)->rx_highest_offset = end;
-          con->stats.rx_count_bytes += new_bytes;
+          con->stats.fc_rx_bytes += new_bytes;
           grew = 1;
         }
 
@@ -1043,9 +1047,9 @@ static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
           break;
         }
 
-        if (con->stats.rx_count_bytes > con->local_fc.max_data) {
+        if (con->stats.fc_rx_bytes > con->local_fc.max_data) {
           YAWT_LOG(YAWT_LOG_ERROR, "FLOW_CONTROL_ERROR: connection exceeded limit (%lu > %lu)",
-                   con->stats.rx_count_bytes, con->local_fc.max_data);
+                   con->stats.fc_rx_bytes, con->local_fc.max_data);
           _send_connection_close(con, YAWT_Q_ERR_FLOW_CONTROL_ERROR, YAWT_Q_FRAME_STREAM);
           _record_close(con, YAWT_Q_ERR_FLOW_CONTROL_ERROR, "connection flow control violation",
                         sizeof("connection flow control violation") - 1,
@@ -1248,7 +1252,7 @@ static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
             .type = YAWT_Q_FC_CONN_RX,
             .stream_id = 0,
             .current_limit = con->local_fc.max_data,
-            .consumed = con->stats.rx_count_bytes
+            .consumed = con->stats.fc_rx_bytes
           };
           YAWT_Q_EventParam_t param;
           param.P_EVT_FLOW_CONTROL.info = &info;
@@ -1514,7 +1518,7 @@ void YAWT_q_con_rx(uint8_t *data, size_t len, YAWT_Q_Crypto_Cred_t *cred,
 
     con->stats.last_rx = now;
     if (!(con->state & YAWT_Q_STATE_ADDR_VALIDATED)) {
-      con->stats.rx_count_bytes += pkt.payload_len;
+      con->stats.amp_rx_bytes += pkt.payload_len;   // §8.1 wire bytes, not §4.5 stream bytes
     }
 
     // pkt.packet_num already holds the full reconstructed PN (done in unprotect).
@@ -1602,9 +1606,9 @@ static void _drain_tx(YAWT_Q_Context_t *con, double now) {
       // received before address validation. Clients are not subject to this limit.
       // TEMPORARILY DISABLED: log-only for debugging handshake issues
       if (con->role == YAWT_Q_ROLE_SERVER && !(con->state & YAWT_Q_STATE_ADDR_VALIDATED)) {
-        if (con->stats.tx_count_bytes >= 3 * con->stats.rx_count_bytes) {
-          YAWT_LOG(YAWT_LOG_WARN, "anti-amplification limit WOULD be reached: tx=%lu, rx=%lu, limit=%lu (ALLOWED for debugging)",
-                   con->stats.tx_count_bytes, con->stats.rx_count_bytes, 3 * con->stats.rx_count_bytes);
+        if (con->stats.amp_tx_bytes >= 3 * con->stats.amp_rx_bytes) {
+          YAWT_LOG(YAWT_LOG_WARN, "anti-amplification limit WOULD be reached: amp_tx=%lu, amp_rx=%lu, limit=%lu (ALLOWED for debugging)",
+                   con->stats.amp_tx_bytes, con->stats.amp_rx_bytes, 3 * con->stats.amp_rx_bytes);
         }
       }
 
@@ -1634,7 +1638,7 @@ static void _drain_tx(YAWT_Q_Context_t *con, double now) {
         // Bytes are counted optimistically at enqueue time (in send_stream);
         // frames stay buffered here until MAX_DATA / MAX_STREAM_DATA raises limits
         if (f->type == YAWT_Q_FRAME_STREAM) {
-          if (con->stats.tx_count_bytes > con->peer_fc.max_data) {
+          if (con->stats.fc_tx_bytes > con->peer_fc.max_data) {
             if (!con->data_blocked) {
               con->data_blocked = true;
               YAWT_q_enqueue_frame_data_blocked(con, con->peer_fc.max_data);
@@ -1710,7 +1714,7 @@ static void _drain_tx(YAWT_Q_Context_t *con, double now) {
       _event_handler(con, YAWT_Q_EVT_TX, param);
       con->stats.last_tx = now;
       if (!(con->state & YAWT_Q_STATE_ADDR_VALIDATED)) {
-        con->stats.tx_count_bytes += send_size;
+        con->stats.amp_tx_bytes += send_size;   // §8.1 wire bytes only
       }
 
       // Mark frames as sent. Only mark frames that were actually included in this packet.
@@ -1726,7 +1730,7 @@ static void _drain_tx(YAWT_Q_Context_t *con, double now) {
 
         // Skip flow-controlled STREAM frames (they weren't included)
         if (f->type == YAWT_Q_FRAME_STREAM) {
-          if (con->stats.tx_count_bytes > con->peer_fc.max_data) continue;
+          if (con->stats.fc_tx_bytes > con->peer_fc.max_data) continue;
           YAWT_Q_StreamUserData_t *sud = _stream_meta_find(con->stream_userdata, f->stream_id);
           if (sud && SUD_META(sud)->tx_next_offset > SUD_META(sud)->fc.tx_max_data) continue;
         }
@@ -1805,7 +1809,7 @@ YAWT_Err_t YAWT_q_con_send_stream(YAWT_Q_Context_t *con, uint64_t stream_id,
 
     size_t chunk = new_iov_pos - iov_pos;
     SUD_META(sud)->tx_next_offset += chunk;
-    con->stats.tx_count_bytes += chunk;
+    con->stats.fc_tx_bytes += chunk;
     _preemptive_fc_stream_tx_limit_check(con, sud);
     _preemptive_fc_conn_tx_limit_check(con);
     iov_pos = new_iov_pos;
