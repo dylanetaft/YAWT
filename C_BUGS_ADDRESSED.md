@@ -70,7 +70,8 @@ API/event mistakes or narrow edge cases.
 | 35 | WT `src/h3.c` | WT signal was encoded as a raw byte, not a varint | High | Fixed in C | `d33c501` |
 | 36 | WT capsules `src/wt.c` | `CLOSE_SESSION` application error code was parsed as a varint; draft-15 §6 says 32-bit big-endian | High | Fixed in C | `09bfee3` |
 | 37 | QUIC `src/quic.c` | A frame of unknown type closed with `PROTOCOL_VIOLATION`; RFC 9000 §12.4 requires `FRAME_ENCODING_ERROR` | High (MUST) | Fixed in C: `FRAME_ENCODING_ERROR`, reporting the offending frame type (§19.19) | `298e214` |
-| 38 | QUIC `src/quic_connection.c` | In a multi-chunk write, every STREAM frame after the first carries twice its intended offset, so the stream never reassembles | High | Fixed only in Rust; still in C | found by the `tests/test_fc_limits.c` harness, 2026-11-28 |
+| 38 | QUIC `src/quic_connection.c` | In a multi-chunk write, every STREAM frame after the first carries twice its intended offset, so the stream never reassembles | High | Fixed in C: encoder base hoisted above the chunking loop, covered by `tests/test_fc_limits.c` | `31c0b99` |
+| 39 | QUIC `src/quic_connection.c` | The client's own odcid entry in the process-wide `_hash_odcid` shadows the server connection's identical key, so one process cannot host both ends of a connection | High | Fixed in C: generation-namespaced composite CID keys (`YAWT_Q_CidKey_t`); `con_listen` anchors server endpoints, `con_rx`/`find_by_cid` require a parent scope; `tests/test_fc_limits.c` now single-process with two-clients and two-servers regression cases | `86b0fd6` |
 
 Rust-only fuzz bugs found after stream freeing was added (local-stream
 resurrection, `8768142`; a finished HTTP/3 stream treated as a pending
@@ -532,8 +533,10 @@ the base of the whole write. `tx_next_offset` has already absorbed the previous
 chunks, so `iov_offset` is added to a base that already contains it: chunk *k*
 lands at `2 · k · 1284` instead of `k · 1284`.
 
-**Fix.** Not applied. Either side can carry the one-line change: hoist the base
-above the loop and pass that, or pass `tx_next_offset - iov_pos`.
+**Fix.** Fixed in C (`31c0b99`): hoist the base above the loop and pass that.
+The meter itself is untouched and still advances per chunk, because the TX
+flow-control gates and `reset_stream`'s final size all read `tx_next_offset`
+and were correct.
 
 **How it was found.** Writing `tests/test_fc_limits.c` for #12. That harness
 needed a 2568-byte stream to cross the flow-control limit mid-write, and the
@@ -545,7 +548,59 @@ order instead of this.
 counter — `let start = s.tx_next; ... s.tx_next += total;`
 (`rust/src/quic/connection.rs:2435-2441`) — then walks a local `offset` across
 `data.chunks(STREAM_CHUNK_MAX)`, so chunk *k* gets `start + k · chunk` as it must.
-C deviates.
+C now does the same (`31c0b99`).
+
+#### 39. Client's own odcid index shadows the server connection in one process
+
+**Symptom.** A process hosting both a client (`YAWT_q_con_connect`) and a
+server (`YAWT_q_con_rx`) could never complete a loopback handshake: the
+client's Initial was routed back to the client itself, which then tried to
+decrypt its own packet (gnutls -24). This forced `tests/test_fc_limits.c`
+into a two-process fork harness (`5b3e6b1`), whose commit message documents
+the constraint.
+
+**Root cause.** `YAWT_q_con_create` indexes *every* connection — including
+clients — in the process-wide `_hash_odcid` under its original DCID. The
+client's original DCID is the random value it just invented for the server,
+and the server connection created from that Initial is indexed under the
+same bytes. `find_by_cid`'s `HASH_FIND` returns the first-added match — the
+client — so the server connection is never found. Even a lookup miss would
+not help: the server's `HASH_ADD` would create a duplicate key that still
+resolves to the first-added entry.
+
+**Fix.** Generation-namespaced composite keys. `YAWT_Q_CidKey_t`
+(`include/impl/quic_types.h`) nests `YAWT_Q_Cid_t` under a `uint64_t
+generation`; `Context.cid` and `.original_dcid` become that type. Every
+endpoint mints a generation from a monotonic counter: `con_connect` for
+clients, and a new `YAWT_q_con_listen()` for server anchors. A listener is a
+lightweight `Context` (`is_listener`) carrying only the namespace — no peer,
+crypto, slabs, or hash registration, so `con_maintain` never sees or reaps it
+and it emits no events. `con_rx` and `find_by_cid` take a **required** trailing
+`const YAWT_Q_Context_t *parent` (the client's own con, or the server's
+listener) and scope the lookup to `parent->cid.generation`; `con_rx` stamps the
+namespace into the server child's `Con_Create_Info_t.generation`. NULL parent
+is a logged error, not a default — an earlier draft reserved generation 0 as a
+shared server namespace, but that left two servers in one process sharing one
+odcid keyspace, so a client-chosen DCID reused toward the second server would
+route to the first server's connection. Key bytes are generation + id prefix
+(`keylen = 8 + cid.len`; the trailing len byte stays outside the hash, as
+before). No role gate: the client's odcid entry remains indexed but can no
+longer collide with the server's. The generation is deliberately a counter, not
+a CID, so it stays fixed across future CID rotation (RFC 9000 §5.1.1); on
+rotation the cid key must be re-hashed. `con_maintain`'s `HASH_ITER` is
+key-agnostic and unchanged — every context still gets maintenance regardless of
+namespace. `con_free` early-returns for listeners (a never-registered item must
+not reach `HASH_DELETE`).
+
+**How it was found.** Writing the #12 harness: same-process loopback failed
+with gnutls -24, traced to the shared odcid key.
+
+**Regression.** `tests/test_fc_limits.c` is now single-process (the fork,
+log redirection, and exit-code protocol are gone) and adds two isolation cases:
+"two clients, one server, one process" (two client generations against one
+server namespace) and "two servers, one process" (two listeners with distinct
+generations). Both handshakes complete and both deliveries arrive complete and
+correctly addressed in each.
 
 ### HTTP/3
 
@@ -980,10 +1035,8 @@ then **#15** as a live `h3_client` check. Do not start #5 alone; it
 shares counters with #4. The spin-bit RTT improvement below comes after
 all of those.
 
-**#38** was found while writing the #12 harness and is not in that agreed
-order yet. It is one line on either side of the encoder contract and it breaks
-every stream write over 1284 bytes, so it is worth slotting in next.
-`tests/test_fc_limits.c` can carry its regression test with no new scaffolding.
+**#38** was found while writing the #12 harness and has since been fixed
+(`31c0b99`); its regression case lives in `tests/test_fc_limits.c`.
 
 ## Later improvement
 

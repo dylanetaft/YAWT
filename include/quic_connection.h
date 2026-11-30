@@ -48,6 +48,7 @@ typedef struct YAWT_Q_Con_Create_Info_t {
   YAWT_Q_PeerAddr_t peer_addr;
   YAWT_Q_FlowControl_t *local_fc;  // NULL = use global defaults
   const char *hostname;            // SNI hostname for client connections (NULL for server)
+  uint64_t generation;             // internal namespace hook: populated by con_connect / con_rx; leave zero-initialized
 } YAWT_Q_Con_Create_Info_t;
 
 /**
@@ -87,7 +88,8 @@ YAWT_Q_Context_t *YAWT_q_con_create(YAWT_Q_Con_Create_Info_t *info);
  * @param info Connection creation parameters (is_server=0, peer_addr=server, hostname=SNI).
  * @param now Current time (e.g., from ev_now()).
  * @return Pointer to the new connection, or NULL on failure.
- * @note Generates a random DCID, creates the connection, derives initial keys,
+ * @note Generates a random DCID, mints a fresh endpoint generation (namespace
+ *       for CID lookup), creates the connection, derives initial keys,
  *       starts the TLS handshake (producing ClientHello), and emits the first
  *       Initial packet via EVT_TX. The event handler must be installed before calling.
  */
@@ -95,11 +97,29 @@ YAWT_Q_Context_t *YAWT_q_con_connect(YAWT_Q_Con_Create_Info_t *info, double now)
 
 /**
  * @ingroup QUIC_Connection
- * @brief Find a connection by Connection ID.
+ * @brief Create a server endpoint anchor (listener).
+ * @return Pointer to the listener, or NULL on allocation failure.
+ * @note A listener is not a connection: it has no peer, no crypto state, and
+ *       is never hash-registered or maintained. Its sole purpose is to mint
+ *       and carry the endpoint's CID-lookup namespace. Pass it as `parent`
+ *       to every YAWT_q_con_rx call on the server's socket; connections
+ *       created from incoming Initials inherit its namespace. Each listener
+ *       gets a distinct namespace, so multiple servers can coexist in one
+ *       process. Free with YAWT_q_con_free when the endpoint shuts down
+ *       (after its connections). Emits no events.
+ */
+YAWT_Q_Context_t *YAWT_q_con_listen(void);
+
+/**
+ * @ingroup QUIC_Connection
+ * @brief Find a connection by Connection ID within an endpoint namespace.
  * @param cid The Connection ID to search for.
+ * @param parent The endpoint's anchor: the client's own con, or a server's
+ *        listener from YAWT_q_con_listen. Required; NULL returns NULL.
  * @return Pointer to the connection, or NULL if not found.
  */
-YAWT_Q_Context_t *YAWT_q_con_find_by_cid(const YAWT_Q_Cid_t *cid);
+YAWT_Q_Context_t *YAWT_q_con_find_by_cid(const YAWT_Q_Cid_t *cid,
+                                         const YAWT_Q_Context_t *parent);
 
 /**
  * @internal
@@ -128,11 +148,18 @@ void YAWT_q_con_clear_odcid(YAWT_Q_Context_t *con);
  * @param cred The crypto credentials.
  * @param peer_addr The peer's address.
  * @param now Current time (e.g., from ev_now()).
+ * @param parent The endpoint's anchor, required: the client's own con for
+ *        client sockets, or a listener from YAWT_q_con_listen for server
+ *        sockets. New server connections created here inherit its namespace.
+ *        This scopes CID lookup so multiple endpoints (clients and servers)
+ *        can coexist in one process. NULL is an error: the datagram is
+ *        dropped with a logged error.
  * @note Looks up/creates the connection, parses, decrypts in-place, and handles frames.
  *       May synchronously emit EVT_CONNECTED / EVT_STREAM / EVT_DATAGRAM.
  */
 void YAWT_q_con_rx(uint8_t *data, size_t len, YAWT_Q_Crypto_Cred_t *cred,
-                              const YAWT_Q_PeerAddr_t *peer_addr, double now);
+                              const YAWT_Q_PeerAddr_t *peer_addr, double now,
+                              const YAWT_Q_Context_t *parent);
 
 /**
  * @ingroup QUIC_Connection

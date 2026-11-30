@@ -255,15 +255,23 @@ static void _preemptive_fc_stream_tx_limit_check(YAWT_Q_Context_t *con, YAWT_Q_S
   }
 }
 
-YAWT_Q_Context_t *_hash_cid = NULL;   // Hash table by our CID
-YAWT_Q_Context_t *_hash_odcid = NULL; // Hash table by original DCID (temporary, pre-handshake)
+YAWT_Q_Context_t *_hash_cid = NULL;   // Hash table by our CID (generation-namespaced composite key)
+YAWT_Q_Context_t *_hash_odcid = NULL; // Hash table by original DCID (temporary, pre-handshake; same namespacing)
+
+// Endpoint namespace counter. Every endpoint mints one: con_connect for
+// clients, con_listen for server anchors; server children inherit their
+// listener's generation via con_rx. Deliberately not derived from any CID:
+// it must stay fixed across future CID rotation (RFC 9000 §5.1.1) — see
+// YAWT_Q_CidKey_t in impl/quic_types.h.
+static uint64_t _next_generation = 1;
 
 YAWT_Q_Context_t *YAWT_q_con_create(YAWT_Q_Con_Create_Info_t *info) {
   if (info == NULL) return NULL;
   YAWT_Q_Context_t *con = calloc(1, sizeof(YAWT_Q_Context_t));
   if (!con) return NULL;
-  con->cid.len = YAWT_Q_CID_LEN;
-  YAWT_q_crypto_random_nonce(con->cid.id, con->cid.len);
+  con->cid.generation = info->generation;
+  con->cid.cid.len = YAWT_Q_CID_LEN;
+  YAWT_q_crypto_random_nonce(con->cid.cid.id, con->cid.cid.len);
   YAWT_q_cid_set(&con->peer_cid, info->peer_cid.id, info->peer_cid.len);
   con->version = 0;
   con->recv_buffer = ANB_slab_create(4096);
@@ -278,7 +286,7 @@ YAWT_Q_Context_t *YAWT_q_con_create(YAWT_Q_Con_Create_Info_t *info) {
   con->local_fc = info->local_fc ? *info->local_fc : *YAWT_q_security_get_default_fc();
   con->crypto = YAWT_q_crypto_init(info->is_server ? YAWT_Q_ROLE_SERVER : YAWT_Q_ROLE_CLIENT,
                                     info->cred,
-                                    &info->original_dcid, &con->cid,
+                                    &info->original_dcid, &con->cid.cid,
                                     &con->local_fc, &con->peer_fc, NULL);
   con->role = info->is_server ? YAWT_Q_ROLE_SERVER : YAWT_Q_ROLE_CLIENT;
   /* RFC 9000 §2.1: first local stream ID equals the type's low-2-bit value */
@@ -292,23 +300,30 @@ YAWT_Q_Context_t *YAWT_q_con_create(YAWT_Q_Con_Create_Info_t *info) {
   if (!info->is_server && info->hostname) {
     YAWT_q_crypto_set_hostname(con->crypto, info->hostname);
   }
-  HASH_ADD(hh_cid, _hash_cid, cid.id, con->cid.len, con);
+  // Composite key: generation + id prefix; keylen = 8 + len (never sizeof —
+  // the trailing len byte and struct padding must stay outside the hash).
+  HASH_ADD(hh_cid, _hash_cid, cid, sizeof(uint64_t) + con->cid.cid.len, con);
 
   // Temporary index by original DCID (removed once client uses our real CID)
-  YAWT_q_cid_set(&con->original_dcid, info->original_dcid.id, info->original_dcid.len);
-  if (con->original_dcid.len > 0) {
-    HASH_ADD(hh_odcid, _hash_odcid, original_dcid.id, con->original_dcid.len, con);
+  con->original_dcid.generation = info->generation;
+  YAWT_q_cid_set(&con->original_dcid.cid, info->original_dcid.id, info->original_dcid.len);
+  if (con->original_dcid.cid.len > 0) {
+    HASH_ADD(hh_odcid, _hash_odcid, original_dcid, sizeof(uint64_t) + con->original_dcid.cid.len, con);
   }
 
 
   YAWT_LOG(YAWT_LOG_INFO, "Created connection: CID=%s",
-            YAWT_q_cid_to_hex(&con->cid));
+            YAWT_q_cid_to_hex(&con->cid.cid));
 
   return con;
 }
 
 YAWT_Q_Context_t *YAWT_q_con_connect(YAWT_Q_Con_Create_Info_t *info, double now) {
   if (!info || info->is_server) return NULL;
+
+  // Fresh endpoint namespace per client: isolates this connection's CID keys
+  // from any other endpoint in the process (server, or another client).
+  info->generation = _next_generation++;
 
   YAWT_Q_Cid_t dcid;
   dcid.len = YAWT_Q_CID_LEN;
@@ -338,7 +353,21 @@ YAWT_Q_Context_t *YAWT_q_con_connect(YAWT_Q_Con_Create_Info_t *info, double now)
   _drain_tx(con, now);
 
   YAWT_LOG(YAWT_LOG_INFO, "Client connection initiated: CID=%s, DCID=%s",
-            YAWT_q_cid_to_hex(&con->cid), YAWT_q_cid_to_hex(&dcid));
+            YAWT_q_cid_to_hex(&con->cid.cid), YAWT_q_cid_to_hex(&dcid));
+  return con;
+}
+
+YAWT_Q_Context_t *YAWT_q_con_listen(void) {
+  YAWT_Q_Context_t *con = calloc(1, sizeof(YAWT_Q_Context_t));
+  if (!con) return NULL;
+  // Endpoint anchor only: mint the namespace, skip all connection machinery
+  // (no CID, crypto, slabs, peer, or hash registration). con_maintain never
+  // sees it; con_rx reads its generation to scope lookup and stamp children.
+  con->is_listener = true;
+  con->role = YAWT_Q_ROLE_SERVER;
+  con->cid.generation = _next_generation++;
+  YAWT_LOG(YAWT_LOG_INFO, "Created server listener: generation=%lu",
+            (unsigned long)con->cid.generation);
   return con;
 }
 
@@ -353,6 +382,15 @@ static YAWT_Q_MaintenanceConfig_t _maint_cfg = {
 void YAWT_q_con_free(YAWT_Q_Context_t **con) {
   if (con == NULL || *con == NULL) return;
   YAWT_Q_Context_t *c = *con;
+
+  // Listener: an endpoint anchor, not a connection. Never hash-registered
+  // (HASH_DELETE on an unregistered item would corrupt the table), no crypto
+  // or slabs to tear down, and no EVT_CLOSE — the app never saw it connect.
+  if (c->is_listener) {
+    free(c);
+    *con = NULL;
+    return;
+  }
 
   // Single close chokepoint: every teardown path funnels through here, so
   // emitting EVT_CLOSE once guarantees the app sees exactly one close per
@@ -370,7 +408,7 @@ void YAWT_q_con_free(YAWT_Q_Context_t **con) {
     if (c->user_data[slot] != NULL) {
       YAWT_LOG(YAWT_LOG_ERROR,
                "downstream protocol did not clean up connection slot %d for CID=%s",
-               slot, YAWT_q_cid_to_hex(&c->cid));
+               slot, YAWT_q_cid_to_hex(&c->cid.cid));
       downstream_clean = false;
     }
   }
@@ -385,7 +423,7 @@ void YAWT_q_con_free(YAWT_Q_Context_t **con) {
       if (sud->user_data[slot] != NULL) {
         YAWT_LOG(YAWT_LOG_ERROR,
                  "downstream protocol did not clean up stream %lu slot %d for CID=%s",
-                 sud->stream_id, slot, YAWT_q_cid_to_hex(&c->cid));
+                 sud->stream_id, slot, YAWT_q_cid_to_hex(&c->cid.cid));
         downstream_clean = false;
       }
     }
@@ -395,7 +433,7 @@ void YAWT_q_con_free(YAWT_Q_Context_t **con) {
     c->stats.closing_at = 0;
     YAWT_LOG(YAWT_LOG_ERROR,
              "resetting closing_at for CID=%s, will retry cleanup",
-             YAWT_q_cid_to_hex(&c->cid));
+             YAWT_q_cid_to_hex(&c->cid.cid));
     return;
   }
   
@@ -455,7 +493,7 @@ void YAWT_q_con_close(YAWT_Q_Context_t *con, uint64_t error_code) {
   _send_connection_close(con, error_code, 0);
   _record_close(con, error_code, "local close", sizeof("local close") - 1, YAWT_Q_STATE_SELF_CLOSE_CLOSING);
   YAWT_LOG(YAWT_LOG_INFO, "Closing connection: CID=%s, error=%lu",
-            YAWT_q_cid_to_hex(&con->cid), error_code);
+            YAWT_q_cid_to_hex(&con->cid.cid), error_code);
 }
 
 void YAWT_q_con_update_peer_cid(YAWT_Q_Context_t *con, const YAWT_Q_Cid_t *new_cid) {
@@ -477,10 +515,10 @@ void YAWT_q_con_set_event_handler(YAWT_Q_EventHandler_t handler) {
 }
 
 void YAWT_q_con_clear_odcid(YAWT_Q_Context_t *con) {
-  if (!con || con->original_dcid.len == 0) return;
+  if (!con || con->original_dcid.cid.len == 0) return;
   HASH_DELETE(hh_odcid, _hash_odcid, con);
-  con->original_dcid.len = 0;
-  YAWT_LOG(YAWT_LOG_INFO, "Retired odcid index for CID=%s", YAWT_q_cid_to_hex(&con->cid));
+  con->original_dcid.cid.len = 0;
+  YAWT_LOG(YAWT_LOG_INFO, "Retired odcid index for CID=%s", YAWT_q_cid_to_hex(&con->cid.cid));
 }
 
 static const char *_pkt_type_name(YAWT_Q_Packet_Type_t type) {
@@ -494,12 +532,19 @@ static const char *_pkt_type_name(YAWT_Q_Packet_Type_t type) {
   }
 }
 
-YAWT_Q_Context_t *YAWT_q_con_find_by_cid(const YAWT_Q_Cid_t *cid) {
-  if (!cid || cid->len == 0) return NULL;
+YAWT_Q_Context_t *YAWT_q_con_find_by_cid(const YAWT_Q_Cid_t *cid,
+                                         const YAWT_Q_Context_t *parent) {
+  if (!cid || cid->len == 0 || !parent) return NULL;
+  // Scope to the caller's endpoint namespace (client con or server listener).
+  YAWT_Q_CidKey_t probe = {
+    .generation = parent->cid.generation,
+    .cid = *cid,
+  };
+  size_t keylen = sizeof(uint64_t) + cid->len;
   YAWT_Q_Context_t *con = NULL;
-  HASH_FIND(hh_cid, _hash_cid, cid->id, cid->len, con);
+  HASH_FIND(hh_cid, _hash_cid, &probe, keylen, con);
   if (!con) {
-    HASH_FIND(hh_odcid, _hash_odcid, cid->id, cid->len, con);
+    HASH_FIND(hh_odcid, _hash_odcid, &probe, keylen, con);
   }
   return con;
 }
@@ -874,7 +919,7 @@ static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
         // Fire once: gated on original_dcid still being set, which clear_odcid()
         // tears down. Avoids re-enqueueing HANDSHAKE_DONE / re-firing on_connected
         // for every post-handshake CRYPTO frame (e.g. NewSessionTicket).
-        if (YAWT_q_crypto_is_handshake_complete(con->crypto) && con->original_dcid.len > 0) {
+        if (YAWT_q_crypto_is_handshake_complete(con->crypto) && con->original_dcid.cid.len > 0) {
           YAWT_q_con_clear_odcid(con);
 
           // RFC 9000 §8.1: address validated after successful handshake
@@ -1327,7 +1372,16 @@ static bool _rx_skip_padding(YAWT_Q_ReadCursor_t *rc) {
 }
 
 void YAWT_q_con_rx(uint8_t *data, size_t len, YAWT_Q_Crypto_Cred_t *cred,
-                              const YAWT_Q_PeerAddr_t *peer_addr, double now) {
+                              const YAWT_Q_PeerAddr_t *peer_addr, double now,
+                              const YAWT_Q_Context_t *parent) {
+  // Endpoint namespace anchor is required: a client's own con, or a server's
+  // listener from con_listen. Without it, lookup cannot be scoped and endpoints
+  // in one process could shadow each other's CID keys.
+  if (!parent) {
+    YAWT_LOG(YAWT_LOG_ERROR, "con_rx: parent (client con or server listener) is required; dropping datagram");
+    return;
+  }
+  uint64_t generation = parent->cid.generation;
   YAWT_corpus_emit(1, data, len);
   YAWT_Q_ReadCursor_t rc = { .data = data, .len = len, .cursor = 0, .err = YAWT_Q_OK };
   YAWT_LOG(YAWT_LOG_DEBUG, "Received datagram, processing");
@@ -1356,7 +1410,7 @@ void YAWT_q_con_rx(uint8_t *data, size_t len, YAWT_Q_Crypto_Cred_t *cred,
     }
     YAWT_LOG(YAWT_LOG_DEBUG, "packet %s (consumed %zu bytes)", _pkt_type_name(pkt.type), rc.cursor - prev);
 
-    YAWT_Q_Context_t *con = YAWT_q_con_find_by_cid(&pkt.dest_cid);
+    YAWT_Q_Context_t *con = YAWT_q_con_find_by_cid(&pkt.dest_cid, parent);
 
     // First Initial from a new client — create connection
     if (!con && pkt.type == YAWT_Q_PKT_TYPE_INITIAL) {
@@ -1364,6 +1418,7 @@ void YAWT_q_con_rx(uint8_t *data, size_t len, YAWT_Q_Crypto_Cred_t *cred,
       memset(&info, 0, sizeof(info));
       info.is_server = 1;
       info.cred = cred;
+      info.generation = generation;  // server children share the endpoint namespace
       YAWT_q_cid_set(&info.peer_cid, pkt.src_cid.id, pkt.src_cid.len);
       YAWT_q_cid_set(&info.original_dcid, pkt.dest_cid.id, pkt.dest_cid.len);
       info.peer_addr = *peer_addr;
@@ -1617,7 +1672,7 @@ static void _drain_tx(YAWT_Q_Context_t *con, double now) {
       pkt.type = pkt_type;
       pkt.version = con->version;
       pkt.dest_cid = con->peer_cid;
-      pkt.src_cid = con->cid;
+      pkt.src_cid = con->cid.cid;
       pkt.packet_num = pn;
       pkt.packet_number_length = 4;
       pkt.reserved = 0;
@@ -1847,7 +1902,7 @@ static int _maint_kill(YAWT_Q_Context_t **con, double idle_sec, double now) {
     double pto = _maint_cfg.retransmit_initial * 3.0;
     if (now - closing > pto) {
       YAWT_LOG(YAWT_LOG_INFO, "Closing period expired: CID=%s",
-                YAWT_q_cid_to_hex(&(*con)->cid));
+                YAWT_q_cid_to_hex(&(*con)->cid.cid));
       // close_code/reason already recorded by whoever initiated the close
       // (con_close or peer CONNECTION_CLOSE); con_free emits EVT_CLOSE.
       YAWT_q_con_free(con);
@@ -1860,7 +1915,7 @@ static int _maint_kill(YAWT_Q_Context_t **con, double idle_sec, double now) {
   if (idle_sec <= 0 || (*con)->stats.last_rx == 0) return 0;
   if (now - (*con)->stats.last_rx > idle_sec) {
     YAWT_LOG(YAWT_LOG_INFO, "Idle timeout: CID=%s, %.1fs since last rx",
-              YAWT_q_cid_to_hex(&(*con)->cid), now - (*con)->stats.last_rx);
+              YAWT_q_cid_to_hex(&(*con)->cid.cid), now - (*con)->stats.last_rx);
     _record_close(*con, YAWT_Q_OK, "idle timeout", sizeof("idle timeout") - 1, YAWT_Q_STATE_SELF_CLOSE_CLOSING);
     YAWT_q_con_free(con);
     return 1;
@@ -1874,7 +1929,7 @@ static void _maint_ping(YAWT_Q_Context_t *con, double idle_sec, double now) {
   if (ANB_slab_item_count(con->tx_buffer) > 0) return;
   double keepalive_threshold = idle_sec / 3.0;
   if (now - con->stats.last_tx > keepalive_threshold) {
-    YAWT_LOG(YAWT_LOG_INFO, "Keepalive PING: CID=%s", YAWT_q_cid_to_hex(&con->cid));
+    YAWT_LOG(YAWT_LOG_INFO, "Keepalive PING: CID=%s", YAWT_q_cid_to_hex(&con->cid.cid));
     YAWT_q_enqueue_frame_ping(con);
   }
 }
@@ -1938,6 +1993,6 @@ void YAWT_q_con_maintain(double now) {
 }
 
 const YAWT_Q_Cid_t *YAWT_q_con_get_cid(const YAWT_Q_Context_t *con) {
-  return &con->cid;
+  return &con->cid.cid;
 }
 

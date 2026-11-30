@@ -17,7 +17,7 @@
 #include <security.h>
 
 // Minimal WebTransport client: open a session, send one datagram, print the
-// server's echo, exit. Mirrors minimal_h3_client.c's bring-up but drives the
+// server's echo, exit. Mirrors h3_client.c's bring-up but drives the
 // WT layer in parallel with H3, like wt_server.c does.
 
 #define DEFAULT_PORT "4433"
@@ -29,6 +29,7 @@ static int sockfd;
 static YAWT_Q_Crypto_Cred_t *client_cred;
 static uint8_t recv_buf[BUF_SIZE];
 static struct ev_loop *main_loop;
+static YAWT_Q_Context_t *g_con;  // our connection — scopes con_rx to our namespace
 
 static char req_host[256];
 static char req_path[2048];
@@ -172,7 +173,7 @@ static void udp_read_cb(EV_P_ ev_io *w, int revents) {
 
   YAWT_Q_PeerAddr_t peer = { .addr = &from_addr, .len = from_len };
   double now = ev_now(loop);
-  YAWT_q_con_rx(recv_buf, (size_t)nread, client_cred, &peer, now);
+  YAWT_q_con_rx(recv_buf, (size_t)nread, client_cred, &peer, now, g_con);
 }
 
 static void maintain_cb(EV_P_ ev_timer *w, int revents) {
@@ -297,6 +298,7 @@ int main(int argc, char *argv[]) {
     close(sockfd);
     return 1;
   }
+  g_con = con;
 
   freeaddrinfo(res);
 

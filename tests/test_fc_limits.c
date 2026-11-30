@@ -17,14 +17,15 @@
  * here makes exactly one send_stream call for MULTIFRAME bytes, so the library has
  * to do the chunking itself, and then checks what arrived.
  *
- * Two processes over real UDP loopback: the parent is the client and the receiver
- * of the test data (its §4.1 enforcement is what is under test); the child is the
- * server and the sender. One process cannot host both ends: YAWT_q_con_connect
- * indexes the client's own random DCID in the process-wide _hash_odcid, so a
- * same-process server connection can never be routed the client's Initials — the
- * datagram is handed back to the client, which then fails to decrypt its own
- * packet. Two address spaces also give the two ends the separate CID namespaces
- * real peers have.
+ * Single process over real UDP loopback: each case hosts the client (receiver of
+ * the test data, whose §4.1 enforcement is under test) and the server (sender) in
+ * one process. This works because CID lookup is generation-namespaced: every
+ * endpoint mints a namespace — con_connect for clients, con_listen for server
+ * anchors — and con_rx takes the endpoint's anchor as its required `parent`
+ * scope. The client's own random DCID is still indexed in _hash_odcid, but under
+ * its own generation, so it can no longer shadow the server connection's
+ * identical odcid key. The final cases pin that isolation directly: two clients
+ * against one server, and two servers, all in one process.
  *
  * Frame sizing is what makes the ordering observable. The #12 sender splits its
  * stream data into YAWT_Q_STREAM_CHUNK_MAX (1284) byte frames, so a 2568-byte write
@@ -34,8 +35,8 @@
  * closes with FLOW_CONTROL_ERROR; growing first doubles the limit to 4000 and
  * lets 2568 through.
  *
- * Its own ctest rather than part of yawt_tests: it forks, binds sockets, and
- * shells out to openssl, the way the tests/integration python scripts do.
+ * Its own ctest rather than part of yawt_tests: it binds sockets and shells out
+ * to openssl, the way the tests/integration python scripts do.
  */
 
 #include <arpa/inet.h>
@@ -48,7 +49,6 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/types.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <gnutls/gnutls.h>
@@ -60,7 +60,7 @@
 #include "impl/quic_types.h"
 #include "security.h"
 
-#define CHUNK     1284ULL        /* YAWT_Q_STREAM_CHUNK_MAX, src/quic_connection.c:1672 */
+#define CHUNK     1284ULL        /* YAWT_Q_STREAM_CHUNK_MAX, src/quic_connection.c */
 #define FC_LIMIT  2000ULL        /* 75% threshold lands at 1500, between the two frames */
 #define OVERSHOOT (2 * CHUNK)    /* 2568: crosses the threshold and the limit at once */
 #define NEAR      (CHUNK + 316)  /* 1600: past the threshold, inside the limit */
@@ -68,6 +68,8 @@
 #define QUIET     1000ULL        /* below both threshold and limit: nothing should happen */
 #define BIG       (1ULL << 20)   /* a limit this test never approaches */
 #define MULTIFRAME (2 * CHUNK + 432)  /* 3000: three frames, so the last one is a partial */
+
+#define MAX_PAIRS 2
 
 typedef struct {
   int closing;
@@ -84,26 +86,49 @@ typedef struct {
   uint64_t fc_consumed;
 } Outcome_t;
 
+/* One server endpoint: socket, credentials, and the listener that anchors its
+ * CID-lookup namespace. Cases with one server share it across pairs; the
+ * two-servers case gives each pair its own. */
+typedef struct {
+  int fd;
+  struct sockaddr_in sa;
+  YAWT_Q_Crypto_Cred_t *cred;
+  YAWT_Q_Context_t *listener;
+} Srv_t;
+
+/* One client (receiver) and the server connection paired with it (sender).
+ * A server con belongs to the pair whose client address it talks to. */
+typedef struct {
+  int cli_fd;
+  struct sockaddr_in cli_sa;
+  YAWT_Q_Crypto_Cred_t *cred;
+  Srv_t *srv;                     /* server endpoint this client talks to */
+  YAWT_Q_Context_t *con;          /* client con; NULL once closed/freed */
+  int connected;
+  uint64_t expect_bytes;
+  int split_writes;               /* sender: one con_send_stream per CHUNK, or one call for all */
+  uint64_t rx_stream_id;
+  Outcome_t out;
+
+  YAWT_Q_Context_t *srv_con;      /* server con serving this client; captured from events */
+  int srv_connected;
+} Pair_t;
+
 static char g_tmpdir[64];
 static char g_cert[128];
 static char g_key[128];
 
-static int g_fd;                     /* this process's socket */
-static struct sockaddr_in g_peer;    /* where to send */
-static YAWT_Q_Crypto_Cred_t *g_cred;
-static YAWT_Q_Context_t *g_con;      /* parent: the client con; child: captured on connect */
-static int g_is_server;
-static int g_connected;
-static int g_sent;
-static int g_split_writes;    /* sender: one con_send_stream per CHUNK, or one call for all */
-static uint64_t g_expect_bytes;
-static uint64_t g_rx_stream_id;
+static Srv_t g_srvs[MAX_PAIRS];
+static int g_nsrv;
+
+static Pair_t g_pairs[MAX_PAIRS];
+static int g_npairs;
+static Pair_t *g_connecting;      /* con_connect fires EVT_TX before it returns */
+
 static uint8_t g_payload[4096];
-static uint8_t g_buf[2048];
 static int g_failures;
 static int g_cases;
 static const char *g_case = "?";
-static Outcome_t g_out;
 
 static int _open_socket(struct sockaddr_in *sa);
 
@@ -135,19 +160,56 @@ static void _expect(int cond, const char *fmt, ...) {
 }
 
 /* ------------------------------------------------------------------ */
-/* One event handler for both roles                                    */
+/* One event handler for every connection in the process               */
 /* ------------------------------------------------------------------ */
 
+/* Map a con to its pair. Client cons are known pointers. A server con is
+ * identified by the client address it talks to — each client owns a distinct
+ * loopback socket. During con_connect the new client con fires EVT_TX before
+ * the caller can store the pointer, so g_connecting adopts it. */
+static Pair_t *_pair_for(YAWT_Q_Context_t *con) {
+  for (int i = 0; i < g_npairs; i++) {
+    if (g_pairs[i].con == con || g_pairs[i].srv_con == con) return &g_pairs[i];
+  }
+  if (g_connecting && con->role == YAWT_Q_ROLE_CLIENT) {
+    g_connecting->con = con;
+    return g_connecting;
+  }
+  if (con->peer_addr.addr && con->peer_addr.len == sizeof(struct sockaddr_in)) {
+    const struct sockaddr_in *pa = (const struct sockaddr_in *)con->peer_addr.addr;
+    for (int i = 0; i < g_npairs; i++) {
+      if (pa->sin_port == g_pairs[i].cli_sa.sin_port &&
+          pa->sin_addr.s_addr == g_pairs[i].cli_sa.sin_addr.s_addr) {
+        return &g_pairs[i];
+      }
+    }
+  }
+  return NULL;
+}
+
 static void _on_event(YAWT_Q_Context_t *con, YAWT_Q_EventType_t evt, YAWT_Q_EventParam_t param) {
+  Pair_t *p = _pair_for(con);
+  if (!p) return;
+  int is_client = (con == p->con);
+
   switch (evt) {
-    case YAWT_Q_EVT_TX:
-      sendto(g_fd, param.P_EVT_TX.buf, param.P_EVT_TX.len, 0,
-             (const struct sockaddr *)&g_peer, sizeof(g_peer));
+    case YAWT_Q_EVT_TX: {
+      /* Route by role: client cons send from their own socket to their server;
+       * server cons send from that server's socket back to the client.
+       * con->peer_addr is the address QUIC recorded for this connection. */
+      int fd = is_client ? p->cli_fd : p->srv->fd;
+      sendto(fd, param.P_EVT_TX.buf, param.P_EVT_TX.len, 0,
+             (const struct sockaddr *)con->peer_addr.addr, con->peer_addr.len);
       break;
+    }
 
     case YAWT_Q_EVT_CONNECTED:
-      g_connected = 1;
-      if (g_is_server) g_con = con;   /* the parent keeps its own con pointer */
+      if (is_client) {
+        p->connected = 1;
+      } else {
+        p->srv_con = con;
+        p->srv_connected = 1;
+      }
       break;
 
     case YAWT_Q_EVT_STREAM:
@@ -155,21 +217,24 @@ static void _on_event(YAWT_Q_Context_t *con, YAWT_Q_EventType_t evt, YAWT_Q_Even
        * frame must begin exactly where the last one ended. A doubled offset on the
        * wire shows up here as a frame that is buffered forever instead: delivered
        * stops growing while rx_highest runs ahead of it. */
-      if (param.P_EVT_STREAM.frame->offset != g_out.delivered) g_out.offset_discontiguous++;
-      g_out.delivered += param.P_EVT_STREAM.frame->data_len;
-      g_rx_stream_id = param.P_EVT_STREAM.frame->stream_id;
+      if (!is_client) break;
+      if (param.P_EVT_STREAM.frame->offset != p->out.delivered) p->out.offset_discontiguous++;
+      p->out.delivered += param.P_EVT_STREAM.frame->data_len;
+      p->rx_stream_id = param.P_EVT_STREAM.frame->stream_id;
       break;
 
     case YAWT_Q_EVT_FLOW_CONTROL:
-      g_out.fc_events++;
-      g_out.fc_type = (int)param.P_EVT_FLOW_CONTROL.info->type;
-      g_out.fc_current_limit = param.P_EVT_FLOW_CONTROL.info->current_limit;
-      g_out.fc_consumed = param.P_EVT_FLOW_CONTROL.info->consumed;
+      if (!is_client) break;
+      p->out.fc_events++;
+      p->out.fc_type = (int)param.P_EVT_FLOW_CONTROL.info->type;
+      p->out.fc_current_limit = param.P_EVT_FLOW_CONTROL.info->current_limit;
+      p->out.fc_consumed = param.P_EVT_FLOW_CONTROL.info->consumed;
       break;
 
     case YAWT_Q_EVT_CLOSE:
       /* con is being torn down; nothing may dereference it afterwards. */
-      if (con == g_con) g_con = NULL;
+      if (con == p->con) p->con = NULL;
+      if (con == p->srv_con) p->srv_con = NULL;
       break;
 
     default:
@@ -178,26 +243,40 @@ static void _on_event(YAWT_Q_Context_t *con, YAWT_Q_EventType_t evt, YAWT_Q_Even
 }
 
 /* ------------------------------------------------------------------ */
-/* The pump: read whatever the socket holds, then run maintenance      */
+/* The pump: service every socket, then run maintenance for all cons   */
 /* ------------------------------------------------------------------ */
 
-static void _run_until(double deadline, int (*pred)(void)) {
+static void _pump(double deadline, int (*pred)(void)) {
   while (_now() < deadline) {
-    struct pollfd p;
-    p.fd = g_fd;
-    p.events = POLLIN;
-    p.revents = 0;
-    if (poll(&p, 1, 5) > 0) {
-      struct sockaddr_in from;
-      socklen_t fl = sizeof(from);
-      ssize_t r = recvfrom(g_fd, g_buf, sizeof(g_buf), 0, (struct sockaddr *)&from, &fl);
-      if (r > 0) {
-        YAWT_Q_PeerAddr_t addr;
-        g_peer = from;
-        addr.addr = &from;
-        addr.len = fl;
-        /* cred only matters where a connection gets created, i.e. the server side */
-        YAWT_q_con_rx(g_buf, (size_t)r, g_is_server ? g_cred : NULL, &addr, _now());
+    struct pollfd fds[MAX_PAIRS + MAX_PAIRS];
+    int n = 0;
+    for (int i = 0; i < g_nsrv; i++) {
+      fds[n].fd = g_srvs[i].fd; fds[n].events = POLLIN; fds[n].revents = 0; n++;
+    }
+    for (int i = 0; i < g_npairs; i++) {
+      fds[n].fd = g_pairs[i].cli_fd; fds[n].events = POLLIN; fds[n].revents = 0; n++;
+    }
+    if (poll(fds, (nfds_t)n, 5) > 0) {
+      uint8_t buf[2048];
+      for (int k = 0; k < n; k++) {
+        if (!(fds[k].revents & POLLIN)) continue;
+        struct sockaddr_in from;
+        socklen_t fl = sizeof(from);
+        ssize_t r = recvfrom(fds[k].fd, buf, sizeof(buf), 0, (struct sockaddr *)&from, &fl);
+        if (r <= 0) continue;
+        YAWT_Q_PeerAddr_t addr = { .addr = &from, .len = fl };
+        if (k < g_nsrv) {
+          /* Server socket: cred matters where a connection gets created.
+           * The listener anchors this server's namespace. */
+          Srv_t *s = &g_srvs[k];
+          YAWT_q_con_rx(buf, (size_t)r, s->cred, &addr, _now(), s->listener);
+        } else {
+          Pair_t *p = &g_pairs[k - g_nsrv];
+          /* Scope lookup to this client's namespace. Once its con is gone,
+           * just drain the socket — a stray Initial must not mint a server
+           * con under another endpoint's namespace on a client socket. */
+          if (p->con) YAWT_q_con_rx(buf, (size_t)r, NULL, &addr, _now(), p->con);
+        }
       }
     }
     YAWT_q_con_maintain(_now());
@@ -205,59 +284,116 @@ static void _run_until(double deadline, int (*pred)(void)) {
   }
 }
 
-/* Decided means the receiver closed on the overshoot, or everything it was ever
- * going to deliver has arrived. */
+static int _pred_all_connected(void) {
+  for (int i = 0; i < g_npairs; i++) {
+    if (!g_pairs[i].connected || !g_pairs[i].srv_connected) return 0;
+  }
+  return 1;
+}
+
+/* Decided means every receiver closed on the overshoot, or everything it was
+ * ever going to deliver has arrived. */
 static int _pred_decided(void) {
-  if (g_con && (g_con->state & (YAWT_Q_STATE_SELF_CLOSE_CLOSING |
-                                YAWT_Q_STATE_PEER_CLOSE_DRAINING))) return 1;
-  return g_out.delivered >= g_expect_bytes;
-}
-
-static int _pred_connected(void) { return g_connected; }
-
-/* The sender is finished once the peer has closed, or once the peer is gone. */
-static int _pred_finished(void) {
-  if (!g_sent) return 0;
-  return g_con == NULL ||
-         (g_con->state & (YAWT_Q_STATE_PEER_CLOSE_DRAINING |
-                          YAWT_Q_STATE_SELF_CLOSE_CLOSING)) != 0;
+  for (int i = 0; i < g_npairs; i++) {
+    Pair_t *p = &g_pairs[i];
+    if (!p->con) continue;
+    if (p->con->state & (YAWT_Q_STATE_SELF_CLOSE_CLOSING |
+                         YAWT_Q_STATE_PEER_CLOSE_DRAINING)) continue;
+    if (p->out.delivered >= p->expect_bytes) continue;
+    return 0;
+  }
+  return 1;
 }
 
 /* ------------------------------------------------------------------ */
-/* Sender: the server process                                          */
+/* Case scaffolding                                                    */
 /* ------------------------------------------------------------------ */
 
-static int _server_main(uint64_t send_bytes, double deadline) {
-  g_is_server = 1;
-  gnutls_global_init();
-  g_cred = YAWT_q_crypto_cred_new(g_cert, g_key, g_cert);
-  if (!g_cred) return 2;
+static void _case_begin(const char *label) {
+  g_cases++;
+  g_case = label;
+  g_npairs = 0;
+  g_nsrv = 0;
+  g_connecting = NULL;
+  memset(g_pairs, 0, sizeof(g_pairs));
+  memset(g_srvs, 0, sizeof(g_srvs));
+  memset(g_payload, 0x5a, sizeof(g_payload));
+}
 
-  YAWT_q_con_set_event_handler(_on_event);
+/* Add a server endpoint: socket, credentials, and a listener anchoring its own
+ * CID-lookup namespace. Returns NULL on failure (already reported). */
+static Srv_t *_srv_add(void) {
+  if (g_nsrv >= MAX_PAIRS) { _report("too many servers"); return NULL; }
+  Srv_t *s = &g_srvs[g_nsrv++];
+  s->fd = _open_socket(&s->sa);
+  if (s->fd < 0) { _report("could not bind server socket: %s", strerror(errno)); return NULL; }
+  s->cred = YAWT_q_crypto_cred_new(g_cert, g_key, g_cert);
+  if (!s->cred) { _report("server credentials failed"); return NULL; }
+  s->listener = YAWT_q_con_listen();
+  if (!s->listener) { _report("YAWT_q_con_listen failed"); return NULL; }
+  return s;
+}
 
-  /* The client's first Initial creates our connection, exactly as in h3_server. */
-  _run_until(deadline, _pred_connected);
-  if (!g_connected || !g_con) return 3;
+/* Add a client receiver advertising conn_limit/stream_limit, talking to server
+ * endpoint srv; the paired server connection will write expect_bytes once the
+ * handshake is up. */
+static void _pair_add(Srv_t *srv, uint64_t conn_limit, uint64_t stream_limit,
+                      uint64_t expect_bytes, int split_writes) {
+  if (g_npairs >= MAX_PAIRS) { _report("too many pairs"); return; }
+  Pair_t *p = &g_pairs[g_npairs++];
+  p->srv = srv;
+  p->expect_bytes = expect_bytes;
+  p->split_writes = split_writes;
 
-  /* The receiver advertised tight limits in its transport parameters. Overstate
-   * them so this side's own §4.1 send gate cannot stop us: a receiver has to
-   * survive a peer that ignores what it was told. */
-  g_con->peer_fc.max_data = BIG;
-  g_con->peer_fc.max_stream_data_bidi_local = BIG;
-  g_con->peer_fc.max_stream_data_bidi_remote = BIG;
+  p->cli_fd = _open_socket(&p->cli_sa);
+  if (p->cli_fd < 0) { _report("could not bind client socket: %s", strerror(errno)); return; }
+  p->cred = YAWT_q_crypto_cred_new(NULL, NULL, g_cert);   /* trust only the test cert */
+  if (!p->cred) { _report("client credentials failed"); return; }
 
-  uint64_t sid = YAWT_q_con_next_stream_id(g_con, true);
+  YAWT_Q_FlowControl_t fc = *YAWT_q_security_get_default_fc();
+  fc.max_data = conn_limit;
+  fc.max_stream_data_bidi_remote = stream_limit;
+
+  YAWT_Q_Con_Create_Info_t info;
+  memset(&info, 0, sizeof(info));
+  info.is_server = 0;
+  info.cred = p->cred;
+  info.peer_addr.addr = &srv->sa;
+  info.peer_addr.len = sizeof(srv->sa);
+  info.hostname = "localhost";
+  info.local_fc = &fc;
+
+  g_connecting = p;
+  YAWT_Q_Context_t *con = YAWT_q_con_connect(&info, _now());
+  g_connecting = NULL;
+  if (!con) { _report("YAWT_q_con_connect failed"); return; }
+  p->con = con;
+}
+
+/* The receiver advertised tight limits in its transport parameters. Overstate
+ * them so the sender's own §4.1 send gate cannot stop it: a receiver has to
+ * survive a peer that ignores what it was told. */
+static void _server_send(Pair_t *p) {
+  YAWT_Q_Context_t *srv = p->srv_con;
+  if (!srv) { _report("no server connection for this client"); return; }
+  srv->peer_fc.max_data = BIG;
+  srv->peer_fc.max_stream_data_bidi_local = BIG;
+  srv->peer_fc.max_stream_data_bidi_remote = BIG;
+
+  uint64_t sid = YAWT_q_con_next_stream_id(srv, true);
+  uint64_t send_bytes = p->expect_bytes;
 
   /* The #12 cases split the write into one sub-chunk per call on purpose: a single
    * call bigger than YAWT_Q_STREAM_CHUNK_MAX hits #38 (every frame after the first
    * carries twice its intended offset), and that would answer a reassembly question
    * instead of the §4.1 ordering question these cases exist for. The #38 case asks
    * for the split to be off, and must not need it once the bug is fixed. */
-  if (!g_split_writes) {
+  if (!p->split_writes) {
     YAWT_Q_IoVec_t iov;
     iov.buf = g_payload;
     iov.len = (size_t)send_bytes;
-    if (YAWT_q_con_send_stream(g_con, sid, &iov, 1, 0) != YAWT_Q_OK) return 4;
+    if (YAWT_q_con_send_stream(srv, sid, &iov, 1, 0) != YAWT_Q_OK)
+      _report("send_stream rejected the write");
   } else {
     uint64_t off = 0;
     while (off < send_bytes) {
@@ -266,36 +402,27 @@ static int _server_main(uint64_t send_bytes, double deadline) {
       YAWT_Q_IoVec_t iov;
       iov.buf = g_payload + off;
       iov.len = (size_t)n;
-      if (YAWT_q_con_send_stream(g_con, sid, &iov, 1, 0) != YAWT_Q_OK) return 4;
+      if (YAWT_q_con_send_stream(srv, sid, &iov, 1, 0) != YAWT_Q_OK)
+        _report("send_stream rejected the write");
       off += n;
     }
   }
-  g_sent = 1;
-
-  /* Give the peer a moment to react to what we just wrote — a §4.1 close, or the
-   * MAX_DATA that follows a threshold — then stop. Nothing here waits on the
-   * peer's exit, so a run is bounded by these deadlines. */
-  _run_until(_now() + 1.5, _pred_finished);
-  return 0;
 }
 
-/* ------------------------------------------------------------------ */
-/* Receiver: the parent, client role                                   */
-/* ------------------------------------------------------------------ */
-
-static void _snapshot(Outcome_t *out) {
+static void _snapshot(const Pair_t *p, Outcome_t *out) {
   memset(out, 0, sizeof(*out));
-  if (!g_con) return;
-  out->closing = (g_con->state & YAWT_Q_STATE_SELF_CLOSE_CLOSING) != 0;
-  out->close_code = g_con->close_code;
-  out->conn_limit = g_con->local_fc.max_data;
-  out->delivered = g_out.delivered;
-  out->fc_events = g_out.fc_events;
-  out->fc_type = g_out.fc_type;
-  out->fc_current_limit = g_out.fc_current_limit;
-  out->fc_consumed = g_out.fc_consumed;
+  out->delivered = p->out.delivered;
+  out->offset_discontiguous = p->out.offset_discontiguous;
+  out->fc_events = p->out.fc_events;
+  out->fc_type = p->out.fc_type;
+  out->fc_current_limit = p->out.fc_current_limit;
+  out->fc_consumed = p->out.fc_consumed;
+  if (!p->con) return;
+  out->closing = (p->con->state & YAWT_Q_STATE_SELF_CLOSE_CLOSING) != 0;
+  out->close_code = p->con->close_code;
+  out->conn_limit = p->con->local_fc.max_data;
 
-  YAWT_Q_StreamUserData_t *sud = YAWT_q_con_get_stream_userdata(g_con, g_rx_stream_id);
+  YAWT_Q_StreamUserData_t *sud = YAWT_q_con_get_stream_userdata(p->con, p->rx_stream_id);
   if (sud) {
     YAWT_Q_Stream_t *m = (YAWT_Q_Stream_t *)sud->user_data[YAWT_UD_QUIC];
     if (m) {
@@ -305,6 +432,29 @@ static void _snapshot(Outcome_t *out) {
     }
   }
 }
+
+static void _case_end(void) {
+  for (int i = 0; i < g_npairs; i++) {
+    Pair_t *p = &g_pairs[i];
+    if (p->con) YAWT_q_con_free(&p->con);
+    if (p->srv_con) YAWT_q_con_free(&p->srv_con);
+    if (p->cred) YAWT_q_crypto_cred_free(&p->cred);
+    if (p->cli_fd >= 0) close(p->cli_fd);
+  }
+  /* Listeners outlive their connections: free them after the cons above. */
+  for (int i = 0; i < g_nsrv; i++) {
+    Srv_t *s = &g_srvs[i];
+    if (s->listener) YAWT_q_con_free(&s->listener);
+    if (s->cred) YAWT_q_crypto_cred_free(&s->cred);
+    if (s->fd >= 0) close(s->fd);
+  }
+  g_npairs = 0;
+  g_nsrv = 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* The #12 / #38 cases                                                 */
+/* ------------------------------------------------------------------ */
 
 /* One end-to-end scenario: the client advertises conn_limit and stream_limit, the
  * server then writes peer_send bytes, and the caller says what the client must do
@@ -317,80 +467,27 @@ static void _run_case(const char *label, uint64_t conn_limit, uint64_t stream_li
                       uint64_t peer_send, int expect_close, int expect_fc_event,
                       int split_writes) {
   int failures_before = g_failures;
-  g_cases++;
-  int case_no = g_cases;
-  g_case = label;
-  g_expect_bytes = peer_send;
-  g_connected = 0;
-  g_sent = 0;
-  g_split_writes = split_writes;
-  g_rx_stream_id = 0;
-  g_is_server = 0;
-  g_con = NULL;
-  memset(&g_out, 0, sizeof(g_out));
-
-  struct sockaddr_in cli_sa, srv_sa;
-  int cli_fd = _open_socket(&cli_sa);
-  int srv_fd = _open_socket(&srv_sa);
-  if (cli_fd < 0 || srv_fd < 0) { _report("could not bind loopback sockets: %s", strerror(errno)); return; }
-
-  double t0 = _now();
-  /* The child inherits this process's stdio buffer; flushing first stops it
-   * replaying the parent's pending lines when freopen flushes on reopen. */
-  fflush(stdout);
-  fflush(stderr);
-  pid_t pid = fork();
-  if (pid < 0) { _report("fork failed: %s", strerror(errno)); return; }
-
-  if (pid == 0) {
-    close(cli_fd);
-    g_fd = srv_fd;
-    g_peer = srv_sa;   /* replaced by the client's real address with its first packet */
-    memset(g_payload, 0x5a, sizeof(g_payload));
-
-    /* Keep the sender's library logging out of the parent's result, but on disk
-     * for when a case fails. */
-    char logpath[192];
-    snprintf(logpath, sizeof(logpath), "%s/sender-%d.log", g_tmpdir, case_no);
-    if (freopen(logpath, "w", stdout)) dup2(fileno(stdout), fileno(stderr));
-    _exit(_server_main(peer_send, t0 + 5.0));
-  }
-
-  close(srv_fd);
-  g_fd = cli_fd;
-  g_peer = srv_sa;
-
-  gnutls_global_init();
-  g_cred = YAWT_q_crypto_cred_new(NULL, NULL, g_cert);   /* trust only the test cert */
-  if (!g_cred) { _report("client credentials failed"); return; }
-
-  YAWT_Q_FlowControl_t fc = *YAWT_q_security_get_default_fc();
-  fc.max_data = conn_limit;
-  fc.max_stream_data_bidi_remote = stream_limit;
-
-  YAWT_Q_Con_Create_Info_t info;
-  memset(&info, 0, sizeof(info));
-  info.is_server = 0;
-  info.cred = g_cred;
-  info.peer_addr.addr = &g_peer;
-  info.peer_addr.len = sizeof(g_peer);
-  info.hostname = "localhost";
-  info.local_fc = &fc;
+  _case_begin(label);
+  Srv_t *srv = _srv_add();
+  if (!srv) { _case_end(); return; }
 
   YAWT_q_con_set_event_handler(_on_event);
-  g_con = YAWT_q_con_connect(&info, _now());
-  if (!g_con) { _report("YAWT_q_con_connect failed"); return; }
+  _pair_add(srv, conn_limit, stream_limit, peer_send, split_writes);
+  Pair_t *p = &g_pairs[0];
+  if (!p->con) { _case_end(); return; }
 
-  _run_until(_now() + 4.0, _pred_connected);
-  if (!g_connected) { _report("handshake did not complete"); return; }
+  double t0 = _now();
+  _pump(t0 + 5.0, _pred_all_connected);
+  if (!_pred_all_connected()) { _report("handshake did not complete"); _case_end(); return; }
 
-  _run_until(t0 + 5.0, _pred_decided);
+  _server_send(p);
+  _pump(t0 + 5.0, _pred_decided);
 
   Outcome_t snap;
-  _snapshot(&snap);
+  _snapshot(p, &snap);
 
-  /* Keep the socket turning so a queued CONNECTION_CLOSE actually reaches the peer. */
-  _run_until(_now() + 0.5, NULL);
+  /* Keep the sockets turning so a queued CONNECTION_CLOSE actually reaches the peer. */
+  _pump(_now() + 0.5, NULL);
 
   if (expect_close) {
     _expect(snap.closing,
@@ -451,23 +548,119 @@ static void _run_case(const char *label, uint64_t conn_limit, uint64_t stream_li
     }
   }
 
-  int status = 0;
-  if (waitpid(pid, &status, 0) < 0) {
-    _report("waitpid: %s", strerror(errno));
-  } else if (!WIFEXITED(status)) {
-    _report("sender terminated by signal");
-  } else if (WEXITSTATUS(status) != 0) {
-    const char *why = "unknown";
-    if (WEXITSTATUS(status) == 2) why = "could not load server credentials";
-    else if (WEXITSTATUS(status) == 3) why = "handshake never completed on the sender";
-    else if (WEXITSTATUS(status) == 4) why = "send_stream rejected the write";
-    _report("sender exited %d (%s); its log: %s/sender-%d.log", WEXITSTATUS(status), why,
-            g_tmpdir, case_no);
+  _case_end();
+  if (g_failures == failures_before) printf("PASS [%s]\n", label);
+}
+
+/* ------------------------------------------------------------------ */
+/* Namespace regression: two clients, one server, one process          */
+/* ------------------------------------------------------------------ */
+
+/* Each client's random DCID is indexed in _hash_odcid by both the client itself
+ * and its server connection — identical CID bytes, deliberately. Before CID
+ * lookup was generation-namespaced, the client's entry shadowed the server's
+ * and the handshake could never complete in one process. Two clients make the
+ * isolation structural: distinct client generations, one shared server
+ * namespace, and both deliveries must be complete and correctly addressed. */
+static void _expect_full_delivery(const Pair_t *p, char tag) {
+  Outcome_t snap;
+  _snapshot(p, &snap);
+  _expect(!snap.closing, "client %c was closed with code 0x%llx",
+          tag, (unsigned long long)snap.close_code);
+  _expect(snap.delivered == MULTIFRAME, "client %c delivered %llu of %llu bytes",
+          tag, (unsigned long long)snap.delivered, (unsigned long long)MULTIFRAME);
+  _expect(snap.rx_highest == MULTIFRAME,
+          "client %c frames reached offset %llu for a %llu byte write",
+          tag, (unsigned long long)snap.rx_highest, (unsigned long long)MULTIFRAME);
+  _expect(snap.rx_next == MULTIFRAME, "client %c reassembly stopped at %llu of %llu bytes",
+          tag, (unsigned long long)snap.rx_next, (unsigned long long)MULTIFRAME);
+  _expect(snap.offset_discontiguous == 0,
+          "client %c: %d delivered frame(s) did not start where the previous one ended",
+          tag, snap.offset_discontiguous);
+}
+
+static void _run_two_clients_case(void) {
+  const char *label = "two clients, one server, one process";
+  int failures_before = g_failures;
+  _case_begin(label);
+  Srv_t *srv = _srv_add();
+  if (!srv) { _case_end(); return; }
+
+  YAWT_q_con_set_event_handler(_on_event);
+  _pair_add(srv, BIG, BIG, MULTIFRAME, 0);
+  _pair_add(srv, BIG, BIG, MULTIFRAME, 0);
+  if (!g_pairs[0].con || !g_pairs[1].con) { _case_end(); return; }
+
+  double t0 = _now();
+  _pump(t0 + 5.0, _pred_all_connected);
+  if (!_pred_all_connected()) {
+    _report("handshakes did not complete: client odcid entries shadowed the server "
+            "(connected: A=%d/%d B=%d/%d)",
+            g_pairs[0].connected, g_pairs[0].srv_connected,
+            g_pairs[1].connected, g_pairs[1].srv_connected);
+    _case_end();
+    return;
   }
 
-  if (g_con) YAWT_q_con_free(&g_con);
-  g_con = NULL;
-  close(cli_fd);
+  _expect(g_pairs[0].srv_con != g_pairs[1].srv_con,
+          "both clients were served by the same server connection");
+
+  _server_send(&g_pairs[0]);
+  _server_send(&g_pairs[1]);
+  _pump(t0 + 5.0, _pred_decided);
+
+  _expect_full_delivery(&g_pairs[0], 'A');
+  _expect_full_delivery(&g_pairs[1], 'B');
+
+  _pump(_now() + 0.3, NULL);
+  _case_end();
+  if (g_failures == failures_before) printf("PASS [%s]\n", label);
+}
+
+/* Two server endpoints in one process, each with its own listener. The odcid
+ * key bytes are client-chosen, so if both servers shared one namespace a DCID
+ * reused toward the second server would route to the first server's connection
+ * (HASH_FIND returns the first-added match). Distinct listener generations make
+ * that impossible by construction; this case pins the minting and coexistence. */
+static void _run_two_servers_case(void) {
+  const char *label = "two servers, one process";
+  int failures_before = g_failures;
+  _case_begin(label);
+  Srv_t *srv_a = _srv_add();
+  Srv_t *srv_b = _srv_add();
+  if (!srv_a || !srv_b) { _case_end(); return; }
+
+  _expect(srv_a->listener->cid.generation != srv_b->listener->cid.generation,
+          "both server listeners share one namespace");
+
+  YAWT_q_con_set_event_handler(_on_event);
+  _pair_add(srv_a, BIG, BIG, MULTIFRAME, 0);
+  _pair_add(srv_b, BIG, BIG, MULTIFRAME, 0);
+  if (!g_pairs[0].con || !g_pairs[1].con) { _case_end(); return; }
+
+  double t0 = _now();
+  _pump(t0 + 5.0, _pred_all_connected);
+  if (!_pred_all_connected()) {
+    _report("handshakes did not complete across two servers "
+            "(connected: A=%d/%d B=%d/%d)",
+            g_pairs[0].connected, g_pairs[0].srv_connected,
+            g_pairs[1].connected, g_pairs[1].srv_connected);
+    _case_end();
+    return;
+  }
+
+  _expect(g_pairs[0].srv_con != g_pairs[1].srv_con,
+          "both servers share one server connection");
+
+  _server_send(&g_pairs[0]);
+  _server_send(&g_pairs[1]);
+  _pump(t0 + 5.0, _pred_decided);
+
+  _expect_full_delivery(&g_pairs[0], 'A');
+  _expect_full_delivery(&g_pairs[1], 'B');
+
+  _pump(_now() + 0.3, NULL);
+  _case_end();
   if (g_failures == failures_before) printf("PASS [%s]\n", label);
 }
 
@@ -490,11 +683,6 @@ static int _open_socket(struct sockaddr_in *sa) {
 
 static void _cleanup(void) {
   if (!g_tmpdir[0]) return;
-  char path[192];
-  for (int i = 1; i <= g_cases; i++) {
-    snprintf(path, sizeof(path), "%s/sender-%d.log", g_tmpdir, i);
-    unlink(path);
-  }
   unlink(g_cert);
   unlink(g_key);
   rmdir(g_tmpdir);
@@ -527,6 +715,7 @@ int main(void) {
   YAWT_q_security_set(&pol);
 
   if (!_make_cert()) return 77;
+  gnutls_global_init();
 
   /* #12: a frame that breaks the limit has to be caught before the auto-raise
    * can forgive it, at both levels of §4.1. */
@@ -542,6 +731,11 @@ int main(void) {
    * are wide open here so this can only fail on offsets, never on flow control. */
   _run_case("one write, several frames", BIG, BIG, MULTIFRAME, 0, 0, 0);
 
+  /* Generation-namespaced CID lookup: endpoints coexisting in one process. */
+  _run_two_clients_case();
+  _run_two_servers_case();
+
+  gnutls_global_deinit();
   if (g_failures) {
     printf("%d check(s) failed across %d cases\n", g_failures, g_cases);
     return 1;
