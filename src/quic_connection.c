@@ -24,31 +24,79 @@ static YAWT_Q_EventHandler_t _event_handler = _noop_event_handler;
 // Forward declarations
 static void _drain_tx(YAWT_Q_Context_t *con, double now);
 static void _push_crypto_frames(YAWT_Q_Context_t *con);
+static YAWT_Q_StreamUserData_t *_stream_meta_find(ANB_Slab_t *userdata_slab, uint64_t stream_id);
 
-// Calculate new auto-increased flow control limit.
-// Returns current_val * fc_auto_increase_factor (default 2x if factor is 0).
-static uint64_t _get_new_auto_fc_limit(uint64_t fc_current_val) {
+// ----------------------------------------------------------------------
+// Receive credit. Same growth as before — double the limit in place — but
+// the trigger is bytes actually delivered (rx_next_offset), not the highest
+// offset seen. A lost packet parks data in the reorder buffer without
+// delivering it, and must not grow the window (C_BUGS_ADDRESSED.md #11).
+// The doubled limit is clamped to delivered + the credit cap. The reorder
+// slab has its own absolute cap and does not grow with delivery.
+// ----------------------------------------------------------------------
+
+static uint64_t _saturating_add(uint64_t a, uint64_t b) {
+  if (a > UINT64_MAX - b) return UINT64_MAX;
+  return a + b;
+}
+
+static uint64_t _min_u64(uint64_t a, uint64_t b) { return a < b ? a : b; }
+
+// Connection flow-control credit cap: advertised MAX_DATA is never more than
+// delivered + this. Not the reorder slab; that cap does not grow. 0 = unlimited.
+static uint64_t _conn_fc_rx_cap(void) {
+  uint64_t cap = YAWT_q_security_get()->max_conn_fc_rx_credit_bytes;
+  return cap == 0 ? UINT64_MAX : cap;
+}
+
+// Per-stream flow-control credit cap. Independent of the connection credit
+// cap: a STREAM_DATA_BLOCKED is answered with MAX_STREAM_DATA, a DATA_BLOCKED
+// with MAX_DATA. The sender already has to obey both.
+static uint64_t _stream_fc_rx_cap(void) {
+  uint64_t own = YAWT_q_security_get()->max_stream_fc_rx_credit_bytes;
+  return own == 0 ? UINT64_MAX : own;
+}
+
+// Connection flow-control growth meter: sum of each stream's delivery cursor
+// (rx_next_offset). A running total can drift from those cursors; they already
+// skip retransmits and overlaps. Not fc_rx_bytes, which counts gaps.
+static uint64_t _conn_fc_rx_delivered(const YAWT_Q_Context_t *con) {
+  ANB_SlabIter_t iter = {0};
+  size_t item_size;
+  uint8_t *item;
+  uint64_t sum = 0;
+  while ((item = ANB_slab_peek_item_iter(con->stream_userdata, &iter, &item_size)) != NULL) {
+    YAWT_Q_Stream_t *m = SUD_META((YAWT_Q_StreamUserData_t *)item);
+    if (m) sum += m->rx_next_offset;
+  }
+  return sum;
+}
+
+// Double `current`, then clamp to delivered + cap. Never returns less than
+// `current`: QUIC does not allow a limit to go down.
+static uint64_t _raised_rx_limit(uint64_t current, uint64_t delivered, uint64_t cap) {
   uint64_t factor = YAWT_q_security_get()->fc_auto_increase_factor;
   if (factor == 0) factor = 2;
-  return fc_current_val * factor;
+  uint64_t doubled = current > UINT64_MAX / factor ? UINT64_MAX : current * factor;
+  uint64_t ceiling = _saturating_add(delivered, cap);
+  if (doubled > ceiling) doubled = ceiling;
+  return doubled > current ? doubled : current;
 }
 
-// Auto-adjust stream RX limit if userspace didn't adjust after threshold event.
-// Called both preemptively (threshold reached) and reactively (peer sent STREAM_DATA_BLOCKED).
-static void _fc_auto_adjust_stream_rx(YAWT_Q_Context_t *con, uint64_t stream_id, uint64_t current_limit) {
-  if (current_limit == 0) return;
-  uint64_t new_limit = _get_new_auto_fc_limit(current_limit);
-  YAWT_LOG(YAWT_LOG_INFO, "Stream %lu: auto-increased RX FC limit -> %lu", stream_id, new_limit);
-  YAWT_q_con_set_stream_rx_limit(con, stream_id, new_limit);
-}
-
-// Auto-adjust connection RX limit if userspace didn't adjust after threshold event.
-// Called both preemptively (threshold reached) and reactively (peer sent DATA_BLOCKED).
-static void _fc_auto_adjust_conn_rx(YAWT_Q_Context_t *con, uint64_t current_limit) {
-  if (current_limit == 0) return;
-  uint64_t new_limit = _get_new_auto_fc_limit(current_limit);
-  YAWT_LOG(YAWT_LOG_INFO, "Connection: auto-increased RX FC limit -> %lu", new_limit);
-  YAWT_q_con_set_conn_rx_limit(con, new_limit);
+// Drop buffered frames for one stream. Used when RX is abandoned
+// (RESET_STREAM received, or we send STOP_SENDING) so a thrown-away gap
+// cannot keep occupying the reorder buffer. The cap reads ANB_slab_size,
+// which resets when the slab empties.
+static void _drop_stream_buffered(YAWT_Q_Context_t *con, uint64_t stream_id) {
+  ANB_SlabIter_t iter = {0};
+  size_t item_size;
+  uint8_t *item;
+  while ((item = ANB_slab_peek_item_iter(con->stream_rx, &iter, &item_size)) != NULL) {
+    if (item_size != sizeof(YAWT_Q_Frame_BufferedStream_t)) continue;
+    YAWT_Q_Frame_BufferedStream_t *bf = (YAWT_Q_Frame_BufferedStream_t *)item;
+    if (bf->frame.stream_id != stream_id) continue;
+    ANB_slab_pop_item(con->stream_rx, &iter);
+  }
 }
 
 // Check if connection is in any closing state (RFC 9000 §10.2)
@@ -165,55 +213,79 @@ static inline bool _stream_state_allows_tx(const YAWT_Q_Stream_t *m) {
 static inline bool _stream_should_rx(const YAWT_Q_Stream_t *m) {
   return !(m->state & (YAWT_Q_STREAM_FIN_RECEIVED | YAWT_Q_STREAM_RESET_RECEIVED | YAWT_Q_STREAM_STOPPED_SENT));
 }
-// RFC 9000 §4.1: Connection-level flow control threshold check.
-// This applies only to stream data and should NOT be added to DATAGRAM
-// or other unreliable frame handlers, as they do not count towards
-// connection flow control limits.
 
-static void _preemptive_fc_conn_rx_limit_check(YAWT_Q_Context_t *con)
-{
-  uint64_t pct = YAWT_q_security_get()->fc_threshold_percent;
-  if (con->local_fc.max_data > 0 && pct > 0 && pct <= 100) {
-    uint64_t conn_threshold = con->local_fc.max_data * pct / 100;
-    if (con->stats.fc_rx_bytes >= conn_threshold) {
-      YAWT_Q_FlowControlInfo_t conn_info = {
-        .type = YAWT_Q_FC_CONN_RX,
-        .stream_id = 0,
-        .current_limit = con->local_fc.max_data,
-        .consumed = con->stats.fc_rx_bytes
-      };
-      YAWT_Q_EventParam_t conn_param;
-      conn_param.P_EVT_FLOW_CONTROL.info = &conn_info;
-      _event_handler(con, YAWT_Q_EVT_FLOW_CONTROL, conn_param);
-
-      _fc_auto_adjust_conn_rx(con, con->local_fc.max_data);
-    }
-  }
+// Double the stream receive limit. `current_limit` is the value to double
+// (our limit on the preemptive path, the peer's reported limit on BLOCKED).
+// The result is clamped to delivered + the stream cap by set_stream_rx_limit.
+// Returns 1 if the limit went up.
+static int _fc_auto_adjust_stream_rx(YAWT_Q_Context_t *con, uint64_t stream_id, uint64_t current_limit) {
+  if (!con || current_limit == 0) return 0;
+  YAWT_Q_StreamUserData_t *sud = _stream_meta_find(con->stream_userdata, stream_id);
+  if (!sud) return 0;
+  uint64_t before = SUD_META(sud)->fc.rx_max_data;
+  uint64_t new_limit = _raised_rx_limit(current_limit, SUD_META(sud)->rx_next_offset, _stream_fc_rx_cap());
+  if (new_limit <= before) return 0;
+  YAWT_LOG(YAWT_LOG_INFO, "Stream %lu: auto-increased RX FC limit -> %lu", stream_id, new_limit);
+  YAWT_q_con_set_stream_rx_limit(con, stream_id, new_limit);
+  return SUD_META(sud)->fc.rx_max_data > before;
 }
 
-static void _preemptive_fc_stream_rx_limit_check(YAWT_Q_Context_t *con, YAWT_Q_StreamUserData_t *sud)
-{
+static int _fc_auto_adjust_conn_rx(YAWT_Q_Context_t *con, uint64_t current_limit) {
+  if (!con || current_limit == 0) return 0;
+  uint64_t before = con->local_fc.max_data;
+  uint64_t new_limit = _raised_rx_limit(current_limit, _conn_fc_rx_delivered(con), _conn_fc_rx_cap());
+  if (new_limit <= before) return 0;
+  YAWT_LOG(YAWT_LOG_INFO, "Connection: auto-increased RX FC limit -> %lu", new_limit);
+  YAWT_q_con_set_conn_rx_limit(con, new_limit);
+  return con->local_fc.max_data > before;
+}
 
-  // The amount of data we have received on stream is close to FC limits
-  // alert app space as a courtesy to avoid stalls
+// Courtesy warn + grow, measured from delivered bytes. A gap (lost packet)
+// does not move rx_next_offset, so it does not cross the threshold and does
+// not grow the window. The event fires only when the limit actually went up;
+// current_limit is the value before the raise.
+static void _preemptive_fc_stream_rx_limit_check(YAWT_Q_Context_t *con, YAWT_Q_StreamUserData_t *sud) {
+  YAWT_Q_Stream_t *m = SUD_META(sud);
   uint64_t pct = YAWT_q_security_get()->fc_threshold_percent;
-  if (SUD_META(sud)->fc.rx_max_data > 0 && pct > 0 && pct <= 100) {
-    uint64_t threshold = SUD_META(sud)->fc.rx_max_data * pct / 100;
-    if (SUD_META(sud)->rx_highest_offset >= threshold) {
-      YAWT_Q_FlowControlInfo_t info = {
-        .type = YAWT_Q_FC_STREAM_RX,
-        .stream_id = SUD_META(sud)->stream_id,
-        .current_limit = SUD_META(sud)->fc.rx_max_data,
-        .consumed = SUD_META(sud)->rx_highest_offset
-      };
-      YAWT_Q_EventParam_t param;
-      param.P_EVT_FLOW_CONTROL.info = &info;
-      param.P_EVT_FLOW_CONTROL.stream_ud = sud;
-      _event_handler(con, YAWT_Q_EVT_FLOW_CONTROL, param);
+  if (m->fc.rx_max_data == 0 || pct == 0 || pct > 100) return;
+  uint64_t threshold = m->fc.rx_max_data * pct / 100;
+  if (m->rx_next_offset < threshold) return;
 
-      _fc_auto_adjust_stream_rx(con, SUD_META(sud)->stream_id, SUD_META(sud)->fc.rx_max_data);
-    }
-  }
+  uint64_t old_limit = m->fc.rx_max_data;
+  uint64_t delivered = m->rx_next_offset;
+  if (!_fc_auto_adjust_stream_rx(con, m->stream_id, old_limit)) return;
+
+  YAWT_Q_FlowControlInfo_t info = {
+    .type = YAWT_Q_FC_STREAM_RX,
+    .stream_id = m->stream_id,
+    .current_limit = old_limit,
+    .consumed = delivered
+  };
+  YAWT_Q_EventParam_t param;
+  param.P_EVT_FLOW_CONTROL.info = &info;
+  param.P_EVT_FLOW_CONTROL.stream_ud = sud;
+  _event_handler(con, YAWT_Q_EVT_FLOW_CONTROL, param);
+}
+
+static void _preemptive_fc_conn_rx_limit_check(YAWT_Q_Context_t *con) {
+  uint64_t pct = YAWT_q_security_get()->fc_threshold_percent;
+  if (con->local_fc.max_data == 0 || pct == 0 || pct > 100) return;
+  uint64_t delivered = _conn_fc_rx_delivered(con);
+  uint64_t threshold = con->local_fc.max_data * pct / 100;
+  if (delivered < threshold) return;
+
+  uint64_t old_limit = con->local_fc.max_data;
+  if (!_fc_auto_adjust_conn_rx(con, old_limit)) return;
+
+  YAWT_Q_FlowControlInfo_t info = {
+    .type = YAWT_Q_FC_CONN_RX,
+    .stream_id = 0,
+    .current_limit = old_limit,
+    .consumed = delivered
+  };
+  YAWT_Q_EventParam_t param;
+  param.P_EVT_FLOW_CONTROL.info = &info;
+  _event_handler(con, YAWT_Q_EVT_FLOW_CONTROL, param);
 }
 
 static void _preemptive_fc_conn_tx_limit_check(YAWT_Q_Context_t *con)
@@ -291,6 +363,19 @@ YAWT_Q_Context_t *YAWT_q_con_create(YAWT_Q_Con_Create_Info_t *info) {
     con->peer_addr.len = info->peer_addr.len;
   }   // else {NULL,0} — con is calloc'd
   con->local_fc = info->local_fc ? *info->local_fc : *YAWT_q_security_get_default_fc();
+  // Clamp the advertised receive limits to the flow-control credit caps
+  // (0 = unlimited). The slab cap is separate and does not grow. Transport
+  // parameters are encoded from con->local_fc during crypto_init, so clamp
+  // here or it never reaches the wire. Nothing is delivered yet, so the
+  // delivered terms stay 0 and the initial limits are the binding ones.
+  {
+    uint64_t conn_cap = _conn_fc_rx_cap();
+    uint64_t stream_cap = _stream_fc_rx_cap();
+    con->local_fc.max_data = _min_u64(con->local_fc.max_data, conn_cap);
+    con->local_fc.max_stream_data_bidi_local = _min_u64(con->local_fc.max_stream_data_bidi_local, stream_cap);
+    con->local_fc.max_stream_data_bidi_remote = _min_u64(con->local_fc.max_stream_data_bidi_remote, stream_cap);
+    con->local_fc.max_stream_data_uni = _min_u64(con->local_fc.max_stream_data_uni, stream_cap);
+  }
   con->crypto = YAWT_q_crypto_init(info->is_server ? YAWT_Q_ROLE_SERVER : YAWT_Q_ROLE_CLIENT,
                                     info->cred,
                                     &info->original_dcid, &con->cid.cid,
@@ -1024,18 +1109,16 @@ static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
         // consume no new credit (the sender meters by largest offset sent too).
         // Count only the amount by which this frame extends the highest offset
         // ever seen; gaps still count, per the buffering commitment they imply.
-        int grew = 0;
         if (end > SUD_META(sud)->rx_highest_offset) {
           uint64_t new_bytes = end - SUD_META(sud)->rx_highest_offset;
           SUD_META(sud)->rx_highest_offset = end;
           con->stats.fc_rx_bytes += new_bytes;
-          grew = 1;
         }
 
         // RFC 9000 §4.1: Hard enforcement - peer MUST NOT exceed advertised limits.
-        // This runs before the threshold checks below on purpose: those may double
-        // the very limit being compared, which forgave a peer that had just broken
-        // it and answered the violation with a larger MAX_DATA / MAX_STREAM_DATA.
+        // This runs before any growth on purpose: growth may double the very
+        // limit being compared, which forgave a peer that had just broken it
+        // and answered the violation with a larger MAX_DATA / MAX_STREAM_DATA.
         // C_BUGS_ADDRESSED.md #12; tests/test_fc_limits.c holds the order.
         if (SUD_META(sud)->rx_highest_offset > SUD_META(sud)->fc.rx_max_data) {
           YAWT_LOG(YAWT_LOG_ERROR, "FLOW_CONTROL_ERROR: stream %lu exceeded limit (%lu > %lu)",
@@ -1057,15 +1140,6 @@ static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
           break;
         }
 
-        // Only a violation-free frame earns the courtesy path: warn the application
-        // as the window edge approaches, and grow it if the application did not.
-        // Gated on the meter having moved so a duplicate or overlapping frame cannot
-        // fire the event repeatedly.
-        if (grew) {
-          _preemptive_fc_stream_rx_limit_check(con, sud);
-          _preemptive_fc_conn_rx_limit_check(con);
-        }
-
         // RFC 9000 §2.2: an overlapping retransmit may re-frame data so the frame
         // straddles the delivery cursor (offset < rx_next_offset < end). Trim the
         // already-received prefix so the new suffix starts exactly at rx_next_offset,
@@ -1077,6 +1151,10 @@ static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
           frame.stream.data_len -= skip;
           frame.stream.offset    = SUD_META(sud)->rx_next_offset;
         }
+
+        // Growth is decided after delivery, from how far rx_next_offset moved.
+        // Buffering a gap does not move it, so a lost packet cannot grow the window.
+        uint64_t delivered_before = SUD_META(sud)->rx_next_offset;
 
         if (frame.stream.offset == SUD_META(sud)->rx_next_offset) {
           // RFC 9000 §2.2: in-order fast path — deliver directly from frame data (zero-copy into UDP buffer).
@@ -1098,13 +1176,16 @@ static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
         } else {
           // RFC 9000 §21.7: stream fragmentation attack mitigation.
           // We already ACKed these packets, so we cannot simply drop frames — the peer
-          // will not retransmit. Terminate the connection when the reorder buffer exceeds
-          // the configured cap. Legitimate QUIC implementations deliver in-order, so
-          // hitting this limit indicates a misbehaving or malicious peer.
-          uint64_t cap = YAWT_q_security_get()->max_stream_rx_buffer_bytes;
-          if (cap > 0 && ANB_slab_size(con->stream_rx) + frame.stream.data_len > cap) {
-            YAWT_LOG(YAWT_LOG_ERROR, "Stream %lu: RX reorder buffer exceeded (%zu + %lu > %lu), closing connection",
-                     SUD_META(sud)->stream_id, ANB_slab_size(con->stream_rx), frame.stream.data_len, cap);
+          // will not retransmit. Each buffered frame occupies a fixed slot
+          // (YAWT_Q_Frame_BufferedStream_t, data[YAWT_Q_MAX_PKT_SIZE]), so the cap
+          // is the slab's own byte count, not the payload length. Credit is a
+          // different meter: fc_rx_bytes / rx_highest_offset, each offset once.
+          uint64_t cap = YAWT_q_security_get()->max_conn_rx_buffer_bytes;
+          size_t buffered = ANB_slab_size(con->stream_rx);
+          size_t incoming = sizeof(YAWT_Q_Frame_BufferedStream_t);
+          if (cap > 0 && buffered + incoming > cap) {
+            YAWT_LOG(YAWT_LOG_ERROR, "Stream %lu: RX reorder buffer exceeded (%zu + %zu > %lu), closing connection",
+                     SUD_META(sud)->stream_id, buffered, incoming, cap);
             _send_connection_close(con, YAWT_Q_ERR_PROTOCOL_VIOLATION, YAWT_Q_FRAME_STREAM);
             _record_close(con, YAWT_Q_ERR_PROTOCOL_VIOLATION, "stream rx reorder buffer exceeded",
                           sizeof("stream rx reorder buffer exceeded") - 1,
@@ -1124,7 +1205,8 @@ static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
 
             buf->frame = frame.stream;
             memcpy(buf->data, frame.stream.data, frame.stream.data_len);
-            goto RXDRAIN; 
+            buf->frame.data = buf->data;   // the stored frame owns its pointer
+            goto RXDRAIN;
           }
         }
         RXDRAIN:
@@ -1135,6 +1217,12 @@ static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
             _record_close(con, YAWT_Q_ERR_FINAL_SIZE_ERROR, "final size error in buffered data",
                           sizeof("final size error in buffered data") - 1,
                           YAWT_Q_STATE_SELF_CLOSE_CLOSING);
+          }
+          // Grow only if this frame delivered something. A gap does not move
+          // rx_next_offset, so it leaves the window alone (C_BUGS_ADDRESSED.md #11).
+          if (SUD_META(sud)->rx_next_offset > delivered_before) {
+            _preemptive_fc_stream_rx_limit_check(con, sud);
+            _preemptive_fc_conn_rx_limit_check(con);
           }
         }
         break;
@@ -1213,6 +1301,8 @@ static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
           // TODO: RFC 9000 §4.5 — validate frame.reset_stream.final_size against SUD_META(sud)->rx_final_size
           // if FIN_RECEIVED is set. If they differ, close with FINAL_SIZE_ERROR.
           // Deferred: RESET_STREAM handling needs more work (flow control accounting, etc.)
+          // The buffered gap is thrown away; drop it so it cannot fill the cap.
+          _drop_stream_buffered(con, sud->stream_id);
           SUD_META(sud)->state |= YAWT_Q_STREAM_RESET_RECEIVED;
           YAWT_LOG(YAWT_LOG_INFO, "Stream %lu: RX finalized (RESET_STREAM received)",
                    SUD_META(sud)->stream_id);
@@ -1258,6 +1348,8 @@ static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
           param.P_EVT_FLOW_CONTROL.info = &info;
           _event_handler(con, YAWT_Q_EVT_FLOW_CONTROL, param);
 
+          // Double the peer-reported limit. set_conn_rx_limit clamps the
+          // result to delivered + the connection cap, and will not lower.
           _fc_auto_adjust_conn_rx(con, frame.data_blocked.max_data);
         }
         break;
@@ -1292,10 +1384,10 @@ static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
         param.P_EVT_FLOW_CONTROL.stream_ud = sud;
         _event_handler(con, YAWT_Q_EVT_FLOW_CONTROL, param);
 
-        // Peer is blocked on our advertised limit. We shouldn't normally hit this
-        // because we proactively update limits at threshold, but if we do, try
-        // to auto-adjust to unblock the peer.
-        _fc_auto_adjust_stream_rx(con, frame.stream_data_blocked.stream_id, frame.stream_data_blocked.max_stream_data);
+        // Double the peer-reported limit. set_stream_rx_limit clamps the
+        // result to delivered + the stream cap, and will not lower.
+        _fc_auto_adjust_stream_rx(con, frame.stream_data_blocked.stream_id,
+                                  frame.stream_data_blocked.max_stream_data);
         break;
       }
 
@@ -1859,6 +1951,8 @@ YAWT_Err_t YAWT_q_con_stop_sending(YAWT_Q_Context_t *con, uint64_t stream_id,
   if (!sud) return YAWT_Q_ERR_INVALID_PARAM;
   if (!_stream_should_rx(SUD_META(sud))) return YAWT_Q_ERR_INVALID_PARAM;
 
+  // Later data is ignored. Drop what is buffered so a gap cannot fill the cap.
+  _drop_stream_buffered(con, stream_id);
   SUD_META(sud)->state |= YAWT_Q_STREAM_STOPPED_SENT;
   return YAWT_q_enqueue_frame_stop_sending(con, stream_id, app_error_code);
 }
@@ -1867,6 +1961,9 @@ void YAWT_q_con_set_stream_rx_limit(YAWT_Q_Context_t *con, uint64_t stream_id, u
   if (!con) return;
   YAWT_Q_StreamUserData_t *sud = _stream_meta_find(con->stream_userdata, stream_id);
   if (!sud) return;
+  // Never advertise more than delivered + the stream cap, and never lower.
+  uint64_t ceiling = _saturating_add(SUD_META(sud)->rx_next_offset, _stream_fc_rx_cap());
+  if (new_limit > ceiling) new_limit = ceiling;
   if (new_limit > SUD_META(sud)->fc.rx_max_data) {
     SUD_META(sud)->fc.rx_max_data = new_limit;
     YAWT_q_enqueue_frame_max_stream_data(con, stream_id, new_limit);
@@ -1875,6 +1972,8 @@ void YAWT_q_con_set_stream_rx_limit(YAWT_Q_Context_t *con, uint64_t stream_id, u
 
 void YAWT_q_con_set_conn_rx_limit(YAWT_Q_Context_t *con, uint64_t new_limit) {
   if (!con) return;
+  uint64_t ceiling = _saturating_add(_conn_fc_rx_delivered(con), _conn_fc_rx_cap());
+  if (new_limit > ceiling) new_limit = ceiling;
   if (new_limit > con->local_fc.max_data) {
     con->local_fc.max_data = new_limit;
     YAWT_q_enqueue_frame_max_data(con, new_limit);

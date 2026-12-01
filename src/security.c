@@ -3,7 +3,9 @@
 static YAWT_Q_SecurityPolicy_t _policy = {
   .min_idle_timeout_ms = 5000,
   .max_crypto_buffer_bytes = 65536,
-  .max_stream_rx_buffer_bytes = 4 * 1024 * 1024,
+  .max_conn_rx_buffer_bytes = 16 * 1024 * 1024,
+  .max_conn_fc_rx_credit_bytes = 16 * 1024 * 1024,
+  .max_stream_fc_rx_credit_bytes = 8 * 1024 * 1024,
   .fc_threshold_percent = 75,
   .fc_auto_increase_factor = 2,
 };

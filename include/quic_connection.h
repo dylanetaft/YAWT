@@ -224,7 +224,8 @@ YAWT_Err_t YAWT_q_con_stop_sending(YAWT_Q_Context_t *con, uint64_t stream_id,
  * @param stream_id The stream whose limit is being raised.
  * @param new_limit The new RX limit (must be > current limit).
  * @note Called from within EVT_FLOW_CONTROL handler to communicate the app's decision.
- *       If new_limit <= current limit, no action is taken.
+ *       If new_limit <= current limit, no action is taken. A limit above
+ *       bytes delivered + the per-stream credit cap is clamped to that.
  */
 void YAWT_q_con_set_stream_rx_limit(YAWT_Q_Context_t *con, uint64_t stream_id, uint64_t new_limit);
 
@@ -234,7 +235,8 @@ void YAWT_q_con_set_stream_rx_limit(YAWT_Q_Context_t *con, uint64_t stream_id, u
  * @param con The QUIC connection.
  * @param new_limit The new connection-level RX limit (must be > current limit).
  * @note Called from within EVT_FLOW_CONTROL handler to communicate the app's decision.
- *       If new_limit <= current limit, no action is taken.
+ *       If new_limit <= current limit, no action is taken. A limit above
+ *       bytes delivered + the connection credit cap is clamped to that.
  */
 void YAWT_q_con_set_conn_rx_limit(YAWT_Q_Context_t *con, uint64_t new_limit);
 

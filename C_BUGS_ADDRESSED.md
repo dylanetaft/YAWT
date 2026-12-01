@@ -43,7 +43,7 @@ API/event mistakes or narrow edge cases.
 | 8 | QUIC `YAWT_q_con_rx` | `YAWT_q_con_create()` result is used before the NULL check | High | Fixed in C | `8685bd6` |
 | 9 | QUIC `YAWT_q_cid_set` | CIDs longer than 20 bytes are truncated instead of rejected | Low | Fixed in C: `cid_set` rejects (`CID_TOO_LONG`) leaving dst untouched; create/update/crypto-init guard; `NEW_CONNECTION_ID` illegal value splits from truncation, closes `PROTOCOL_VIOLATION`; `tests/test_cid.c` + frame-parse cases | `29f9c39` |
 | 10 | QUIC transport params | Peer `initial_source_connection_id` / `original_destination_connection_id` and ranges are not validated (RFC 9000 §7.3) | Medium | Reported only; still in C | Design §6.1 #12 |
-| 11 | QUIC flow control | Receive window grows from `rx_highest`, not delivered `rx_next`, so loss can fill the reorder cap and close an honest peer with `PROTOCOL_VIOLATION` | High | Fixed only in Rust (`d138db0`); still in C | `FLOW_CONTROL.md`; t44s2–t50s0 |
+| 11 | QUIC flow control | Receive window grows from `rx_highest`, not delivered `rx_next`, so loss can fill the reorder cap and close an honest peer with `PROTOCOL_VIOLATION` | High | Fixed in C (uncommitted): growth from delivered `rx_next`, reorder cap is absolute `ANB_slab_size` (does not grow), advertised credit clamped to delivered + credit cap (16 MiB conn / 8 MiB stream). Credit stays highest-offset. Not Rust's window state machine | `tests/test_fc_limits.c` loss case; `FLOW_CONTROL.md` |
 | 12 | QUIC flow control | Auto-raise runs before the hard limit check, so an overshoot can be forgiven | Medium | Fixed in C: §4.1 checks now run before any limit growth, covered by `tests/test_fc_limits.c` | `b820d75` |
 | 13 | QUIC events | `DATA_BLOCKED` / `STREAM_DATA_BLOCKED` are reported as the TX side with the send counters | Low | Fixed in C: BLOCKED events are now `*_RX` with our advertised limit and RX counters; preemptive send checks keep `*_TX`. Not an RFC violation; wire behavior was already correct | `d728f71` |
 | 14 | QUIC `_maint_retransmit` | Hitting `retransmit_max` stopped retries and left the connection open | Medium | Fixed in C: backoff caps at 4s and retries continue; idle timeout reaps a silent peer. Not Rust's close. | Design §6.1 #10; `FLOW_CONTROL.md` §4.4 |
@@ -394,10 +394,18 @@ counts slab slots, not payload bytes, so C dies even sooner in the same
 scenario. `FLOW_CONTROL.md` §4 documents this as inherited from C, not
 introduced by the port.
 
-**Fix.** Rust commit `d138db0`: credit grows from delivered `rx_next`, and
-advertised credit cannot exceed the connection-wide reorder buffer (defaults
-later set to 16 MiB connection / 8 MiB per-stream). BLOCKED replies use the
-same cap. **Not changed in C.**
+**Fix.** Rust commit `d138db0` grows credit from delivered `rx_next` and
+caps advertised credit at the reorder buffer (16 MiB connection / 8 MiB
+per-stream). C now does the same outcome without Rust's window state
+machine: the existing double-in-place growth triggers on `rx_next_offset`
+(connection: the sum of those) instead of `rx_highest`. The reorder cap
+is absolute `ANB_slab_size` against `max_conn_rx_buffer_bytes` (a buffered
+frame is a fixed slot; the cap does not grow with delivery). Advertised
+credit is a separate ceiling, delivered + the credit cap (16 MiB
+connection / 8 MiB per stream), including a BLOCKED reply. RESET/STOP still do not
+release credit.
+Uncommitted; `tests/test_fc_limits.c` drops the first data packet and checks
+the limit stays put until the retransmission is delivered.
 
 **How it was found.** Bulk-throughput tests on 2026-11-21 (t44s2), then
 compared with C (t48s1). Written up in `rust/FLOW_CONTROL.md`.

@@ -41,6 +41,11 @@
  * closes with FLOW_CONTROL_ERROR; growing first doubles the limit to 4000 and
  * lets 2568 through.
  *
+ * C_BUGS_ADDRESSED.md #11: growth is measured from bytes delivered, not from
+ * the highest offset seen. The loss case drops the first data packet on the
+ * wire. The tail arrives and sits in the reorder buffer; the limit must not
+ * move until the retransmission is delivered.
+ *
  * Its own ctest rather than part of yawt_tests: it binds sockets and shells out
  * to openssl, the way the tests/integration python scripts do.
  */
@@ -129,6 +134,7 @@ typedef struct {
   int connected;
   uint64_t expect_bytes;
   int split_writes;               /* sender: one con_send_stream per CHUNK, or one call for all */
+  int drop_large_tx;              /* server EVT_TX larger than 1000 bytes is not sent, this many times */
   uint64_t rx_stream_id;
   Outcome_t out;
 
@@ -218,6 +224,13 @@ static void _on_event(YAWT_Q_Context_t *con, YAWT_Q_EventType_t evt, YAWT_Q_Even
 
   switch (evt) {
     case YAWT_Q_EVT_TX: {
+      /* A full STREAM chunk is ~1331 bytes on the wire; the 316-byte tail and
+       * every ACK are well under this. Dropping only the large one leaves the
+       * tail buffered behind a gap, which is the #11 case. */
+      if (!is_client && p->drop_large_tx > 0 && param.P_EVT_TX.len > 1000) {
+        p->drop_large_tx--;
+        break;
+      }
       /* Route by role: client cons send from their own socket to their server;
        * server cons send from that server's socket back to the client.
        * con->peer_addr is the address QUIC recorded for this connection. */
@@ -579,6 +592,99 @@ static void _run_case(const char *label, uint64_t conn_limit, uint64_t stream_li
 }
 
 /* ------------------------------------------------------------------ */
+/* #11: a lost packet must not grow the window                         */
+/* ------------------------------------------------------------------ */
+
+/* True once the tail of a gapped write is sitting in the reorder buffer. */
+static int _pred_gap_buffered(void) {
+  return g_pairs[0].con && ANB_slab_item_count(g_pairs[0].con->stream_rx) > 0;
+}
+
+/* The server's first bidi stream. Nothing has been delivered yet in the gap
+ * phase, so the event path has not recorded a stream id to look up. */
+static YAWT_Q_Stream_t *_server_stream(const Pair_t *p) {
+  if (!p->con) return NULL;
+  YAWT_Q_StreamUserData_t *sud = YAWT_q_con_get_stream_userdata(p->con, YAWT_Q_S_BIDI);
+  if (!sud) return NULL;
+  return (YAWT_Q_Stream_t *)sud->user_data[YAWT_UD_QUIC];
+}
+
+/* Drop the first data packet. The 316-byte tail arrives at offset 1284 and
+ * is buffered; delivered stays 0, so the limit must not move. The
+ * retransmission (~0.5s) fills the gap, and only then may the window grow. */
+static void _run_loss_case(void) {
+  const char *label = "lost packet does not grow the window";
+  int failures_before = g_failures;
+  _case_begin(label);
+  Srv_t *srv = _srv_add();
+  if (!srv) { _case_end(); return; }
+
+  YAWT_q_con_set_event_handler(_on_event);
+  _pair_add(srv, BIG, FC_LIMIT, NEAR, 1);
+  Pair_t *p = &g_pairs[0];
+  if (!p->con) { _case_end(); return; }
+
+  double t0 = _now();
+  _pump(t0 + 5.0, _pred_all_connected);
+  if (!_pred_all_connected()) { _report("handshake did not complete"); _case_end(); return; }
+
+  p->drop_large_tx = 1;
+  _server_send(p);
+
+  /* Stay inside the retransmit timer so the observation is of the gap, not
+   * of the recovery. */
+  double rto = YAWT_q_con_get_maint_config()->retransmit_initial;
+  _pump(_now() + rto * 0.6, _pred_gap_buffered);
+
+  YAWT_Q_Stream_t *m = _server_stream(p);
+  _expect(p->con && !(p->con->state & YAWT_Q_STATE_SELF_CLOSE_CLOSING),
+          "receiver closed during the gap (code 0x%llx)",
+          p->con ? (unsigned long long)p->con->close_code : 0);
+  _expect(m != NULL, "tail frame never arrived: nothing was buffered");
+  if (m) {
+    _expect(p->out.delivered == 0, "delivered %llu during the gap; the drop missed the first packet",
+            (unsigned long long)p->out.delivered);
+    _expect(m->rx_next_offset == 0, "reassembly advanced to %llu during the gap",
+            (unsigned long long)m->rx_next_offset);
+    _expect(m->rx_highest_offset == NEAR,
+            "highest offset is %llu, expected %llu: the tail did not extend the meter",
+            (unsigned long long)m->rx_highest_offset, (unsigned long long)NEAR);
+    _expect(m->fc.rx_max_data == FC_LIMIT,
+            "window grew to %llu from buffered data (highest %llu, delivered 0)",
+            (unsigned long long)m->fc.rx_max_data, (unsigned long long)m->rx_highest_offset);
+    _expect(ANB_slab_item_count(p->con->stream_rx) == 1,
+            "reorder buffer holds %zu frames, expected the one tail frame",
+            ANB_slab_item_count(p->con->stream_rx));
+    _expect(p->out.fc_events == 0, "flow-control fired %d event(s) for data that was only buffered",
+            p->out.fc_events);
+  }
+
+  /* Let the retransmission through and wait for it to be delivered. */
+  p->drop_large_tx = 0;
+  _pump(_now() + rto + 1.5, _pred_decided);
+
+  Outcome_t snap;
+  _snapshot(p, &snap);
+  _expect(!snap.closing, "receiver closed once the gap was filled (code 0x%llx)",
+          (unsigned long long)snap.close_code);
+  _expect(snap.delivered == NEAR, "delivered %llu of %llu after retransmission",
+          (unsigned long long)snap.delivered, (unsigned long long)NEAR);
+  _expect(p->con && ANB_slab_size(p->con->stream_rx) == 0,
+          "reorder buffer still holds %zu bytes after the gap was filled",
+          p->con ? ANB_slab_size(p->con->stream_rx) : 0);
+  _expect(snap.stream_limit == FC_LIMIT * 2,
+          "window is %llu after delivery, expected %llu",
+          (unsigned long long)snap.stream_limit, (unsigned long long)(FC_LIMIT * 2));
+  _expect(snap.fc_events >= 1, "delivery past the threshold fired no flow-control event");
+  _expect(snap.conn_limit == BIG, "connection limit moved to %llu; growth is per delivered byte, and %llu is under the threshold",
+          (unsigned long long)snap.conn_limit, (unsigned long long)NEAR);
+
+  _pump(_now() + 0.3, NULL);
+  _case_end();
+  if (g_failures == failures_before) printf("PASS [%s]\n", label);
+}
+
+/* ------------------------------------------------------------------ */
 /* Namespace regression: two clients, one server, one process          */
 /* ------------------------------------------------------------------ */
 
@@ -847,6 +953,9 @@ int main(void) {
   _run_case("threshold warns and grows", BIG, FC_LIMIT, NEAR, 0, 1, 1);
   _run_case("exactly at the limit is legal", BIG, FC_LIMIT, EXACT, 0, 1, 1);
   _run_case("below the threshold stays quiet", BIG, FC_LIMIT, QUIET, 0, 0, 1);
+
+  /* #11: buffered-but-not-delivered data must not grow the window. */
+  _run_loss_case();
 
   /* #38: the library's own chunking has to address those chunks correctly. Limits
    * are wide open here so this can only fail on offsets, never on flow control. */
