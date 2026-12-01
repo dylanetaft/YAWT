@@ -1634,8 +1634,13 @@ void YAWT_q_con_rx(uint8_t *data, size_t len, YAWT_Q_Crypto_Cred_t *cred,
     }
 
     // Keep the high-water mark for PN reconstruction (RFC 9000 App. A); only advances.
-    if (full_pn >= con->stats.next_pkt_num_rx[level])
+    // RFC 9000 §17.4: the spin bit moves only when this 1-RTT packet raises that
+    // mark. A reorder inside the window does not. No sample is taken.
+    if (full_pn >= con->stats.next_pkt_num_rx[level]) {
       con->stats.next_pkt_num_rx[level] = full_pn + 1;
+      if (pkt.type == YAWT_Q_PKT_TYPE_1RTT)
+        con->spin_bit = YAWT_q_spin_on_rx(con->role, pkt.extra.one_rtt.spin_bit);
+    }
 
 
    YAWT_LOG(YAWT_LOG_DEBUG, "rx pkt type: %u len:%i payload: %s",pkt.type,(int)pkt.payload_len,
@@ -1789,6 +1794,9 @@ static void _drain_tx(YAWT_Q_Context_t *con, double now) {
       if (pkt_type == YAWT_Q_PKT_TYPE_INITIAL) {
         pkt.extra.initial.token_len = 0;
         pkt.extra.initial.token = NULL;
+      } else if (pkt_type == YAWT_Q_PKT_TYPE_1RTT) {
+        /* Stored value, not a fresh draw. memset above cleared it. */
+        pkt.extra.one_rtt.spin_bit = con->spin_bit;
       }
 
       const uint8_t *wire_data;

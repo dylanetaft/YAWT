@@ -87,6 +87,12 @@ uint64_t YAWT_q_decode_pn(uint64_t largest_pn, uint32_t truncated_pn, uint8_t pn
   return candidate;
 }
 
+uint8_t YAWT_q_spin_on_rx(YAWT_Q_Con_Role_t role, uint8_t rx_bit) {
+  rx_bit &= 1;
+  /* Server reflects. Client spins: the next value is the inverse of what just arrived. */
+  return role == YAWT_Q_ROLE_SERVER ? rx_bit : (uint8_t)(rx_bit ^ 1);
+}
+
 bool YAWT_q_pn_duplicate_window_check(uint64_t *win_a, uint64_t *win_b, uint64_t *win_base, uint64_t pn) {
   // Too old: below the window, cannot prove un-processed — treat as received.
   if (pn < *win_base) return true;

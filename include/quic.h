@@ -430,6 +430,18 @@ uint64_t YAWT_q_decode_pn(uint64_t largest_pn, uint32_t truncated_pn, uint8_t pn
 bool YAWT_q_pn_duplicate_window_check(uint64_t *win_a, uint64_t *win_b, uint64_t *win_base, uint64_t pn);
 
 /**
+ * @internal
+ * @ingroup QUIC_Internal
+ * @brief RFC 9000 §17.4 spin value after a new-highest 1-RTT packet.
+ * @param role Endpoint role. The server copies @p rx_bit; the client stores its inverse.
+ * @param rx_bit Spin bit from that packet (only the low bit is used).
+ * @return The value to store and send on later 1-RTT packets. Not a measurement.
+ * @note The caller invokes this only for a 1-RTT packet that raised the high-water
+ *       packet number. A reorder must not call it. There is no disable path.
+ */
+uint8_t YAWT_q_spin_on_rx(YAWT_Q_Con_Role_t role, uint8_t rx_bit);
+
+/**
  * @ingroup QUIC_Wire
  * @brief Get the number of bytes needed to encode val as a QUIC varint.
  * @param val The value to check.

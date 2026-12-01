@@ -1105,8 +1105,7 @@ Remaining open items, in the agreed order: **#5**,
 **#3**, **#11**, **#6**, **#10**, **#2**.
 The #4 split is done, so the old "never start #5 alone" constraint is
 gone: all §8.1 inputs are dedicated `amp_*` counters now, and #5 only
-has to turn enforcement back on. The spin-bit RTT improvement below
-comes after all of those. **#9** is fixed (see its entry), and
+has to turn enforcement back on. **#9** is fixed (see its entry), and
 **#15** was verified closed by a live `h3_client` fetch of rfc9114.txt
 on 2026-11-30 (3/3 clean).
 
@@ -1115,17 +1114,11 @@ on 2026-11-30 (3/3 clean).
 
 ## Later improvement
 
-Not a bug. Do this last, after the remaining items above.
+Not a bug.
 
-### Smoothed spin-bit RTT as the retransmit start
-
-The 1-RTT spin bit (RFC 9000 §17.4) is parsed and written, but nothing
-sets it on send and nothing measures it. The server should reflect the
-bit; the client should spin it. From the edges, keep a smoothed average
-RTT.
-
-Once a sample exists, the retransmit timeout should start at 3× that
-smoothed RTT instead of the fixed 0.5s, then still grow by 1.5 and cap
-at `retransmit_max_wait` (4s). Until the first sample, keep 0.5s. A peer
-that stays silent is still reaped by the idle timeout. This does not
-replace that.
+The 1-RTT spin bit (RFC 9000 §17.4) is driven. The server copies the bit
+from a packet that raises the high-water packet number; the client stores
+the inverse; a 1-RTT send writes that stored value. It is not a sample
+and it does not feed the retransmit timer, which stays at
+`retransmit_initial` (0.5s). An ACK-based estimator, if the timer is to
+move, is separate work. There is no disable switch.

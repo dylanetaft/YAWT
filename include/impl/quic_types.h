@@ -67,6 +67,11 @@ struct YAWT_Q_Context_t {
   YAWT_Q_FlowControl_t peer_fc;     // peer's limits (what we respect when sending)
   bool data_blocked;              /* edge-trigger: connection-level DATA_BLOCKED sent */
   YAWT_Q_Con_Role_t role;         /* client or server */
+  /* RFC 9000 §17.4. Value written on every 1-RTT send. Starts at 0.
+   * A 1-RTT packet that raises the high-water PN updates it: the server
+   * copies the received bit, the client stores the inverse. Not a sample,
+   * and not read by the retransmit timer. */
+  uint8_t spin_bit;
   bool is_listener;               /* endpoint anchor from con_listen: no crypto/slabs/hash registration, never maintained, emits no events */
   YAWT_Q_ConnectionStats_t stats;   // byte counters
   void *user_data[YAWT_UD_COUNT];   // opaque per-slot state; QUIC never dereferences

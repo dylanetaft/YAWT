@@ -12,6 +12,7 @@ add_executable(yawt_tests
     test_ack_range.c
     test_frame_parse.c
     test_cid.c
+    test_spin.c
 )
 
 target_link_libraries(yawt_tests PRIVATE unity::framework yawt)

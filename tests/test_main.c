@@ -7,6 +7,7 @@
 #include "test_ack_range.h"
 #include "test_frame_parse.h"
 #include "test_cid.h"
+#include "test_spin.h"
 
 void setUp(void) {}
 void tearDown(void) {}
@@ -22,6 +23,7 @@ int main(void) {
     test_ack_range_register();
     test_frame_parse_register();
     test_cid_register();
+    test_spin_register();
 
     return UNITY_END();
 }
