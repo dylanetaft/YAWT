@@ -1,5 +1,7 @@
 # Build Instructions
 
+Do not shape a function, a parameter, or a header declaration so a test can call it. The call site comes first. If the real path is a slab, a packet, or a peer, use an integration test or skip the unit test.
+
 ## Prerequisites
 
 System packages required (GnuTLS is consumed as a system library):

@@ -442,23 +442,6 @@ bool YAWT_q_pn_duplicate_window_check(uint64_t *win_a, uint64_t *win_b, uint64_t
 uint8_t YAWT_q_spin_on_rx(YAWT_Q_Con_Role_t role, uint8_t rx_bit);
 
 /**
- * @internal
- * @ingroup QUIC_Internal
- * @brief Smoothed RTT after one ACK (RFC 9002 §5.1 and §5.3). Not a timer input.
- * @param con Connection. Reads and writes smoothed_rtt and largest_acked.
- * @param level Packet-number space of the ACK.
- * @param ack_largest Largest PN named by this ACK.
- * @param frame Ack-eliciting frame the ACK walk already matched for @p ack_largest,
- *        or NULL if that packet had none. Not searched for here.
- * @param now Receive timestamp, same clock as frame->last_sent.
- * @note The stored largest starts at 0, so PN 0 is not a sample. 0 smoothed_rtt
- *       means no estimate yet. Ack delay is not removed. A new largest is
- *       recorded even when this ACK yields no sample.
- */
-void YAWT_q_srtt_update(YAWT_Q_Context_t *con, uint8_t level, uint64_t ack_largest,
-                        const YAWT_Q_WireFrame_t *frame, double now);
-
-/**
  * @ingroup QUIC_Wire
  * @brief Get the number of bytes needed to encode val as a QUIC varint.
  * @param val The value to check.

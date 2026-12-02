@@ -183,31 +183,6 @@ static int _frame_is_ack_eliciting(YAWT_Q_Frame_Type_t type) {
          type != YAWT_Q_FRAME_CONNECTION_CLOSE_APP;
 }
 
-// Smoothed RTT for one valid ACK. Not a timer input. frame is the ack-eliciting
-// one the ACK walk already matched, or NULL if that packet had none.
-void YAWT_q_srtt_update(YAWT_Q_Context_t *con, uint8_t level, uint64_t ack_largest,
-                        const YAWT_Q_WireFrame_t *frame, double now) {
-  uint64_t prev_largest = con->largest_acked[level];
-  double prev_rtt = con->smoothed_rtt;
-  /* A reorder, or a repeat of the same largest, is not a new sample.
-   * largest starts at 0, so the first packet (PN 0) is skipped. A new
-   * largest is recorded even when this ACK yields no sample. */
-  if (ack_largest <= prev_largest) return;
-  con->largest_acked[level] = ack_largest;
-
-  if (!frame || frame->last_sent == 0 || !_frame_is_ack_eliciting(frame->type)) return;
-  if (now < frame->last_sent) return;
-
-  /* 0 means no estimate yet, so the sample stands. Later: 7/8 old + 1/8 new.
-   * Ack delay is not removed. */
-  double sample = now - frame->last_sent;
-  double smoothed = prev_rtt == 0.0 ? sample : (prev_rtt * 7.0 + sample) / 8.0;
-  if (smoothed == con->smoothed_rtt) return;
-  con->smoothed_rtt = smoothed;
-  YAWT_LOG(YAWT_LOG_DEBUG, "srtt: smoothed=%.6f largest=%lu level=%u",
-           con->smoothed_rtt, ack_largest, level);
-}
-
 // Remove ACK'd frames from tx_buffer.
 // Returns -1 if the ACK ranges underflow (FRAME_ENCODING_ERROR); nothing is retired.
 // A valid ACK may also update the smoothed RTT. That value is not a timer input.
@@ -215,9 +190,13 @@ static int _process_ack(YAWT_Q_Context_t *con, uint8_t level,
                          const YAWT_Q_Frame_ACK_t *ack, double now) {
   if (!_ack_ranges_valid(ack)) return -1;
 
-  /* The frame this walk is about to drop is the send time. NULL if this
-   * largest had no ack-eliciting frame, so the largest is still recorded. */
-  int sampled = 0;
+  /* A reorder, or a repeat of the same largest, is not a new sample.
+   * largest starts at 0, so the first packet (PN 0) is skipped. Copy the
+   * send time before the pop. A new largest is recorded even when this
+   * ACK yields no sample. */
+  int new_largest = ack->largest_ack > con->largest_acked[level];
+  double sent = 0;
+  int have_sent = 0;
   ANB_SlabIter_t iter = {0};
   size_t item_size;
   uint8_t *item;
@@ -226,16 +205,28 @@ static int _process_ack(YAWT_Q_Context_t *con, uint8_t level,
     YAWT_Q_WireFrame_t *f = (YAWT_Q_WireFrame_t *)item;
     if (f->level != level) continue;
     if (f->last_sent == 0) continue;
-    if (!sampled && f->packet_num == ack->largest_ack && _frame_is_ack_eliciting(f->type)) {
-      YAWT_q_srtt_update(con, level, ack->largest_ack, f, now);
-      sampled = 1;
+    if (new_largest && !have_sent && f->packet_num == ack->largest_ack &&
+        _frame_is_ack_eliciting(f->type)) {
+      sent = f->last_sent;
+      have_sent = 1;
     }
     if (_pn_is_acked(f->packet_num, ack)) {
       ANB_slab_pop_item(con->tx_buffer, &iter);
     }
   }
-  if (!sampled)
-    YAWT_q_srtt_update(con, level, ack->largest_ack, NULL, now);
+  if (!new_largest) return 0;
+  con->largest_acked[level] = ack->largest_ack;
+  if (!have_sent || now < sent) return 0;
+
+  /* 0 means no estimate yet, so the sample stands. Later: 7/8 old + 1/8 new.
+   * Ack delay is not removed. */
+  double prev_rtt = con->smoothed_rtt;
+  double sample = now - sent;
+  double smoothed = prev_rtt == 0.0 ? sample : (prev_rtt * 7.0 + sample) / 8.0;
+  if (smoothed == con->smoothed_rtt) return 0;
+  con->smoothed_rtt = smoothed;
+  YAWT_LOG(YAWT_LOG_DEBUG, "srtt: smoothed=%.6f largest=%lu level=%u",
+           con->smoothed_rtt, ack->largest_ack, level);
   return 0;
 }
 
