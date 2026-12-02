@@ -54,13 +54,13 @@ typedef struct YAWT_Q_Con_Create_Info_t {
 /**
  * @ingroup QUIC_Connection
  * @brief Global maintenance configuration.
- * @note Controls retransmit timing, idle timeout, and keepalive behavior across all connections.
- *       (Frame-level retransmit DOES use exponential backoff; this is distinct from the fixed ACK timer.)
+ * @note Controls retransmit timing and keepalive behavior across all connections.
+ *       Frame retransmit wait is 4 * SRTT * attempts, floored at retransmit_min
+ *       and capped at 60s. retransmit_initial stands in when there is no SRTT.
  */
 typedef struct {
-  double retransmit_initial;   // initial retransmit timeout (default 0.5s)
-  double retransmit_backoff;   // per-attempt multiplier of the timeout (default 1.5)
-  double retransmit_max_wait;  // cap on the backoff timeout (default 4s); retransmits continue
+  double retransmit_initial;   // stand-in RTT when smoothed_rtt is 0 (default 0.5s)
+  double retransmit_min;       // floor on the computed wait (default 0.001s); 0 = no floor
   double min_maint_interval;   // smallest maintenance interval across all connections
 } YAWT_Q_MaintenanceConfig_t;
 

@@ -185,7 +185,7 @@ static int _frame_is_ack_eliciting(YAWT_Q_Frame_Type_t type) {
 
 // Remove ACK'd frames from tx_buffer.
 // Returns -1 if the ACK ranges underflow (FRAME_ENCODING_ERROR); nothing is retired.
-// A valid ACK may also update the smoothed RTT. That value is not a timer input.
+// A valid ACK may also update the smoothed RTT, which the retransmit timer reads.
 static int _process_ack(YAWT_Q_Context_t *con, uint8_t level,
                          const YAWT_Q_Frame_ACK_t *ack, double now) {
   if (!_ack_ranges_valid(ack)) return -1;
@@ -505,8 +505,7 @@ YAWT_Q_Context_t *YAWT_q_con_listen(void) {
 // Global maintenance configuration
 static YAWT_Q_MaintenanceConfig_t _maint_cfg = {
   .retransmit_initial = 0.5,
-  .retransmit_backoff = 1.5,
-  .retransmit_max_wait = 4.0,
+  .retransmit_min = 0.001,
   .min_maint_interval = 0.25,
 };
 
@@ -2083,9 +2082,10 @@ static void _maint_ping(YAWT_Q_Context_t *con, double idle_sec, double now) {
 }
 
 // Mark timed-out sent frames for retransmit on a single connection.
-// Backoff grows from retransmit_initial and caps at retransmit_max_wait.
-// Retransmits do not stop: a late ACK can still retire the frame. A peer that
-// has gone silent is reaped by the idle timeout, not by a retry count.
+// Wait is 4 * SRTT * attempts, floored at retransmit_min and capped at 60s.
+// retransmit_initial stands in when smoothed_rtt is 0. Retransmits do not
+// stop: a late ACK can still retire the frame. A peer that has gone silent
+// is reaped by the idle timeout, not by a retry count.
 static void _maint_retransmit(YAWT_Q_Context_t *con, double now) {
   ANB_SlabIter_t iter = {0};
   size_t item_size;
@@ -2107,15 +2107,12 @@ static void _maint_retransmit(YAWT_Q_Context_t *con, double now) {
       continue;
     }
 
-    double timeout = _maint_cfg.retransmit_initial;
-    double cap = _maint_cfg.retransmit_max_wait;
-    for (uint32_t i = 0; i < f->retransmit_count; i++) {
-      timeout *= _maint_cfg.retransmit_backoff;
-      if (cap > 0.0 && timeout >= cap) {
-        timeout = cap;
-        break;
-      }
-    }
+    double base = con->smoothed_rtt;
+    if (base == 0.0) base = _maint_cfg.retransmit_initial;
+    double timeout = 4.0 * base * (double)(f->retransmit_count + 1);
+    if (_maint_cfg.retransmit_min > 0.0 && timeout < _maint_cfg.retransmit_min)
+      timeout = _maint_cfg.retransmit_min;
+    if (timeout > 60.0) timeout = 60.0;
 
     if (now - f->last_sent > timeout) {
       YAWT_LOG(YAWT_LOG_INFO, "Retransmit: level=%d, type=0x%02x, attempt=%u, timeout=%.3fs",

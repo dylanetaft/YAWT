@@ -1122,10 +1122,12 @@ the inverse; a 1-RTT send writes that stored value. It is not a sample
 and it does not feed the retransmit timer.
 
 A smoothed RTT is kept from ACK send times (RFC 9002 §5.3: the first
-sample is the value, then 7/8 old + 1/8 new). 0 means no estimate yet.
-A sample is taken only when the ACK's largest packet number is new in
-that space and an ack-eliciting frame with that number still has a send
-time. Packet number 0 is not sampled; the stored largest starts at 0. Ack delay is not subtracted. The timer does not read it.
-`_maint_retransmit`
-stays at `retransmit_initial` (0.5s), and closing drain stays
-`retransmit_initial * 3`. There is no disable switch.
+sample is the value, then 7/8 old + 1/8 new). 0 means no estimate yet:
+`retransmit_initial` (0.5s) stands in. A sample is taken only when the
+ACK's largest packet number is new in that space and an ack-eliciting
+frame with that number still has a send time. Packet number 0 is not
+sampled; the stored largest starts at 0. Ack delay is not subtracted.
+`_maint_retransmit` waits `4 * SRTT * attempts`, floored at
+`retransmit_min` (1ms) and capped at 60s. Retries do not stop, and a
+missing ACK does not close the connection; the idle reap still does.
+Closing drain stays `retransmit_initial * 3`. There is no disable switch.

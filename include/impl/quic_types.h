@@ -73,8 +73,8 @@ struct YAWT_Q_Context_t {
    * and not read by the retransmit timer. */
   uint8_t spin_bit;
   /* RFC 9002 §5.3. One value for the connection, from every packet-number
-   * space. 0 means no estimate yet: a later retransmit default covers that.
-   * Ack delay is not removed. The retransmit timer does not read this. */
+   * space. 0 means no estimate yet: retransmit_initial stands in.
+   * Ack delay is not removed. The retransmit wait is 4 * this * attempts. */
   double smoothed_rtt;
   /* Largest PN acknowledged in each space. Starts at 0, so the first
    * packet (PN 0) is not a sample; a later higher PN is. A reorder does
