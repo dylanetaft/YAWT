@@ -171,11 +171,53 @@ static int _pn_is_acked(uint64_t pn, const YAWT_Q_Frame_ACK_t *ack) {
   return 0;
 }
 
+// RFC 9000 §13.2: ACK, PADDING, and CONNECTION_CLOSE do not elicit an ACK.
+// ACK_ECN is an ACK. The app close is a CONNECTION_CLOSE. Anything else
+// still in the slab can time a sample. ACK frames are popped at send, so
+// they are not here; CLOSE stays until it is itself acknowledged.
+static int _frame_is_ack_eliciting(YAWT_Q_Frame_Type_t type) {
+  return type != YAWT_Q_FRAME_ACK &&
+         type != YAWT_Q_FRAME_ACK_ECN &&
+         type != YAWT_Q_FRAME_PADDING &&
+         type != YAWT_Q_FRAME_CONNECTION_CLOSE &&
+         type != YAWT_Q_FRAME_CONNECTION_CLOSE_APP;
+}
+
+// Smoothed RTT for one valid ACK. Not a timer input. frame is the ack-eliciting
+// one the ACK walk already matched, or NULL if that packet had none.
+void YAWT_q_srtt_update(YAWT_Q_Context_t *con, uint8_t level, uint64_t ack_largest,
+                        const YAWT_Q_WireFrame_t *frame, double now) {
+  uint64_t prev_largest = con->largest_acked[level];
+  double prev_rtt = con->smoothed_rtt;
+  /* A reorder, or a repeat of the same largest, is not a new sample.
+   * largest starts at 0, so the first packet (PN 0) is skipped. A new
+   * largest is recorded even when this ACK yields no sample. */
+  if (ack_largest <= prev_largest) return;
+  con->largest_acked[level] = ack_largest;
+
+  if (!frame || frame->last_sent == 0 || !_frame_is_ack_eliciting(frame->type)) return;
+  if (now < frame->last_sent) return;
+
+  /* 0 means no estimate yet, so the sample stands. Later: 7/8 old + 1/8 new.
+   * Ack delay is not removed. */
+  double sample = now - frame->last_sent;
+  double smoothed = prev_rtt == 0.0 ? sample : (prev_rtt * 7.0 + sample) / 8.0;
+  if (smoothed == con->smoothed_rtt) return;
+  con->smoothed_rtt = smoothed;
+  YAWT_LOG(YAWT_LOG_DEBUG, "srtt: smoothed=%.6f largest=%lu level=%u",
+           con->smoothed_rtt, ack_largest, level);
+}
+
 // Remove ACK'd frames from tx_buffer.
 // Returns -1 if the ACK ranges underflow (FRAME_ENCODING_ERROR); nothing is retired.
+// A valid ACK may also update the smoothed RTT. That value is not a timer input.
 static int _process_ack(YAWT_Q_Context_t *con, uint8_t level,
-                         const YAWT_Q_Frame_ACK_t *ack) {
+                         const YAWT_Q_Frame_ACK_t *ack, double now) {
   if (!_ack_ranges_valid(ack)) return -1;
+
+  /* The frame this walk is about to drop is the send time. NULL if this
+   * largest had no ack-eliciting frame, so the largest is still recorded. */
+  int sampled = 0;
   ANB_SlabIter_t iter = {0};
   size_t item_size;
   uint8_t *item;
@@ -184,10 +226,16 @@ static int _process_ack(YAWT_Q_Context_t *con, uint8_t level,
     YAWT_Q_WireFrame_t *f = (YAWT_Q_WireFrame_t *)item;
     if (f->level != level) continue;
     if (f->last_sent == 0) continue;
+    if (!sampled && f->packet_num == ack->largest_ack && _frame_is_ack_eliciting(f->type)) {
+      YAWT_q_srtt_update(con, level, ack->largest_ack, f, now);
+      sampled = 1;
+    }
     if (_pn_is_acked(f->packet_num, ack)) {
       ANB_slab_pop_item(con->tx_buffer, &iter);
     }
   }
+  if (!sampled)
+    YAWT_q_srtt_update(con, level, ack->largest_ack, NULL, now);
   return 0;
 }
 
@@ -916,10 +964,12 @@ static int _frame_allowed_in_packet(YAWT_Q_Frame_Type_t frame, YAWT_Q_Packet_Typ
   }
 }
 
-// This function parses and dispatches rx quic frames
-static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
-                                                  YAWT_Q_Packet_t *pkt) {
-  YAWT_Q_FrameHandler_Res_t res = { .err = YAWT_Q_OK, .requires_ack = 0 };
+// This function parses and dispatches rx quic frames.
+// An ack-eliciting frame queues one ACK for the packet, on success only.
+static YAWT_Err_t _handle_frames(YAWT_Q_Context_t *con,
+                                 YAWT_Q_Packet_t *pkt, double now) {
+  YAWT_Err_t err = YAWT_Q_OK;
+  int requires_ack = 0;
   YAWT_Q_ReadCursor_t frc = { .data = pkt->payload, .len = pkt->payload_len, .cursor = 0, .err = YAWT_Q_OK };
   int frame_count = 0;
   // Frame type the parser last looked at. YAWT_q_parse_frame sets .type before
@@ -941,17 +991,12 @@ static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
     if (!_frame_allowed_in_packet(frame.type, pkt->type)) {
       YAWT_LOG(YAWT_LOG_WARN, "PROTOCOL_VIOLATION: frame 0x%02x not allowed in %s",
                frame.type, _pkt_type_name(pkt->type));
-      res.err = YAWT_Q_ERR_INVALID_PACKET;
-      return res;
+      return YAWT_Q_ERR_INVALID_PACKET;
     }
 
-    // RFC 9000 §13.2: only ACK (and PADDING) are non-ack-eliciting; ACK_ECN is
-    // an ACK, so answering it with another ACK would ping-pong.
-    if (frame.type != YAWT_Q_FRAME_ACK && frame.type != YAWT_Q_FRAME_ACK_ECN &&
-        frame.type != YAWT_Q_FRAME_PADDING &&
-        frame.type != YAWT_Q_FRAME_CONNECTION_CLOSE && frame.type != YAWT_Q_FRAME_CONNECTION_CLOSE_APP) {
-      res.requires_ack = 1;
-    }
+    // RFC 9000 §13.2. One packet, one ACK, enqueued on the success return.
+    if (_frame_is_ack_eliciting(frame.type))
+      requires_ack = 1;
 
     switch (frame.type) {
       case YAWT_Q_FRAME_PADDING:
@@ -968,15 +1013,14 @@ static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
         YAWT_LOG(YAWT_LOG_DEBUG, "ACK%s: largest=%lu, first_range=%lu",
                  frame.type == YAWT_Q_FRAME_ACK_ECN ? "_ECN" : "",
                  ack->largest_ack, ack->first_ack_range);
-        if (_process_ack(con, YAWT_q_pkt_type_to_level(pkt->type), ack) != 0) {
+        if (_process_ack(con, YAWT_q_pkt_type_to_level(pkt->type), ack, now) != 0) {
           YAWT_LOG(YAWT_LOG_ERROR, "FRAME_ENCODING_ERROR: ACK range underflow (largest=%lu, first_range=%lu)",
                    ack->largest_ack, ack->first_ack_range);
           _send_connection_close(con, YAWT_Q_ERR_FRAME_ENCODING_ERROR, frame.type);
           _record_close(con, YAWT_Q_ERR_FRAME_ENCODING_ERROR, "ACK range underflow",
                         sizeof("ACK range underflow") - 1,
                         YAWT_Q_STATE_SELF_CLOSE_CLOSING);
-          res.err = YAWT_Q_ERR_FRAME_ENCODING_ERROR;
-          return res;
+          return YAWT_Q_ERR_FRAME_ENCODING_ERROR;
         }
         break;
       }
@@ -990,8 +1034,7 @@ static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
           YAWT_LOG(YAWT_LOG_ERROR, "CRYPTO_BUFFER_EXCEEDED at level %d", YAWT_q_pkt_type_to_level(pkt->type));
           _send_connection_close(con, YAWT_Q_ERR_CRYPTO_BUFFER_EXCEEDED, YAWT_Q_FRAME_CRYPTO);
           _record_close(con, YAWT_Q_ERR_CRYPTO_BUFFER_EXCEEDED, "crypto buffer exceeded", sizeof("crypto buffer exceeded") - 1, YAWT_Q_STATE_SELF_CLOSE_CLOSING);
-          res.err = feed_err;
-          return res;
+          return feed_err;
         }
         if (feed_err == YAWT_Q_ERR_TLS_ALERT) {
           uint8_t alert_code = YAWT_q_crypto_get_tls_alert(con->crypto);
@@ -999,13 +1042,11 @@ static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
           YAWT_LOG(YAWT_LOG_ERROR, "TLS alert received: code=%d, sending CRYPTO_ERROR 0x%lx", alert_code, crypto_error);
           _send_connection_close(con, crypto_error, YAWT_Q_FRAME_CRYPTO);
           _record_close(con, crypto_error, "TLS alert", sizeof("TLS alert") - 1, YAWT_Q_STATE_SELF_CLOSE_CLOSING);
-          res.err = feed_err;
-          return res;
+          return feed_err;
         }
         if (feed_err != YAWT_Q_OK) {
           YAWT_LOG(YAWT_LOG_ERROR, "crypto_feed failed: %s", YAWT_err_str(feed_err));
-          res.err = feed_err;
-          return res;
+          return feed_err;
         }
 
         _push_crypto_frames(con);
@@ -1190,8 +1231,7 @@ static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
             _record_close(con, YAWT_Q_ERR_PROTOCOL_VIOLATION, "stream rx reorder buffer exceeded",
                           sizeof("stream rx reorder buffer exceeded") - 1,
                           YAWT_Q_STATE_SELF_CLOSE_CLOSING);
-            res.err = YAWT_Q_ERR_INVALID_PACKET;
-            return res;
+            return YAWT_Q_ERR_INVALID_PACKET;
           }
 
           // RFC 9000 §2.2: out-of-order data must be buffered to fulfill the ordered
@@ -1401,8 +1441,7 @@ static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
           _record_close(con, YAWT_Q_ERR_PROTOCOL_VIOLATION, "NEW_TOKEN sent by client",
                         sizeof("NEW_TOKEN sent by client") - 1,
                         YAWT_Q_STATE_SELF_CLOSE_CLOSING);
-          res.err = YAWT_Q_ERR_PROTOCOL_VIOLATION;
-          return res;
+          return YAWT_Q_ERR_PROTOCOL_VIOLATION;
         }
         YAWT_LOG(YAWT_LOG_INFO, "NEW_TOKEN received: len=%lu (ignored)",
                  frame.new_token.token_len);
@@ -1437,7 +1476,7 @@ static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
 
   if (frc.err != YAWT_Q_OK) {
     YAWT_LOG(YAWT_LOG_ERROR, "Frame parse error: %s (%d)", YAWT_err_str(frc.err), frc.err);
-    res.err = frc.err;
+    err = frc.err;
     // YAWT_q_con_rx maps every frame error to PROTOCOL_VIOLATION. Close here with
     // FRAME_ENCODING_ERROR so that later close is a no-op (_is_closing).
     if (frc.err == YAWT_Q_ERR_FRAME_ENCODING_ERROR && !_is_closing(con)) {
@@ -1452,11 +1491,13 @@ static YAWT_Q_FrameHandler_Res_t _handle_frames(YAWT_Q_Context_t *con,
     }
   }
   // RFC 9000 §12.4: packets with no frames are a protocol violation
-  if (frame_count == 0 && res.err == YAWT_Q_OK) {
+  if (frame_count == 0 && err == YAWT_Q_OK) {
     YAWT_LOG(YAWT_LOG_WARN, "PROTOCOL_VIOLATION: empty packet (no frames)");
-    res.err = YAWT_Q_ERR_INVALID_PACKET;
+    err = YAWT_Q_ERR_INVALID_PACKET;
   }
-  return res;
+  if (err == YAWT_Q_OK && requires_ack)
+    YAWT_q_enqueue_frame_ack(con, YAWT_q_pkt_type_to_level(pkt->type), pkt->packet_num);
+  return err;
 }
 
 // Screaming into the void, padding frames belong in packets
@@ -1647,8 +1688,6 @@ void YAWT_q_con_rx(uint8_t *data, size_t len, YAWT_Q_Crypto_Cred_t *cred,
     YAWT_q_blob_to_hex(pkt.payload, pkt.payload_len));
 
     // Parse frames from decrypted payload
-    YAWT_Q_FrameHandler_Res_t res = _handle_frames(con, &pkt);
-
     // The frame errors still reaching here all map to PROTOCOL_VIOLATION: a
     // frame in a packet type where it is not permitted (§12.4 MUST), a packet
     // with no frames (§12.4 MUST), a truncated frame body (the spec names no
@@ -1656,14 +1695,10 @@ void YAWT_q_con_rx(uint8_t *data, size_t len, YAWT_Q_Crypto_Cred_t *cred,
     // NEW_CONNECTION_ID (§5.1; the peer proved its keys, so closing is safe).
     // FRAME_ENCODING_ERROR never arrives, because _handle_frames closed with
     // it already and YAWT_q_con_close is a no-op once _is_closing(con).
-    if (res.err != YAWT_Q_OK) {
+    // An ack-eliciting packet has already queued its ACK.
+    if (_handle_frames(con, &pkt, now) != YAWT_Q_OK) {
       YAWT_q_con_close(con, YAWT_Q_ERR_PROTOCOL_VIOLATION);
       continue;
-    }
-
-    // RFC 9000 §13.2: only ACK packets containing ack-eliciting frames
-    if (res.requires_ack) {
-      YAWT_q_enqueue_frame_ack(con, level, pkt.packet_num);
     }
 
     // Flush queued frames immediately (handshake replies, ACKs, etc.)

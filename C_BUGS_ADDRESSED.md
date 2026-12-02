@@ -1119,6 +1119,13 @@ Not a bug.
 The 1-RTT spin bit (RFC 9000 §17.4) is driven. The server copies the bit
 from a packet that raises the high-water packet number; the client stores
 the inverse; a 1-RTT send writes that stored value. It is not a sample
-and it does not feed the retransmit timer, which stays at
-`retransmit_initial` (0.5s). An ACK-based estimator, if the timer is to
-move, is separate work. There is no disable switch.
+and it does not feed the retransmit timer.
+
+A smoothed RTT is kept from ACK send times (RFC 9002 §5.3: the first
+sample is the value, then 7/8 old + 1/8 new). 0 means no estimate yet.
+A sample is taken only when the ACK's largest packet number is new in
+that space and an ack-eliciting frame with that number still has a send
+time. Packet number 0 is not sampled; the stored largest starts at 0. Ack delay is not subtracted. The timer does not read it.
+`_maint_retransmit`
+stays at `retransmit_initial` (0.5s), and closing drain stays
+`retransmit_initial * 3`. There is no disable switch.

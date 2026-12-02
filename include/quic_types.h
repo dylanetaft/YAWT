@@ -354,15 +354,6 @@ typedef enum {
 
 
 /**
- * @internal
- * @ingroup QUIC_Internal
- * @brief Result from processing frames in a packet.
- */
-typedef struct {
-  YAWT_Err_t err;
-  int requires_ack;
-} YAWT_Q_FrameHandler_Res_t;
-/**
  * @ingroup QUIC_FRAME_TYPES
  * @brief STREAM frame (0x08-0x0f).
  * @note Low 3 bits of frame type: OFF(0x04) LEN(0x02) FIN(0x01).

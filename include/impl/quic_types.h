@@ -72,6 +72,14 @@ struct YAWT_Q_Context_t {
    * copies the received bit, the client stores the inverse. Not a sample,
    * and not read by the retransmit timer. */
   uint8_t spin_bit;
+  /* RFC 9002 §5.3. One value for the connection, from every packet-number
+   * space. 0 means no estimate yet: a later retransmit default covers that.
+   * Ack delay is not removed. The retransmit timer does not read this. */
+  double smoothed_rtt;
+  /* Largest PN acknowledged in each space. Starts at 0, so the first
+   * packet (PN 0) is not a sample; a later higher PN is. A reorder does
+   * not move it. */
+  uint64_t largest_acked[4];
   bool is_listener;               /* endpoint anchor from con_listen: no crypto/slabs/hash registration, never maintained, emits no events */
   YAWT_Q_ConnectionStats_t stats;   // byte counters
   void *user_data[YAWT_UD_COUNT];   // opaque per-slot state; QUIC never dereferences
