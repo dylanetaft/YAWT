@@ -17,14 +17,12 @@
  * @ingroup QUIC_Internal
  * @brief Decoded Retry token plaintext. Stack-only: sealed on send, opened on
  *        the retried Initial, then discarded — the connection keeps the CIDs,
- *        not this struct.
+ *        not this struct. The bound peer address is not a member: seal copies
+ *        the caller's opaque bytes, and open compares them to the peer it was
+ *        given.
  */
 typedef struct {
-  uint64_t issued;      /* unix seconds when the token was minted */
-  uint8_t  family;      /* 4 (AF_INET) or 6 (AF_INET6); 0 = none bound */
-  uint8_t  addr[16];    /* IPv4 in the first 4 bytes, IPv6 in all 16 */
-  uint8_t  addr_len;    /* 4, 16, or 0 */
-  uint16_t port;        /* network byte order, as seen on the wire */
+  double   issued;      /* caller now at seal; not unix time */
   YAWT_Q_Cid_t odcid;   /* Destination Connection ID of the first Initial */
   YAWT_Q_Cid_t scid;    /* Source Connection ID we advertised in the Retry */
 } YAWT_Q_RetryToken_t;
@@ -58,8 +56,12 @@ const uint8_t *YAWT_q_retry_key(void);
  * @ingroup QUIC_Internal
  * @brief Seal a Retry token: type byte || 12-byte nonce || AES-128-GCM(...) || tag.
  * @param tok   Plaintext; only odcid and scid are read here.
- * @param peer  Datagram source address to bind the token to (borrowed sockaddr);
- *              the issued time is stamped now. NULL leaves the token unbound.
+ * @param peer  Datagram source address to bind, as opaque bytes. Not inspected.
+ *              NULL, a NULL addr, or a zero length leaves the token unbound.
+ *              Longer than 255 bytes is rejected.
+ * @param now   Caller time, the same value later passed to open. Stamped into
+ *              the token. Not unix time, and not read from a clock here. A
+ *              non-finite value is rejected.
  * @param out   Output buffer.
  * @param out_len In: capacity; out: bytes written.
  * @return 0 on success, negative on error.
@@ -67,7 +69,7 @@ const uint8_t *YAWT_q_retry_key(void);
  *       distinguishable from a future NEW_TOKEN without the key (RFC 9000 §8.1.1).
  */
 int YAWT_q_retry_token_seal(const YAWT_Q_RetryToken_t *tok, const YAWT_Q_PeerAddr_t *peer,
-                            uint8_t *out, size_t *out_len);
+                            double now, uint8_t *out, size_t *out_len);
 
 /**
  * @internal
@@ -75,13 +77,16 @@ int YAWT_q_retry_token_seal(const YAWT_Q_RetryToken_t *tok, const YAWT_Q_PeerAdd
  * @brief Open and classify a token from an inbound Initial.
  * @param token      Raw token bytes (may be NULL/len 0 for an empty token).
  * @param len        Token length.
- * @param peer_addr  Datagram source address to bind against (borrowed sockaddr).
+ * @param peer_addr  Datagram source address. Compared as opaque bytes to the
+ *                   blob sealed into the token. Not inspected.
  * @param dcid       Destination Connection ID of the Initial carrying the token,
  *                   checked against the SCID this token advertised. NULL fails.
- * @param now        ev_now() timestamp, used for the expiry check.
+ * @param now        Caller time, the same clock seal stamped. A non-finite value
+ *                   is INVALID: a NaN comparison would never expire the token.
  * @param out        Filled on VALID; ignored otherwise.
  * @return Classification, see YAWT_Q_RetryToken_Result_t.
- * @note Binds IP and port (RFC 9000 §8.1.4) and expires after YAWT_Q_RETRY_TOKEN_TTL.
+ * @note A non-empty blob must match length and bytes (RFC 9000 §8.1.4). An
+ *       empty blob is unbound. Expires after YAWT_Q_RETRY_TOKEN_TTL.
  */
 YAWT_Q_RetryToken_Result_t YAWT_q_retry_token_open(const uint8_t *token, size_t len,
                                                    const YAWT_Q_PeerAddr_t *peer_addr,

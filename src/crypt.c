@@ -59,11 +59,11 @@ typedef struct YAWT_Q_Crypto_t {
    *   - retry_scid: the value of 0x10. Server: a copy of our_cid. Client: the
    *     Source Connection ID of the Retry we accepted.
    *   - peer_initial_scid: Source Connection ID of the peer's first Initial, the
-   *     expected value of their initial_source_connection_id (0x0f). Not the
-   *     connection's peer_cid: after Retry the client keeps sending to retry_scid
-   *     and must NOT adopt a different SCID, yet 0x0f still names the first
-   *     Initial's SCID. have_peer_initial_scid distinguishes "unset" from a
-   *     legal zero-length SCID. */
+   *     expected value of their initial_source_connection_id (0x0f). On the client
+   *     this is also the Destination Connection ID adopted from that Initial, which
+   *     may differ from retry_scid (§7.2, §17.2.5.3). retry_scid stays the Retry
+   *     SCID for 0x10; the client does not change its own Source Connection ID.
+   *     have_peer_initial_scid distinguishes "unset" from a legal zero-length SCID. */
   bool used_retry;
   YAWT_Q_Cid_t retry_scid;
   bool have_peer_initial_scid;
@@ -392,9 +392,9 @@ YAWT_Err_t YAWT_q_crypto_cert_validate(YAWT_Q_Crypto_Cred_t *cred, const char *h
 #define QUIC_TP_EXT_TYPE 0x0039
 
 // Decode peer's transport parameters into crypto->peer_fc, and validate the
-// connection-ID parameters that authenticate Retry (§7.3). Those checks are
-// recorded in crypto->tp_error rather than returned, so the connection layer
-// turns them into a CONNECTION_CLOSE(TRANSPORT_PARAMETER_ERROR).
+// connection-ID parameters (§7.3). Those checks are recorded in crypto->tp_error
+// rather than returned, so the connection layer turns them into a
+// CONNECTION_CLOSE(TRANSPORT_PARAMETER_ERROR).
 static int _tp_recv(gnutls_session_t session, const unsigned char *data, size_t len) {
   YAWT_Q_Crypto_t *crypto = gnutls_session_get_ptr(session);
   YAWT_Q_ReadCursor_t rc;
@@ -459,8 +459,14 @@ static int _tp_recv(gnutls_session_t session, const unsigned char *data, size_t 
               memcmp(v_rscid.id, crypto->retry_scid.id, v_rscid.len) != 0))
       crypto->tp_error = YAWT_Q_ERR_TRANSPORT_PARAMETER_ERROR;
   }
-  if (crypto->tp_error == 0 && got_iscid && crypto->have_peer_initial_scid &&
-      (v_iscid.len != crypto->peer_initial_scid.len ||
+  /* §7.3: both endpoints MUST send initial_source_connection_id, including a
+   * zero-length value. Absence is not a zero-length CID. An over-long value
+   * never sets got_iscid, so it fails here too. have_peer_initial_scid is our
+   * observation of their first Initial; without it the comparison cannot be
+   * made, so fail closed. */
+  if (crypto->tp_error == 0 &&
+      (!got_iscid || !crypto->have_peer_initial_scid ||
+       v_iscid.len != crypto->peer_initial_scid.len ||
        memcmp(v_iscid.id, crypto->peer_initial_scid.id, v_iscid.len) != 0))
     crypto->tp_error = YAWT_Q_ERR_TRANSPORT_PARAMETER_ERROR;
 
@@ -1222,6 +1228,14 @@ void YAWT_q_crypto_note_peer_initial_scid(YAWT_Q_Crypto_t *crypto, const YAWT_Q_
   if (!crypto || crypto->have_peer_initial_scid || !scid || scid->len > YAWT_Q_CID_LEN) return;
   crypto->peer_initial_scid = *scid;
   crypto->have_peer_initial_scid = true;
+}
+
+int YAWT_q_crypto_peer_initial_scid_differs(const YAWT_Q_Crypto_t *crypto,
+                                            const YAWT_Q_Cid_t *scid) {
+  if (!crypto || !crypto->have_peer_initial_scid || !scid) return 0;
+  if (scid->len != crypto->peer_initial_scid.len) return 1;
+  if (scid->len == 0) return 0;
+  return memcmp(scid->id, crypto->peer_initial_scid.id, scid->len) != 0;
 }
 
 int YAWT_q_crypto_tp_error(const YAWT_Q_Crypto_t *crypto) {

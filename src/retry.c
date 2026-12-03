@@ -26,34 +26,33 @@
 #include <stdbool.h>
 #include <string.h>
 #include <stdlib.h>
-#include <time.h>
+#include <math.h>
 #include <errno.h>
 #include <endian.h>
-#include <arpa/inet.h>
-#include <sys/socket.h>
-#include <netinet/in.h>
 #include <gnutls/crypto.h>
 
 /* Retry tokens are returned immediately by clients (RFC 9000 §8.1.4), so a short
  * window bounds replay while surviving one lost round trip. */
 #define YAWT_Q_RETRY_TOKEN_TTL   10.0
-/* Clock-skew tolerance on the issued-time check: a token from slightly in the
- * future is not yet forgery, but a large forward jump is. */
+/* A caller whose now jumped backwards between seal and open. The token never
+ * crosses a clock domain — the key is process-local — so this is not NTP skew
+ * between hosts. libev falls back to gettimeofday where CLOCK_MONOTONIC is
+ * missing, and a test can pass a rewound now. */
 #define YAWT_Q_RETRY_TOKEN_SKEW  5.0
 
 #define RETRY_KEY_LEN   16   /* AES-128-GCM */
 #define RETRY_NONCE_LEN 12
 #define RETRY_TAG_LEN   16
 
-/* Token wire layout (plaintext byte 0x01 is the cleartext type prefix):
+/* Token wire layout (type byte 0x01 is the cleartext prefix, outside the AEAD):
  *   0x01 || nonce[12] || AES-128-GCM(plaintext) || tag[16]
  * The plaintext itself:
- *   issued(8) | family(1) | alen(1) | addr[alen] | port(2) |
+ *   issued(sizeof double, IEEE 754 big-endian) | alen(1) | addr[alen] |
  *   odcid_len(1) | odcid | scid_len(1) | scid
- * IPv4 + two 20-byte CIDs lands at ~107 bytes total — small enough that the
- * client's ClientHello still fits one padded Initial (§14.1). */
+ * addr is the caller's peer blob, not an interpreted sockaddr. alen 0 is unbound.
+ * A one-byte alen caps the blob at 255. Open refuses a token longer than
+ * YAWT_Q_MAX_PKT_SIZE before decrypt — that is the cap a packet already imposes. */
 #define RETRY_TYPE_BYTE   0x01
-#define RETRY_PLAIN_MAX   (8 + 1 + 1 + 16 + 2 + 1 + YAWT_Q_CID_LEN + 1 + YAWT_Q_CID_LEN)
 
 /* RFC 9001 §5.8 — fixed Retry key/nonce, derived from the standard secret via
  * HKDF-Expand-Label "quic key"/"quic iv". Hardcoded so no HKDF runs per packet. */
@@ -73,27 +72,6 @@ const uint8_t *YAWT_q_retry_key(void) {
     ready = true;
   }
   return key;
-}
-
-/* Pull the address family, raw address bytes, and port out of the opaque
- * sockaddr. QUIC otherwise never inspects peer addresses; this is the one place
- * the token path must, to bind a token to the source that received it. */
-static int _addr_split(const YAWT_Q_PeerAddr_t *peer, uint8_t *family,
-                       const uint8_t **addr, uint8_t *alen, uint16_t *port) {
-  *family = 0; *alen = 0; *addr = NULL; *port = 0;
-  if (!peer || !peer->addr || peer->len == 0) return 0;   /* unbound token */
-  const struct sockaddr *sa = (const struct sockaddr *)peer->addr;
-  if (sa->sa_family == AF_INET && peer->len >= sizeof(struct sockaddr_in)) {
-    const struct sockaddr_in *s4 = (const struct sockaddr_in *)sa;
-    *family = 4; *alen = 4; *addr = (const uint8_t *)&s4->sin_addr; *port = s4->sin_port;
-    return 1;
-  }
-  if (sa->sa_family == AF_INET6 && peer->len >= sizeof(struct sockaddr_in6)) {
-    const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)sa;
-    *family = 6; *alen = 16; *addr = (const uint8_t *)&s6->sin6_addr; *port = s6->sin6_port;
-    return 1;
-  }
-  return 0;
 }
 
 /* AEAD helper shared by build and verify: the Retry Integrity Tag is the 16-byte
@@ -125,37 +103,54 @@ static int _retry_integrity_tag(const uint8_t *body, size_t body_len,
   return 0;
 }
 
+/* issued is the caller's now, not unix time. IEEE 754, big-endian, so the
+ * plaintext does not depend on host endianness. The bit copy is a uint64_t,
+ * so the two widths have to be the same. */
+_Static_assert(sizeof(double) == sizeof(uint64_t), "issued timestamp is an 8-byte IEEE double");
+static void _store_issued(uint8_t *dst, double now) {
+  uint64_t bits;
+  memcpy(&bits, &now, sizeof(bits));
+  bits = htobe64(bits);
+  memcpy(dst, &bits, sizeof(bits));
+}
+
+static double _load_issued(const uint8_t *src) {
+  uint64_t bits;
+  memcpy(&bits, src, sizeof(bits));
+  bits = be64toh(bits);
+  double now;
+  memcpy(&now, &bits, sizeof(now));
+  return now;
+}
+
 int YAWT_q_retry_token_seal(const YAWT_Q_RetryToken_t *tok, const YAWT_Q_PeerAddr_t *peer,
-                            uint8_t *out, size_t *out_len) {
-  if (!tok || !out || !out_len) return -1;
+                            double now, uint8_t *out, size_t *out_len) {
+  if (!tok || !out || !out_len || !isfinite(now)) return -1;
   const uint8_t *key = YAWT_q_retry_key();
   if (!key) return -1;
   if (tok->odcid.len > YAWT_Q_CID_LEN || tok->scid.len > YAWT_Q_CID_LEN) return -1;
 
-  /* Bind the token to the address that received the Retry, and stamp now. The
-   * caller's odcid/scid carry through; the issued/addr fields are ours to set. */
-  YAWT_Q_RetryToken_t bound = *tok;
-  bound.issued = (uint64_t)time(NULL);
-  uint8_t fam; const uint8_t *aptr; uint8_t al; uint16_t port;
-  _addr_split(peer, &fam, &aptr, &al, &port);
-  bound.family = fam;
-  bound.addr_len = al;
-  bound.port = port;
-  if (al) memcpy(bound.addr, aptr, al);
+  /* Bind the caller's peer bytes as they stand. YAWT does not interpret them.
+   * NULL, a NULL addr, or a zero length is unbound. A one-byte length prefix
+   * cannot carry more than 255. */
+  const uint8_t *addr = NULL;
+  size_t addr_len = 0;
+  if (peer && peer->addr && peer->len != 0) {
+    if (peer->len > 255) return -1;
+    addr = peer->addr;
+    addr_len = peer->len;
+  }
 
-  uint8_t plain[RETRY_PLAIN_MAX];
-  size_t n = 0;
-  uint64_t issued_be = htobe64(bound.issued);
-  memcpy(plain + n, &issued_be, 8); n += 8;
-  plain[n++] = bound.family;
-  plain[n++] = bound.addr_len;
-  if (bound.addr_len) { memcpy(plain + n, bound.addr, bound.addr_len); n += bound.addr_len; }
-  plain[n++] = (uint8_t)(bound.port >> 8);
-  plain[n++] = (uint8_t)(bound.port & 0xff);
-  plain[n++] = bound.odcid.len;
-  memcpy(plain + n, bound.odcid.id, bound.odcid.len); n += bound.odcid.len;
-  plain[n++] = bound.scid.len;
-  memcpy(plain + n, bound.scid.id, bound.scid.len); n += bound.scid.len;
+  size_t n = sizeof(double) + 1 + addr_len + 1 + tok->odcid.len + 1 + tok->scid.len;
+  uint8_t plain[n];
+  size_t o = 0;
+  _store_issued(plain + o, now); o += sizeof(double);
+  plain[o++] = (uint8_t)addr_len;
+  if (addr_len) { memcpy(plain + o, addr, addr_len); o += addr_len; }
+  plain[o++] = tok->odcid.len;
+  memcpy(plain + o, tok->odcid.id, tok->odcid.len); o += tok->odcid.len;
+  plain[o++] = tok->scid.len;
+  memcpy(plain + o, tok->scid.id, tok->scid.len); o += tok->scid.len;
 
   size_t cap = *out_len;
   size_t need = 1 + RETRY_NONCE_LEN + n + RETRY_TAG_LEN;
@@ -195,15 +190,17 @@ YAWT_Q_RetryToken_Result_t YAWT_q_retry_token_open(const uint8_t *token, size_t 
    * from us yet, so it will accept one. */
   if (token[0] != RETRY_TYPE_BYTE) return YAWT_Q_RETRY_TOKEN_OTHER;
   if (len < 1 + RETRY_NONCE_LEN + RETRY_TAG_LEN) return YAWT_Q_RETRY_TOKEN_INVALID;
+  /* A token we seal fits in a packet. Longer than that is not one of ours, and
+   * it must not become the decrypt buffer. */
+  if (len > YAWT_Q_MAX_PKT_SIZE) return YAWT_Q_RETRY_TOKEN_INVALID;
 
   const uint8_t *key = YAWT_q_retry_key();
   if (!key) return YAWT_Q_RETRY_TOKEN_OTHER;   /* no key: cannot validate, retry */
 
   size_t ct_len = len - 1 - RETRY_NONCE_LEN;   /* ciphertext || tag */
   size_t plain_len = ct_len - RETRY_TAG_LEN;   /* GCM tag sits at the end */
-  if (plain_len > RETRY_PLAIN_MAX) return YAWT_Q_RETRY_TOKEN_INVALID;
 
-  uint8_t plain[RETRY_PLAIN_MAX];
+  uint8_t plain[YAWT_Q_MAX_PKT_SIZE];
   gnutls_aead_cipher_hd_t hd;
   gnutls_datum_t key_d = { .data = (void *)key, .size = RETRY_KEY_LEN };
   int ret = gnutls_aead_cipher_init(&hd, GNUTLS_CIPHER_AES_128_GCM, &key_d);
@@ -223,46 +220,44 @@ YAWT_Q_RetryToken_Result_t YAWT_q_retry_token_open(const uint8_t *token, size_t 
   if (ret < 0) return YAWT_Q_RETRY_TOKEN_OTHER;
 
   /* Decrypted, so it is ours. Any failure from here is an INVALID Retry token:
-   * the client will not accept a second Retry, so the caller sends INVALID_TOKEN. */
+   * the client will not accept a second Retry, so the caller sends INVALID_TOKEN.
+   * The length prefixes have to account for every plaintext byte: a walk that
+   * stops early would ignore a tail we did not seal. */
+  if (got != plain_len) return YAWT_Q_RETRY_TOKEN_INVALID;
   size_t n = 0;
-  if (plain_len < 8 + 1 + 1) return YAWT_Q_RETRY_TOKEN_INVALID;
-  uint64_t issued_be;
-  memcpy(&issued_be, plain + n, 8); n += 8;
-  uint8_t family = plain[n++];
+  if (got < sizeof(double) + 1) return YAWT_Q_RETRY_TOKEN_INVALID;
+  double issued = _load_issued(plain + n); n += sizeof(double);
   uint8_t alen = plain[n++];
-  if (alen > 16 || plain_len < n + alen + 2) return YAWT_Q_RETRY_TOKEN_INVALID;
+  if (got < n + alen) return YAWT_Q_RETRY_TOKEN_INVALID;
+  const uint8_t *ab = plain + n; n += alen;
 
   YAWT_Q_RetryToken_t tok;
   memset(&tok, 0, sizeof(tok));
-  tok.issued = be64toh(issued_be);
-  tok.family = family;
-  tok.addr_len = alen;
-  if (alen) { memcpy(tok.addr, plain + n, alen); n += alen; }
-  tok.port = (uint16_t)((plain[n] << 8) | plain[n + 1]); n += 2;
+  tok.issued = issued;
 
-  if (plain_len < n + 1) return YAWT_Q_RETRY_TOKEN_INVALID;
+  if (got < n + 1) return YAWT_Q_RETRY_TOKEN_INVALID;
   tok.odcid.len = plain[n++];
-  if (tok.odcid.len > YAWT_Q_CID_LEN || plain_len < n + tok.odcid.len) return YAWT_Q_RETRY_TOKEN_INVALID;
+  if (tok.odcid.len > YAWT_Q_CID_LEN || got < n + tok.odcid.len) return YAWT_Q_RETRY_TOKEN_INVALID;
   memcpy(tok.odcid.id, plain + n, tok.odcid.len); n += tok.odcid.len;
 
-  if (plain_len < n + 1) return YAWT_Q_RETRY_TOKEN_INVALID;
+  if (got < n + 1) return YAWT_Q_RETRY_TOKEN_INVALID;
   tok.scid.len = plain[n++];
-  if (tok.scid.len > YAWT_Q_CID_LEN || plain_len < n + tok.scid.len) return YAWT_Q_RETRY_TOKEN_INVALID;
+  if (tok.scid.len > YAWT_Q_CID_LEN || got < n + tok.scid.len) return YAWT_Q_RETRY_TOKEN_INVALID;
   memcpy(tok.scid.id, plain + n, tok.scid.len); n += tok.scid.len;
+  if (n != got) return YAWT_Q_RETRY_TOKEN_INVALID;
 
-  /* Expiry: Retry tokens are short-lived (RFC 9000 §8.1.4). */
-  double wall = (double)time(NULL);
-  if (wall > (double)tok.issued + YAWT_Q_RETRY_TOKEN_TTL) return YAWT_Q_RETRY_TOKEN_INVALID;
-  if ((double)tok.issued > wall + YAWT_Q_RETRY_TOKEN_SKEW) return YAWT_Q_RETRY_TOKEN_INVALID;
+  /* Expiry: Retry tokens are short-lived (RFC 9000 §8.1.4). A NaN now never
+   * compares true, so it would accept a token that must expire. */
+  if (!isfinite(now) || !isfinite(tok.issued)) return YAWT_Q_RETRY_TOKEN_INVALID;
+  if (now > tok.issued + YAWT_Q_RETRY_TOKEN_TTL) return YAWT_Q_RETRY_TOKEN_INVALID;
+  if (tok.issued > now + YAWT_Q_RETRY_TOKEN_SKEW) return YAWT_Q_RETRY_TOKEN_INVALID;
 
-  /* Address bind: the retried Initial must come from the address that received
-   * the Retry. If we bound an address at seal time, it must match now. */
-  uint8_t fam; const uint8_t *aptr; uint8_t al; uint16_t port;
-  _addr_split(peer_addr, &fam, &aptr, &al, &port);
-  if (tok.addr_len) {
-    if (fam != tok.family || al != tok.addr_len || port != tok.port)
+  /* Address bind: the retried Initial must present the same opaque peer blob
+   * that received the Retry. A zero-length blob was unbound at seal. */
+  if (alen) {
+    if (!peer_addr || !peer_addr->addr || peer_addr->len != alen ||
+        memcmp(peer_addr->addr, ab, alen) != 0)
       return YAWT_Q_RETRY_TOKEN_INVALID;
-    if (memcmp(aptr, tok.addr, al) != 0) return YAWT_Q_RETRY_TOKEN_INVALID;
   }
 
   /* Token-internal sanity: an empty scid would leave nothing to route by, and a

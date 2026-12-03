@@ -322,11 +322,28 @@ void YAWT_q_crypto_set_retry(YAWT_Q_Crypto_t *crypto, const YAWT_Q_Cid_t *retry_
  * @param crypto The crypto object.
  * @param scid The observed Source Connection ID.
  * @note First call wins; later calls are ignored. This is the expected value of
- *       the peer's initial_source_connection_id (TP 0x0f), which is NOT
- *       necessarily the connection's current peer CID (after Retry the client
- *       keeps sending to the Retry SCID, but 0x0f still names the first Initial).
+ *       the peer's initial_source_connection_id (TP 0x0f). After a Retry the
+ *       client adopts this value as its Destination Connection ID once the
+ *       server's Initial unprotects (§7.2); it is not the Retry SCID. The client
+ *       does not change its own Source Connection ID.
  */
 void YAWT_q_crypto_note_peer_initial_scid(YAWT_Q_Crypto_t *crypto, const YAWT_Q_Cid_t *scid);
+
+/**
+ * @internal
+ * @ingroup QUIC_Internal
+ * @brief Whether a Source Connection ID differs from the recorded first Initial.
+ * @param crypto The crypto object.
+ * @param scid The Source Connection ID of a packet just unprotected.
+ * @return 1 if a first Initial SCID is already recorded and this one differs in
+ *         length or bytes. 0 if none is recorded yet, or this one matches.
+ * @note 0 means nothing is recorded yet, which is the first Initial itself.
+ *       A Handshake cannot reach the caller before that: its keys are installed
+ *       while handling the Initial. The caller discards on 1 (§7.2) and does
+ *       not adopt from it.  YAWT_q_crypto_note_peer_initial records the first initial.
+ */
+int YAWT_q_crypto_peer_initial_scid_differs(const YAWT_Q_Crypto_t *crypto,
+                                            const YAWT_Q_Cid_t *scid);
 
 /**
  * @internal
