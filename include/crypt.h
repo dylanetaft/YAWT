@@ -301,3 +301,39 @@ uint8_t YAWT_q_crypto_get_tls_alert(const YAWT_Q_Crypto_t *crypto);
  * @param crypto The crypto object.
  */
 void YAWT_q_crypto_clear_tls_alert(YAWT_Q_Crypto_t *crypto);
+
+/**
+ * @internal
+ * @ingroup QUIC_Internal
+ * @brief Mark that this connection's attempt used a Retry, and record the Retry's
+ *        Source Connection ID (the value of retry_source_connection_id, TP 0x10).
+ * @param crypto The crypto object.
+ * @param retry_scid The Source Connection ID from the Retry packet.
+ * @note Server: called when a connection is created from a Retry token, so
+ *       _tp_send emits 0x10. Client: called when a Retry is accepted, so
+ *       _tp_recv requires and checks 0x10.
+ */
+void YAWT_q_crypto_set_retry(YAWT_Q_Crypto_t *crypto, const YAWT_Q_Cid_t *retry_scid);
+
+/**
+ * @internal
+ * @ingroup QUIC_Internal
+ * @brief Record the Source Connection ID of the peer's first Initial.
+ * @param crypto The crypto object.
+ * @param scid The observed Source Connection ID.
+ * @note First call wins; later calls are ignored. This is the expected value of
+ *       the peer's initial_source_connection_id (TP 0x0f), which is NOT
+ *       necessarily the connection's current peer CID (after Retry the client
+ *       keeps sending to the Retry SCID, but 0x0f still names the first Initial).
+ */
+void YAWT_q_crypto_note_peer_initial_scid(YAWT_Q_Crypto_t *crypto, const YAWT_Q_Cid_t *scid);
+
+/**
+ * @internal
+ * @ingroup QUIC_Internal
+ * @brief Get the transport-parameter validation error recorded during the handshake.
+ * @param crypto The crypto object.
+ * @return A QUIC error code (e.g. TRANSPORT_PARAMETER_ERROR), or 0 if valid.
+ * @note Set by the TP receiver when a Retry-bound connection ID does not match.
+ */
+int YAWT_q_crypto_tp_error(const YAWT_Q_Crypto_t *crypto);

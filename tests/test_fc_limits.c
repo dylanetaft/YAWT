@@ -194,9 +194,9 @@ static void _expect(int cond, const char *fmt, ...) {
 /* ------------------------------------------------------------------ */
 
 /* Map a con to its pair. Client cons are known pointers. A server con is
- * identified by the client address it talks to — each client owns a distinct
- * loopback socket. During con_connect the new client con fires EVT_TX before
- * the caller can store the pointer, so g_connecting adopts it. */
+ * identified by the address it talks to — each client owns a distinct loopback
+ * socket. During con_connect the new client con fires EVT_TX before the caller
+ * can store the pointer, so g_connecting adopts it. */
 static Pair_t *_pair_for(YAWT_Q_Context_t *con) {
   for (int i = 0; i < g_npairs; i++) {
     if (g_pairs[i].con == con || g_pairs[i].srv_con == con) return &g_pairs[i];
@@ -217,7 +217,27 @@ static Pair_t *_pair_for(YAWT_Q_Context_t *con) {
   return NULL;
 }
 
+/* A stateless Retry / INVALID_TOKEN is emitted by the LISTENER, not a connection:
+ * the whole point is that no connection exists yet. The listener has no
+ * peer_addr, so _pair_for cannot route it. Match it to its server endpoint by
+ * pointer and send on that socket. */
+static Srv_t *_srv_for_listener(const YAWT_Q_Context_t *con) {
+  for (int i = 0; i < g_nsrv; i++) {
+    if (g_srvs[i].listener == con) return &g_srvs[i];
+  }
+  return NULL;
+}
+
 static void _on_event(YAWT_Q_Context_t *con, YAWT_Q_EventType_t evt, YAWT_Q_EventParam_t param) {
+  if (evt == YAWT_Q_EVT_TX) {
+    Srv_t *l_srv = _srv_for_listener(con);
+    if (l_srv) {
+      sendto(l_srv->fd, param.P_EVT_TX.buf, param.P_EVT_TX.len, 0,
+             (const struct sockaddr *)param.P_EVT_TX.peer->addr, param.P_EVT_TX.peer->len);
+      return;
+    }
+  }
+
   Pair_t *p = _pair_for(con);
   if (!p) return;
   int is_client = (con == p->con);

@@ -51,6 +51,29 @@ typedef struct YAWT_Q_Crypto_t {
   YAWT_Q_Cid_t original_dcid;   // client's random DCID from first Initial
   YAWT_Q_Cid_t our_cid;         // our source connection ID
 
+  /* Retry transport-parameter binding (RFC 9000 §7.3, §18.2). Separate from the
+   * connection CIDs because _tp_send/_tp_recv can only see this struct:
+   *   - used_retry: server side, emit retry_source_connection_id (0x10); client
+   *     side, require it and drop a second Retry. Cannot be inferred from
+   *     retry_scid.len — a zero-length Retry CID is legal from a peer.
+   *   - retry_scid: the value of 0x10. Server: a copy of our_cid. Client: the
+   *     Source Connection ID of the Retry we accepted.
+   *   - peer_initial_scid: Source Connection ID of the peer's first Initial, the
+   *     expected value of their initial_source_connection_id (0x0f). Not the
+   *     connection's peer_cid: after Retry the client keeps sending to retry_scid
+   *     and must NOT adopt a different SCID, yet 0x0f still names the first
+   *     Initial's SCID. have_peer_initial_scid distinguishes "unset" from a
+   *     legal zero-length SCID. */
+  bool used_retry;
+  YAWT_Q_Cid_t retry_scid;
+  bool have_peer_initial_scid;
+  YAWT_Q_Cid_t peer_initial_scid;
+  /* Set by _tp_recv when a Retry-bound transport parameter (§7.3) is missing or
+   * wrong: a QUIC connection error code (0 = none). Checked by the CRYPTO frame
+   * handler after feeding, so the failure surfaces as a CONNECTION_CLOSE from
+   * the connection layer rather than a bare TLS abort. */
+  int tp_error;
+
   YAWT_Q_FlowControl_t *peer_fc;  // points to connection's peer_fc
   YAWT_Q_FlowControl_t *local_fc; // points to connection's local_fc
 
@@ -368,13 +391,19 @@ YAWT_Err_t YAWT_q_crypto_cert_validate(YAWT_Q_Crypto_Cred_t *cred, const char *h
 // QUIC transport parameters extension (RFC 9000 §18, extension type 0x0039)
 #define QUIC_TP_EXT_TYPE 0x0039
 
-// Decode peer's transport parameters into crypto->peer_fc
+// Decode peer's transport parameters into crypto->peer_fc, and validate the
+// connection-ID parameters that authenticate Retry (§7.3). Those checks are
+// recorded in crypto->tp_error rather than returned, so the connection layer
+// turns them into a CONNECTION_CLOSE(TRANSPORT_PARAMETER_ERROR).
 static int _tp_recv(gnutls_session_t session, const unsigned char *data, size_t len) {
   YAWT_Q_Crypto_t *crypto = gnutls_session_get_ptr(session);
   YAWT_Q_ReadCursor_t rc;
   memset(&rc, 0, sizeof(rc));
   rc.data = (uint8_t *)data;
   rc.len = len;
+
+  bool got_odcid = false, got_iscid = false, got_rscid = false;
+  YAWT_Q_Cid_t v_odcid = {{0}, 0}, v_iscid = {{0}, 0}, v_rscid = {{0}, 0};
 
   while (rc.cursor < rc.len && rc.err == YAWT_Q_OK) {
     uint64_t param_id, param_len;
@@ -396,10 +425,45 @@ static int _tp_recv(gnutls_session_t session, const unsigned char *data, size_t 
       case 0x20: YAWT_q_varint_decode(&rc, &crypto->peer_fc->max_datagram_frame_size); break;
       case 0x0c: crypto->peer_fc->disable_active_migration = true; break;
       case 0x17f7586d2cb571: break; // reset_stream_at — empty TP (draft-ietf-quic-reliable-stream-reset §3)
+      // RFC 9000 §7.3: CID-authenticating parameters. A server never sends 0x10
+      // and a client never sends 0x00, but capture both roles' values and let
+      // the checks below apply only where the role has an expectation.
+      case 0x00:
+        if (param_len <= YAWT_Q_CID_LEN) { memcpy(v_odcid.id, rc.data + rc.cursor, param_len); v_odcid.len = (uint8_t)param_len; got_odcid = true; }
+        break;
+      case 0x0f:
+        if (param_len <= YAWT_Q_CID_LEN) { memcpy(v_iscid.id, rc.data + rc.cursor, param_len); v_iscid.len = (uint8_t)param_len; got_iscid = true; }
+        break;
+      case 0x10:
+        if (param_len <= YAWT_Q_CID_LEN) { memcpy(v_rscid.id, rc.data + rc.cursor, param_len); v_rscid.len = (uint8_t)param_len; got_rscid = true; }
+        break;
       default: break;
     }
     rc.cursor = param_end;
   }
+
+  /* Only a client validates the server's CIDs (§7.3): the server already proved
+   * the address by accepting the Retry token, and a client sends neither 0x00 nor
+   * 0x10, so the server's only check here is 0x0f against the SCID it observed. */
+  if (crypto->role == YAWT_Q_ROLE_CLIENT) {
+    if (!got_odcid) crypto->tp_error = YAWT_Q_ERR_TRANSPORT_PARAMETER_ERROR;
+    else if (v_odcid.len != crypto->original_dcid.len ||
+             memcmp(v_odcid.id, crypto->original_dcid.id, v_odcid.len) != 0)
+      crypto->tp_error = YAWT_Q_ERR_TRANSPORT_PARAMETER_ERROR;
+    else if (got_rscid != crypto->used_retry)
+      // 0x10 present iff a Retry was received — a Retry we never got, or a Retry
+      // we did get that the server failed to echo.
+      crypto->tp_error = YAWT_Q_ERR_TRANSPORT_PARAMETER_ERROR;
+    else if (crypto->used_retry &&
+             (v_rscid.len != crypto->retry_scid.len ||
+              memcmp(v_rscid.id, crypto->retry_scid.id, v_rscid.len) != 0))
+      crypto->tp_error = YAWT_Q_ERR_TRANSPORT_PARAMETER_ERROR;
+  }
+  if (crypto->tp_error == 0 && got_iscid && crypto->have_peer_initial_scid &&
+      (v_iscid.len != crypto->peer_initial_scid.len ||
+       memcmp(v_iscid.id, crypto->peer_initial_scid.id, v_iscid.len) != 0))
+    crypto->tp_error = YAWT_Q_ERR_TRANSPORT_PARAMETER_ERROR;
+
 
   YAWT_LOG(YAWT_LOG_INFO, "Peer transport params: idle_timeout=%lums, max_data=%lu, bidi_local=%lu, "
            "bidi_remote=%lu, uni=%lu, streams_bidi=%lu, streams_uni=%lu, max_dgram=%lu",
@@ -455,6 +519,14 @@ static int _tp_send(gnutls_session_t session, gnutls_buffer_t extdata) {
   // RFC 9000 §18.2: both endpoints MUST include initial_source_connection_id (0x0f)
   ret = _tp_append(extdata, 0x0f, crypto->our_cid.id, crypto->our_cid.len);
   if (ret < 0) return ret;
+
+  // RFC 9000 §7.3/§18.2: a server that issued a Retry MUST echo the Retry's
+  // Source Connection ID in retry_source_connection_id (0x10). The client uses
+  // it to confirm the CID it adopted actually came from that Retry.
+  if (crypto->role == YAWT_Q_ROLE_SERVER && crypto->used_retry) {
+    ret = _tp_append(extdata, 0x10, crypto->retry_scid.id, crypto->retry_scid.len);
+    if (ret < 0) return ret;
+  }
 
   // Flow control parameters — encode from connection's local_fc
   YAWT_Q_FlowControl_t *lfc = crypto->local_fc;
@@ -1134,6 +1206,26 @@ uint8_t YAWT_q_crypto_get_tls_alert(const YAWT_Q_Crypto_t *crypto) {
 
 void YAWT_q_crypto_clear_tls_alert(YAWT_Q_Crypto_t *crypto) {
   if (crypto) crypto->last_tls_alert = 0;
+}
+
+/* Retry transport-parameter wiring. The connection layer cannot see inside the
+ * opaque crypto struct, so these setters record what _tp_send/_tp_recv need. */
+void YAWT_q_crypto_set_retry(YAWT_Q_Crypto_t *crypto, const YAWT_Q_Cid_t *retry_scid) {
+  if (!crypto || !retry_scid || retry_scid->len > YAWT_Q_CID_LEN) return;
+  crypto->used_retry = true;
+  crypto->retry_scid = *retry_scid;
+}
+
+void YAWT_q_crypto_note_peer_initial_scid(YAWT_Q_Crypto_t *crypto, const YAWT_Q_Cid_t *scid) {
+  // First observation wins: RFC 9000 §7.3 binds initial_source_connection_id to
+  // the peer's FIRST Initial, not to a later SCID we happened to adopt.
+  if (!crypto || crypto->have_peer_initial_scid || !scid || scid->len > YAWT_Q_CID_LEN) return;
+  crypto->peer_initial_scid = *scid;
+  crypto->have_peer_initial_scid = true;
+}
+
+int YAWT_q_crypto_tp_error(const YAWT_Q_Crypto_t *crypto) {
+  return crypto ? crypto->tp_error : 0;
 }
 
 

@@ -1,6 +1,7 @@
 #include "quic_connection.h"
 #include "quic.h"
 #include "impl/quic_types.h"
+#include "retry.h"
 #include <stdio.h>
 #include <uthash/uthash.h>
 #include <allocnbuffer/slab.h>
@@ -380,16 +381,24 @@ YAWT_Q_Context_t *YAWT_q_con_create(YAWT_Q_Con_Create_Info_t *info) {
   if (info == NULL) return NULL;
   // Public entry: reject illegal CID lengths up front, before any allocation,
   // so the cid_set calls below are infallible (RFC 9000 §5.1, max 20).
-  if (info->peer_cid.len > YAWT_Q_CID_LEN || info->original_dcid.len > YAWT_Q_CID_LEN) {
-    YAWT_LOG(YAWT_LOG_ERROR, "con_create: illegal CID length (peer=%u odcid=%u)",
-             info->peer_cid.len, info->original_dcid.len);
+  if (info->peer_cid.len > YAWT_Q_CID_LEN || info->original_dcid.len > YAWT_Q_CID_LEN ||
+      info->local_cid.len > YAWT_Q_CID_LEN) {
+    YAWT_LOG(YAWT_LOG_ERROR, "con_create: illegal CID length (peer=%u odcid=%u local=%u)",
+             info->peer_cid.len, info->original_dcid.len, info->local_cid.len);
     return NULL;
   }
   YAWT_Q_Context_t *con = calloc(1, sizeof(YAWT_Q_Context_t));
   if (!con) return NULL;
   con->cid.generation = info->generation;
-  con->cid.cid.len = YAWT_Q_CID_LEN;
-  YAWT_q_crypto_random_nonce(con->cid.cid.id, con->cid.cid.len);
+  if (info->local_cid.len > 0) {
+    // Retry-accepted connection: adopt the SCID we advertised in the Retry so the
+    // client's retried Initial (keys derived from this CID) lands here. Must be
+    // set before crypto_init, which copies it as our_cid for the transport params.
+    con->cid.cid = info->local_cid;
+  } else {
+    con->cid.cid.len = YAWT_Q_CID_LEN;
+    YAWT_q_crypto_random_nonce(con->cid.cid.id, con->cid.cid.len);
+  }
   (void)YAWT_q_cid_set(&con->peer_cid, info->peer_cid.id, info->peer_cid.len);
   con->version = 0;
   con->recv_buffer = ANB_slab_create(4096);
@@ -586,6 +595,7 @@ void YAWT_q_con_free(YAWT_Q_Context_t **con) {
   }
   ANB_slab_destroy(c->stream_userdata);
   free(c->peer_addr.addr);
+  free(c->retry_token);
   free(c);
   *con = NULL;
 }
@@ -1037,6 +1047,19 @@ static YAWT_Err_t _handle_frames(YAWT_Q_Context_t *con,
         if (feed_err != YAWT_Q_OK) {
           YAWT_LOG(YAWT_LOG_ERROR, "crypto_feed failed: %s", YAWT_err_str(feed_err));
           return feed_err;
+        }
+
+        // RFC 9000 §7.3: the peer's connection-ID transport parameters (checked
+        // during the TLS extension callback) did not match what the Retry promised.
+        // Close before the handshake-complete block so EVT_CONNECTED never fires for
+        // an unauthenticated connection.
+        if (YAWT_q_crypto_tp_error(con->crypto)) {
+          YAWT_LOG(YAWT_LOG_ERROR, "TRANSPORT_PARAMETER_ERROR: peer CIDs failed Retry validation");
+          _send_connection_close(con, YAWT_Q_ERR_TRANSPORT_PARAMETER_ERROR, 0);
+          _record_close(con, YAWT_Q_ERR_TRANSPORT_PARAMETER_ERROR, "invalid transport parameters",
+                        sizeof("invalid transport parameters") - 1,
+                        YAWT_Q_STATE_SELF_CLOSE_CLOSING);
+          return YAWT_Q_ERR_TRANSPORT_PARAMETER_ERROR;
         }
 
         _push_crypto_frames(con);
@@ -1508,6 +1531,174 @@ static bool _rx_skip_padding(YAWT_Q_ReadCursor_t *rc) {
   return has_padding;
 }
 
+// Stateless Retry: build and send a Retry packet for a fresh, unvalidated Initial.
+// Creates no connection, allocates no crypto — this is the whole point of a
+// stateless Retry (RFC 9000 §8.1.2). Returns 0 if a Retry went out, negative if
+// the datagram should simply be dropped (no RNG / buffer too small).
+//
+// The advertised Source Connection ID must differ from the client's original
+// Destination Connection ID: §17.2.5.1 says a client discards a Retry whose SCID
+// equals that DCID. We use the full 20-byte width so the retried Initial's keys
+// (derived from this CID) are valid, and so a foreign client never sees a CID
+// shorter than its own.
+static int _send_retry_packet(const YAWT_Q_Packet_t *pkt, const YAWT_Q_PeerAddr_t *peer_addr,
+                              YAWT_Q_Context_t *listener) {
+  YAWT_Q_Cid_t scid;
+  scid.len = YAWT_Q_CID_LEN;
+  for (int attempt = 0; attempt < 8; attempt++) {
+    YAWT_q_crypto_random_nonce(scid.id, scid.len);
+    if (scid.len != pkt->dest_cid.len || memcmp(scid.id, pkt->dest_cid.id, scid.len) != 0)
+      break;   // differs from odcid: usable
+  }
+  if (scid.len == pkt->dest_cid.len && memcmp(scid.id, pkt->dest_cid.id, scid.len) == 0)
+    return -1;   // pathological collision; drop rather than emit a Retry a client must discard
+
+  YAWT_Q_RetryToken_t tok;
+  memset(&tok, 0, sizeof(tok));
+  (void)YAWT_q_cid_set(&tok.odcid, pkt->dest_cid.id, pkt->dest_cid.len);   // client's original DCID
+  tok.scid = scid;
+
+  uint8_t token[YAWT_Q_MAX_PKT_SIZE];
+  size_t token_len = sizeof(token);
+  if (YAWT_q_retry_token_seal(&tok, peer_addr, token, &token_len) < 0) return -1;
+
+  uint8_t buf[YAWT_Q_MAX_PKT_SIZE];
+  int n = YAWT_q_retry_build(&pkt->dest_cid, pkt->version, &pkt->src_cid, &scid,
+                             token, token_len, buf, sizeof(buf));
+  if (n <= 0) return -1;
+
+  YAWT_Q_EventParam_t param;
+  memset(&param, 0, sizeof(param));
+  param.P_EVT_TX.buf = buf;
+  param.P_EVT_TX.len = (size_t)n;
+  param.P_EVT_TX.peer = peer_addr;
+  _event_handler(listener, YAWT_Q_EVT_TX, param);
+  YAWT_LOG(YAWT_LOG_INFO, "Retry: sent tokenless-address Retry, SCID=%s", YAWT_q_cid_to_hex(&scid));
+  return 0;
+}
+
+// One-shot CONNECTION_CLOSE(INVALID_TOKEN) on a Retry token that this process
+// minted but cannot accept (expired / address moved / tampered-after-type). The
+// client already spent its one Retry and will not accept a second, so without a
+// close here it would hang until idle timeout (RFC 9000 §8.1.2). No connection
+// object and no closing period: we never established state for it.
+static void _send_stateless_invalid_token(const YAWT_Q_Packet_t *pkt, YAWT_Q_Crypto_Cred_t *cred,
+                                          const YAWT_Q_PeerAddr_t *peer_addr,
+                                          YAWT_Q_Context_t *listener) {
+  if (!cred) return;   // cannot derive server Initial keys without credentials context
+  YAWT_Q_FlowControl_t fc;
+  memset(&fc, 0, sizeof(fc));
+  fc = *YAWT_q_security_get_default_fc();
+  // original_dcid/our_cid are only read for transport params, which we never
+  // generate on this path; pass the observed CIDs so crypto_init's length guards pass.
+  YAWT_Q_Crypto_t *tmp = YAWT_q_crypto_init(YAWT_Q_ROLE_SERVER, cred, &pkt->dest_cid,
+                                            &pkt->dest_cid, &fc, &fc, NULL);
+  if (!tmp) return;
+  // Server Initial keys derive from the client's DCID (== our advertised SCID).
+  if (YAWT_q_crypto_derive_initial_keys(tmp, &pkt->dest_cid) < 0) {
+    YAWT_q_crypto_free(tmp);
+    return;
+  }
+
+  uint8_t payload[8];
+  size_t c = 0;
+  payload[c++] = 0x1c;                       // CONNECTION_CLOSE (transport)
+  uint64_t n;
+  YAWT_q_varint_encode(YAWT_Q_ERR_INVALID_TOKEN, payload + c, sizeof(payload) - c, &n); c += n;
+  payload[c++] = 0x00;                       // triggering frame type: none
+  payload[c++] = 0x00;                       // reason length: 0
+
+  YAWT_Q_Packet_t out;
+  memset(&out, 0, sizeof(out));
+  out.type = YAWT_Q_PKT_TYPE_INITIAL;
+  out.version = pkt->version;
+  out.dest_cid = pkt->src_cid;   // back to the client's SCID
+  out.src_cid = pkt->dest_cid;   // our advertised Retry CID, so the client routes it
+  out.packet_num = 0;
+  out.packet_number_length = 4;
+  out.reserved = 0;
+  out.payload = payload;
+  out.payload_len = c;
+  // Token stays empty (server Initials carry none).
+
+  const uint8_t *wire;
+  int wlen = YAWT_q_encode_packet(&out, tmp, &wire);
+  if (wlen > 0) {
+    YAWT_Q_EventParam_t param;
+    memset(&param, 0, sizeof(param));
+    param.P_EVT_TX.buf = wire;
+    param.P_EVT_TX.len = (size_t)wlen;
+    param.P_EVT_TX.peer = peer_addr;
+    _event_handler(listener, YAWT_Q_EVT_TX, param);
+    YAWT_LOG(YAWT_LOG_INFO, "Retry: rejected invalid token with INVALID_TOKEN");
+  }
+  YAWT_q_crypto_free(tmp);
+}
+
+// Client-side response to an accepted Retry packet (RFC 9000 §17.2.5.2/.3).
+// retransmit_client_hello_after_retry is the tricky part: the ClientHello bytes
+// are already queued in tx_buffer and marked sent, so we clear their send state
+// rather than regenerate them — calling GnuTLS again would produce different
+// bytes (fresh randomness) and break the "same cryptographic handshake message"
+// rule. The packet number is NOT reset; the next Initial simply continues.
+static void _handle_client_retry(YAWT_Q_Context_t *con, const YAWT_Q_Packet_t *pkt,
+                                 size_t pkt_len, double now) {
+  // One Retry per connection attempt; ignore any later one. con->retry_token is
+  // the "already processed a Retry" marker.
+  if (con->retry_token) {
+    YAWT_LOG(YAWT_LOG_INFO, "Client: discarding duplicate Retry");
+    return;
+  }
+  if (pkt->version != con->version) {
+    YAWT_LOG(YAWT_LOG_WARN, "Client: discarding Retry with version 0x%08x", pkt->version);
+    return;
+  }
+  // §17.2.5.2: discard if the Retry SCID equals the DCID we originally sent, or
+  // if the token/integrity are unusable. odcid is our chosen first-Initial DCID.
+  if (pkt->src_cid.len == con->original_dcid.cid.len &&
+      memcmp(pkt->src_cid.id, con->original_dcid.cid.id, pkt->src_cid.len) == 0) {
+    YAWT_LOG(YAWT_LOG_WARN, "Client: discarding Retry whose SCID equals our DCID");
+    return;
+  }
+  if (!YAWT_q_retry_integrity_ok(&con->original_dcid.cid, pkt->raw, pkt_len)) {
+    YAWT_LOG(YAWT_LOG_WARN, "Client: discarding Retry with bad integrity tag");
+    return;
+  }
+  if (pkt->extra.retry.token_len == 0) return;   // parser already rejects; belt and braces
+
+  // Adopt the Retry SCID as our Destination Connection ID and keep it; store the
+  // token to echo on every subsequent Initial; re-derive Initial keys from the
+  // new DCID (RFC 9001 §5.2 — the post-Retry DCID is server-chosen).
+  con->retry_token = malloc(pkt->extra.retry.token_len);
+  if (!con->retry_token) return;
+  memcpy(con->retry_token, pkt->extra.retry.token, pkt->extra.retry.token_len);
+  con->retry_token_len = pkt->extra.retry.token_len;
+
+  (void)YAWT_q_cid_set(&con->peer_cid, pkt->src_cid.id, pkt->src_cid.len);
+  YAWT_q_crypto_set_retry(con->crypto, &pkt->src_cid);
+  if (YAWT_q_crypto_derive_initial_keys(con->crypto, &pkt->src_cid) < 0) {
+    YAWT_LOG(YAWT_LOG_ERROR, "Client: failed to re-derive Initial keys after Retry");
+    free(con->retry_token); con->retry_token = NULL; con->retry_token_len = 0;
+    return;
+  }
+
+  // Re-arm the already-queued ClientHello for resend under the new keys.
+  ANB_SlabIter_t iter = {0};
+  size_t item_size;
+  uint8_t *item;
+  while ((item = ANB_slab_peek_item_iter(con->tx_buffer, &iter, &item_size)) != NULL) {
+    if (item_size < sizeof(YAWT_Q_WireFrame_t)) continue;
+    YAWT_Q_WireFrame_t *f = (YAWT_Q_WireFrame_t *)item;
+    if (f->level == YAWT_Q_LEVEL_INITIAL && f->type == YAWT_Q_FRAME_CRYPTO) {
+      f->last_sent = 0;
+      f->retransmit_count = 0;
+    }
+  }
+  YAWT_LOG(YAWT_LOG_INFO, "Client: Retry accepted, resending Initial to CID=%s",
+           YAWT_q_cid_to_hex(&con->peer_cid));
+  _drain_tx(con, now);
+}
+
 void YAWT_q_con_rx(uint8_t *data, size_t len, YAWT_Q_Crypto_Cred_t *cred,
                               const YAWT_Q_PeerAddr_t *peer_addr, double now,
                               const YAWT_Q_Context_t *parent) {
@@ -1551,22 +1742,72 @@ void YAWT_q_con_rx(uint8_t *data, size_t len, YAWT_Q_Crypto_Cred_t *cred,
 
     // First Initial from a new client — create connection
     if (!con && pkt.type == YAWT_Q_PKT_TYPE_INITIAL) {
-      YAWT_Q_Con_Create_Info_t info;
-      memset(&info, 0, sizeof(info));
-      info.is_server = 1;
-      info.cred = cred;
-      info.generation = generation;  // server children share the endpoint namespace
-      (void)YAWT_q_cid_set(&info.peer_cid, pkt.src_cid.id, pkt.src_cid.len);       // parser-validated <= 20
-      (void)YAWT_q_cid_set(&info.original_dcid, pkt.dest_cid.id, pkt.dest_cid.len);
-      info.peer_addr = *peer_addr;
-      con = YAWT_q_con_create(&info);
-      if (!con) {
-        YAWT_LOG(YAWT_LOG_ERROR, "Failed to create connection for CID=%s", YAWT_q_cid_to_hex(&pkt.dest_cid));
+      // Server Retry gate (RFC 9000 §8.1.2). This branch is inherently server-side:
+      // a client always resolves to its own con above, so `parent` is a listener.
+      YAWT_Q_Context_t *listener = (YAWT_Q_Context_t *)parent;
+      YAWT_Q_RetryToken_t rtok;
+      YAWT_Q_RetryToken_Result_t rr = YAWT_q_retry_token_open(
+          pkt.extra.initial.token, (size_t)pkt.extra.initial.token_len, peer_addr, now, &rtok);
+
+      if (rr == YAWT_Q_RETRY_TOKEN_VALID) {
+        // Address proven by the echoed token. Create the connection with the CID
+        // we advertised in the Retry, and index it under the client's ORIGINAL
+        // DCID (from the token), not this packet's DCID — the retried packet's
+        // DCID is our advertised SCID, which is already con->cid.
+        YAWT_Q_Con_Create_Info_t info;
+        memset(&info, 0, sizeof(info));
+        info.is_server = 1;
+        info.cred = cred;
+        info.generation = generation;
+        (void)YAWT_q_cid_set(&info.peer_cid, pkt.src_cid.id, pkt.src_cid.len);
+        (void)YAWT_q_cid_set(&info.original_dcid, rtok.odcid.id, rtok.odcid.len);
+        info.local_cid = rtok.scid;
+        info.peer_addr = *peer_addr;
+        con = YAWT_q_con_create(&info);
+        if (!con) {
+          YAWT_LOG(YAWT_LOG_ERROR, "Failed to create retried connection for CID=%s",
+                   YAWT_q_cid_to_hex(&pkt.dest_cid));
+          continue;
+        }
+        con->version = pkt.version;
+        // NOTE: we deliberately do NOT set YAWT_Q_STATE_ADDR_VALIDATED here even
+        // though the token proves the address. That flag also gates
+        // _maint_retransmit's "handshake keys retired, drop Handshake frames"
+        // path, which is only correct once the handshake actually completes;
+        // setting it now would strand the server's Handshake flight under loss.
+        // The §8.1 anti-amplification meter is observability-only in this tree,
+        // so freezing it early buys nothing. It is set at completion as before.
+        YAWT_q_crypto_set_retry(con->crypto, &rtok.scid);
+        // Client's initial_source_connection_id (0x0f) must equal the SCID we saw
+        // on its Initial; it is unchanged across the Retry.
+        YAWT_q_crypto_note_peer_initial_scid(con->crypto, &pkt.src_cid);
+        YAWT_LOG(YAWT_LOG_INFO, "Retry accepted: CID=%s address validated",
+                 YAWT_q_cid_to_hex(&con->cid.cid));
+      } else if (rr == YAWT_Q_RETRY_TOKEN_INVALID) {
+        // Ours, but expired / address-moved / tampered. The client has already
+        // spent its one Retry, so a second Retry would be dropped — close it.
+        _send_stateless_invalid_token(&pkt, cred, peer_addr, listener);
         continue;
+      } else {
+        // EMPTY (no token) or OTHER (foreign/NEW_TOKEN token): request validation.
+        if (_send_retry_packet(&pkt, peer_addr, listener) == 0) continue;
+        // Retry unavailable (no RNG): fall through and accept as before, so a
+        // degraded RNG never wedges the server.
+        YAWT_Q_Con_Create_Info_t info;
+        memset(&info, 0, sizeof(info));
+        info.is_server = 1;
+        info.cred = cred;
+        info.generation = generation;
+        (void)YAWT_q_cid_set(&info.peer_cid, pkt.src_cid.id, pkt.src_cid.len);
+        (void)YAWT_q_cid_set(&info.original_dcid, pkt.dest_cid.id, pkt.dest_cid.len);
+        info.peer_addr = *peer_addr;
+        con = YAWT_q_con_create(&info);
+        if (!con) {
+          YAWT_LOG(YAWT_LOG_ERROR, "Failed to create connection for CID=%s", YAWT_q_cid_to_hex(&pkt.dest_cid));
+          continue;
+        }
+        con->version = pkt.version;
       }
-      con->version = pkt.version;
-      printf("  captured peer CID=%s, version=0x%08x\n",
-             YAWT_q_cid_to_hex(&con->peer_cid), con->version);
     }
 
     if (!con) {
@@ -1574,12 +1815,21 @@ void YAWT_q_con_rx(uint8_t *data, size_t len, YAWT_Q_Crypto_Cred_t *cred,
       continue;
     }
 
+    // Client bookkeeping on the server's Initial: record the SCID of the FIRST
+    // server Initial (expected value of its initial_source_connection_id, TP 0x0f),
+    // and adopt it as the peer CID only when we have NOT used a Retry. After a
+    // Retry the client must keep sending to the Retry SCID (§17.2.5.3); switching
+    // again here would strand the connection on a CID the server is not listening
+    // on. con->retry_token is set exactly when a Retry was accepted.
     if (con->role == YAWT_Q_ROLE_CLIENT && pkt.type == YAWT_Q_PKT_TYPE_INITIAL
-        && con->peer_cid.len > 0 && pkt.src_cid.len > 0
-        && memcmp(con->peer_cid.id, pkt.src_cid.id, pkt.src_cid.len) != 0) {
-      (void)YAWT_q_cid_set(&con->peer_cid, pkt.src_cid.id, pkt.src_cid.len);   // parser-validated <= 20
-      YAWT_LOG(YAWT_LOG_INFO, "Client: updated peer CID to server SCID=%s",
-                YAWT_q_cid_to_hex(&con->peer_cid));
+        && pkt.src_cid.len > 0) {
+      YAWT_q_crypto_note_peer_initial_scid(con->crypto, &pkt.src_cid);
+      if (con->retry_token == NULL && con->peer_cid.len > 0 &&
+          memcmp(con->peer_cid.id, pkt.src_cid.id, pkt.src_cid.len) != 0) {
+        (void)YAWT_q_cid_set(&con->peer_cid, pkt.src_cid.id, pkt.src_cid.len);   // parser-validated <= 20
+        YAWT_LOG(YAWT_LOG_INFO, "Client: updated peer CID to server SCID=%s",
+                 YAWT_q_cid_to_hex(&con->peer_cid));
+      }
     }
 
     // RFC 9000 §10.2: handle closing/draining states
@@ -1598,6 +1848,18 @@ void YAWT_q_con_rx(uint8_t *data, size_t len, YAWT_Q_Crypto_Cred_t *cred,
       YAWT_LOG(YAWT_LOG_INFO, "closing: responding with CONNECTION_CLOSE");
       _send_connection_close(con, con->close_code, 0);
       _drain_tx(con, now);
+      continue;
+    }
+
+    // Client Retry handling (RFC 9000 §17.2.5.2). A Retry carries no packet
+    // number and is not encrypted, so it must be intercepted before the level /
+    // decrypt path (pkt_type_to_level would map it to the application space and
+    // the unprotect would fail). Handled only by a client that has not yet spent
+    // its one Retry.
+    if (pkt.type == YAWT_Q_PKT_TYPE_RETRY) {
+      if (con->role != YAWT_Q_ROLE_CLIENT) continue;   // a server receiving Retry: ignore
+      size_t retry_len = rc.cursor - prev;
+      _handle_client_retry(con, &pkt, retry_len, now);
       continue;
     }
 
@@ -1817,8 +2079,16 @@ static void _drain_tx(YAWT_Q_Context_t *con, double now) {
       pkt.payload_len = payload_len;
 
       if (pkt_type == YAWT_Q_PKT_TYPE_INITIAL) {
-        pkt.extra.initial.token_len = 0;
-        pkt.extra.initial.token = NULL;
+        // Echo the Retry token on every Initial after a Retry was accepted
+        // (RFC 9000 §8.1.2: "repeated ... in all Initial packets"). NULL for a
+        // server and for a client that has not (yet) been Retried.
+        if (con->retry_token && con->retry_token_len > 0) {
+          pkt.extra.initial.token_len = con->retry_token_len;
+          pkt.extra.initial.token = con->retry_token;
+        } else {
+          pkt.extra.initial.token_len = 0;
+          pkt.extra.initial.token = NULL;
+        }
       } else if (pkt_type == YAWT_Q_PKT_TYPE_1RTT) {
         /* Stored value, not a fresh draw. memset above cleared it. */
         pkt.extra.one_rtt.spin_bit = con->spin_bit;

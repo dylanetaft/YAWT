@@ -8,6 +8,7 @@
 #include "test_frame_parse.h"
 #include "test_cid.h"
 #include "test_spin.h"
+#include "test_retry.h"
 
 void setUp(void) {}
 void tearDown(void) {}
@@ -24,6 +25,7 @@ int main(void) {
     test_frame_parse_register();
     test_cid_register();
     test_spin_register();
+    test_retry_register();
 
     return UNITY_END();
 }

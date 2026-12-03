@@ -49,6 +49,13 @@ typedef struct YAWT_Q_Con_Create_Info_t {
   YAWT_Q_FlowControl_t *local_fc;  // NULL = use global defaults
   const char *hostname;            // SNI hostname for client connections (NULL for server)
   uint64_t generation;             // internal namespace hook: populated by con_connect / con_rx; leave zero-initialized
+  /* Server Retry: the Source Connection ID we advertised in the Retry, recovered
+   * from the opened token. con_create mints a random CID when len == 0 (the
+   * pre-retry path); a non-zero length both fixes this connection's CID — so the
+   * client's retried Initial, whose keys derive from this CID, finds it — and is
+   * the signal that this attempt used Retry (we always assign a 20-byte CID, so
+   * a zero length never means "Retry with an empty CID"). */
+  YAWT_Q_Cid_t local_cid;
 } YAWT_Q_Con_Create_Info_t;
 
 /**

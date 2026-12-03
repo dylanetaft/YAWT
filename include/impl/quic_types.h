@@ -92,6 +92,13 @@ struct YAWT_Q_Context_t {
    * _stream_meta_add (covers H3 hardcoded control/QPACK IDs). */
   uint64_t next_local_stream_id_bidi;
   uint64_t next_local_stream_id_uni;
+
+  /* Client Retry echo (RFC 9000 §8.1.2): the token from an accepted Retry packet,
+   * copied out of the transient datagram buffer so every subsequent Initial can
+   * carry it. NULL until a Retry is accepted; freed in con_free. Server
+   * connections never use these fields. */
+  uint8_t *retry_token;
+  size_t   retry_token_len;
 };
 
 /**
