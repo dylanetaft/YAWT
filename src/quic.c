@@ -480,16 +480,20 @@ static int _encode_pkt_retry(const YAWT_Q_Packet_t *pkt, size_t *written) {
   uint8_t type_bits = pkt->reserved & 0x0f;
   if (_encode_long_header(pkt, YAWT_Q_PKT_RETRY, type_bits, &cursor) < 0) return -1;
 
-  // Token
+  // Token. The integrity tag covers these bytes, so it is computed after
+  // they are written, not copied from the caller. odcid is send-only.
   if (pkt->extra.retry.token_len > 0) {
+    if (!pkt->extra.retry.token) return -1;
     if (cursor + pkt->extra.retry.token_len > YAWT_Q_MAX_PKT_SIZE) return -1;
     memcpy(_encode_buf + cursor, pkt->extra.retry.token, pkt->extra.retry.token_len);
     cursor += pkt->extra.retry.token_len;
   }
 
-  // Retry Integrity Tag (16 bytes)
   if (cursor + 16 > YAWT_Q_MAX_PKT_SIZE) return -1;
-  memcpy(_encode_buf + cursor, pkt->extra.retry.retry_integrity_tag, 16);
+  uint8_t tag[16];
+  if (YAWT_q_crypto_retry_integrity_tag(_encode_buf, cursor, &pkt->extra.retry.odcid, tag) < 0)
+    return -1;
+  memcpy(_encode_buf + cursor, tag, 16);
   cursor += 16;
 
   *written = cursor;

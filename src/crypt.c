@@ -5,6 +5,9 @@
 #include <string.h>
 #include <stdio.h>
 #include <time.h>
+#include <math.h>
+#include <endian.h>
+#include <stdbool.h>
 #include <gnutls/crypto.h>
 #include <gnutls/x509.h>
 #include "logger.h"
@@ -1240,6 +1243,255 @@ int YAWT_q_crypto_peer_initial_scid_differs(const YAWT_Q_Crypto_t *crypto,
 
 int YAWT_q_crypto_tp_error(const YAWT_Q_Crypto_t *crypto) {
   return crypto ? crypto->tp_error : 0;
+}
+
+/* Stateless Retry (RFC 9000 §8.1.2, RFC 9001 §5.8). Two secrets, and only one
+ * is ours:
+ *
+ *   - The Retry Integrity Tag uses a fixed key and nonce that every QUIC v1
+ *     implementation knows. It is not a secret. It proves the sender observed
+ *     the client's Initial.
+ *   - The address-validation token is sealed with a process-wide AES-128-GCM
+ *     key drawn on first use. Only this process can open it. A per-connection
+ *     key is impossible once the server forgets the connection, which is the
+ *     point of Retry. A second process does not share the key.
+ *
+ * Token wire layout (type byte 0x01 is the cleartext prefix, outside the AEAD):
+ *   0x01 || nonce[12] || AES-128-GCM(plaintext) || tag[16]
+ * Plaintext:
+ *   issued(IEEE 754 double, big-endian) | alen(1) | addr[alen] |
+ *   odcid_len(1) | odcid | scid_len(1) | scid
+ * addr is the caller's opaque peer blob. alen 0 is unbound. A one-byte alen
+ * caps the blob at 255. Open refuses a token longer than YAWT_Q_MAX_PKT_SIZE
+ * before decrypt. */
+
+#define YAWT_Q_RETRY_TOKEN_TTL   10.0
+#define YAWT_Q_RETRY_TOKEN_SKEW  5.0
+#define RETRY_KEY_LEN   16
+#define RETRY_NONCE_LEN 12
+#define RETRY_TAG_LEN   16
+#define RETRY_TYPE_BYTE 0x01
+
+static const uint8_t RETRY_INTEGRITY_KEY[16] = {
+  0xbe, 0x0c, 0x69, 0x0b, 0x9f, 0x66, 0x57, 0x5a,
+  0x1d, 0x76, 0x6b, 0x54, 0xe3, 0x68, 0xc8, 0x4e
+};
+static const uint8_t RETRY_INTEGRITY_IV[12] = {
+  0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb
+};
+
+static const uint8_t *_retry_token_key(void) {
+  static uint8_t key[RETRY_KEY_LEN];
+  static bool ready;
+  if (!ready) {
+    if (gnutls_rnd(GNUTLS_RND_RANDOM, key, RETRY_KEY_LEN) < 0) return NULL;
+    ready = true;
+  }
+  return key;
+}
+
+int YAWT_q_crypto_retry_integrity_tag(const uint8_t *body, size_t body_len,
+                                      const YAWT_Q_Cid_t *odcid, uint8_t tag[16]) {
+  if (!body || !odcid || !tag || odcid->len > YAWT_Q_CID_LEN) return -1;
+  /* The tag covers the body. A body we cannot buffer is not one we can validate,
+   * and it must not walk off this stack. Our own encode fits in a packet. */
+  if (body_len > YAWT_Q_MAX_PKT_SIZE) return -1;
+
+  uint8_t aad[1 + YAWT_Q_CID_LEN + YAWT_Q_MAX_PKT_SIZE];
+  size_t aad_len = 0;
+  aad[aad_len++] = odcid->len;
+  memcpy(aad + aad_len, odcid->id, odcid->len);
+  aad_len += odcid->len;
+  memcpy(aad + aad_len, body, body_len);
+  aad_len += body_len;
+
+  gnutls_aead_cipher_hd_t hd;
+  gnutls_datum_t key = { .data = (void *)RETRY_INTEGRITY_KEY, .size = RETRY_KEY_LEN };
+  int ret = gnutls_aead_cipher_init(&hd, GNUTLS_CIPHER_AES_128_GCM, &key);
+  if (ret < 0) return ret;
+
+  uint8_t out[RETRY_TAG_LEN];
+  size_t out_len = sizeof(out);
+  ret = gnutls_aead_cipher_encrypt(hd, RETRY_INTEGRITY_IV, RETRY_NONCE_LEN,
+                                   aad, aad_len, RETRY_TAG_LEN,
+                                   (const uint8_t *)"", 0, out, &out_len);
+  gnutls_aead_cipher_deinit(hd);
+  if (ret < 0 || out_len != RETRY_TAG_LEN) return -1;
+  memcpy(tag, out, RETRY_TAG_LEN);
+  return 0;
+}
+
+int YAWT_q_crypto_retry_integrity_ok(const YAWT_Q_Cid_t *odcid, const uint8_t *pkt,
+                                     size_t pkt_len) {
+  if (!odcid || !pkt || pkt_len < RETRY_TAG_LEN + 1) return 0;
+  size_t body_len = pkt_len - RETRY_TAG_LEN;
+  uint8_t tag[RETRY_TAG_LEN];
+  if (YAWT_q_crypto_retry_integrity_tag(pkt, body_len, odcid, tag) < 0) return 0;
+  const uint8_t *recv_tag = pkt + body_len;
+  uint8_t diff = 0;
+  for (int i = 0; i < RETRY_TAG_LEN; i++) diff |= tag[i] ^ recv_tag[i];
+  return diff == 0;
+}
+
+_Static_assert(sizeof(double) == sizeof(uint64_t), "issued timestamp is an 8-byte IEEE double");
+
+static void _store_issued(uint8_t *dst, double now) {
+  uint64_t bits;
+  memcpy(&bits, &now, sizeof(bits));
+  bits = htobe64(bits);
+  memcpy(dst, &bits, sizeof(bits));
+}
+
+static double _load_issued(const uint8_t *src) {
+  uint64_t bits;
+  memcpy(&bits, src, sizeof(bits));
+  bits = be64toh(bits);
+  double now;
+  memcpy(&now, &bits, sizeof(now));
+  return now;
+}
+
+int YAWT_q_crypto_retry_token_seal(const YAWT_Q_RetryToken_t *tok,
+                                   const void *addr, size_t addr_len,
+                                   double now, uint8_t *out, size_t *out_len) {
+  if (!tok || !out || !out_len || !isfinite(now)) return -1;
+  const uint8_t *key = _retry_token_key();
+  if (!key) return -1;
+  if (tok->odcid.len > YAWT_Q_CID_LEN || tok->scid.len > YAWT_Q_CID_LEN) return -1;
+
+  /* NULL or a zero length is unbound. A one-byte length prefix cannot carry
+   * more than 255. A non-zero length with a NULL pointer is not a blob. */
+  const uint8_t *ab = NULL;
+  size_t alen = 0;
+  if (addr && addr_len != 0) {
+    if (addr_len > 255) return -1;
+    ab = addr;
+    alen = addr_len;
+  }
+
+  size_t n = sizeof(double) + 1 + alen + 1 + tok->odcid.len + 1 + tok->scid.len;
+  uint8_t plain[n];
+  size_t o = 0;
+  _store_issued(plain + o, now); o += sizeof(double);
+  plain[o++] = (uint8_t)alen;
+  if (alen) { memcpy(plain + o, ab, alen); o += alen; }
+  plain[o++] = tok->odcid.len;
+  memcpy(plain + o, tok->odcid.id, tok->odcid.len); o += tok->odcid.len;
+  plain[o++] = tok->scid.len;
+  memcpy(plain + o, tok->scid.id, tok->scid.len); o += tok->scid.len;
+
+  size_t cap = *out_len;
+  size_t need = 1 + RETRY_NONCE_LEN + n + RETRY_TAG_LEN;
+  if (cap < need) return -1;
+
+  uint8_t *nonce = out + 1;
+  if (gnutls_rnd(GNUTLS_RND_NONCE, nonce, RETRY_NONCE_LEN) < 0) return -1;
+
+  gnutls_aead_cipher_hd_t hd;
+  gnutls_datum_t key_d = { .data = (void *)key, .size = RETRY_KEY_LEN };
+  int ret = gnutls_aead_cipher_init(&hd, GNUTLS_CIPHER_AES_128_GCM, &key_d);
+  if (ret < 0) return ret;
+
+  out[0] = RETRY_TYPE_BYTE;
+  uint8_t *ct = out + 1 + RETRY_NONCE_LEN;
+  size_t ct_len = n + RETRY_TAG_LEN;
+  ret = gnutls_aead_cipher_encrypt(hd, nonce, RETRY_NONCE_LEN,
+                                   (const uint8_t *)"", 0, RETRY_TAG_LEN,
+                                   plain, n, ct, &ct_len);
+  gnutls_aead_cipher_deinit(hd);
+  if (ret < 0) return ret;
+  if (ct_len != n + RETRY_TAG_LEN) return -1;
+
+  *out_len = 1 + RETRY_NONCE_LEN + ct_len;
+  return 0;
+}
+
+YAWT_Q_RetryToken_Result_t YAWT_q_crypto_retry_token_open(const uint8_t *token, size_t len,
+                                                          const void *addr, size_t addr_len,
+                                                          const YAWT_Q_Cid_t *dcid,
+                                                          double now, YAWT_Q_RetryToken_t *out) {
+  if (!token || len < 1) return YAWT_Q_RETRY_TOKEN_EMPTY;
+
+  /* Not our Retry type: NEW_TOKEN or garbage. §8.1.3: proceed as if unvalidated
+   * and send a Retry. The client has not seen one from us, so it will accept it.
+   * This is not INVALID_TOKEN. */
+  if (token[0] != RETRY_TYPE_BYTE) return YAWT_Q_RETRY_TOKEN_OTHER;
+  if (len < 1 + RETRY_NONCE_LEN + RETRY_TAG_LEN) return YAWT_Q_RETRY_TOKEN_INVALID;
+  if (len > YAWT_Q_MAX_PKT_SIZE) return YAWT_Q_RETRY_TOKEN_INVALID;
+
+  const uint8_t *key = _retry_token_key();
+  if (!key) return YAWT_Q_RETRY_TOKEN_OTHER;
+
+  size_t ct_len = len - 1 - RETRY_NONCE_LEN;
+  size_t plain_len = ct_len - RETRY_TAG_LEN;
+
+  uint8_t plain[YAWT_Q_MAX_PKT_SIZE];
+  gnutls_aead_cipher_hd_t hd;
+  gnutls_datum_t key_d = { .data = (void *)key, .size = RETRY_KEY_LEN };
+  int ret = gnutls_aead_cipher_init(&hd, GNUTLS_CIPHER_AES_128_GCM, &key_d);
+  if (ret < 0) return YAWT_Q_RETRY_TOKEN_INVALID;
+
+  const uint8_t *nonce = token + 1;
+  const uint8_t *ct = token + 1 + RETRY_NONCE_LEN;
+  size_t got = sizeof(plain);
+  ret = gnutls_aead_cipher_decrypt(hd, nonce, RETRY_NONCE_LEN,
+                                   (const uint8_t *)"", 0, RETRY_TAG_LEN,
+                                   ct, ct_len, plain, &got);
+  gnutls_aead_cipher_deinit(hd);
+
+  /* AEAD failure: not a token this process sealed, or a tampered one. The client
+   * has not seen a Retry, so a fresh Retry is the right answer (§8.1.3). */
+  if (ret < 0) return YAWT_Q_RETRY_TOKEN_OTHER;
+
+  /* Decrypted, so it is ours. Any failure from here is INVALID: the client will
+   * not accept a second Retry. A walk that stops early would ignore a tail we
+   * did not seal. */
+  if (got != plain_len) return YAWT_Q_RETRY_TOKEN_INVALID;
+  size_t n = 0;
+  if (got < sizeof(double) + 1) return YAWT_Q_RETRY_TOKEN_INVALID;
+  double issued = _load_issued(plain + n); n += sizeof(double);
+  uint8_t alen = plain[n++];
+  if (got < n + alen) return YAWT_Q_RETRY_TOKEN_INVALID;
+  const uint8_t *bound = plain + n; n += alen;
+
+  YAWT_Q_RetryToken_t tok;
+  memset(&tok, 0, sizeof(tok));
+  tok.issued = issued;
+
+  if (got < n + 1) return YAWT_Q_RETRY_TOKEN_INVALID;
+  tok.odcid.len = plain[n++];
+  if (tok.odcid.len > YAWT_Q_CID_LEN || got < n + tok.odcid.len) return YAWT_Q_RETRY_TOKEN_INVALID;
+  memcpy(tok.odcid.id, plain + n, tok.odcid.len); n += tok.odcid.len;
+
+  if (got < n + 1) return YAWT_Q_RETRY_TOKEN_INVALID;
+  tok.scid.len = plain[n++];
+  if (tok.scid.len > YAWT_Q_CID_LEN || got < n + tok.scid.len) return YAWT_Q_RETRY_TOKEN_INVALID;
+  memcpy(tok.scid.id, plain + n, tok.scid.len); n += tok.scid.len;
+  if (n != got) return YAWT_Q_RETRY_TOKEN_INVALID;
+
+  /* A NaN now never compares true, so it would accept a token that must expire. */
+  if (!isfinite(now) || !isfinite(tok.issued)) return YAWT_Q_RETRY_TOKEN_INVALID;
+  if (now > tok.issued + YAWT_Q_RETRY_TOKEN_TTL) return YAWT_Q_RETRY_TOKEN_INVALID;
+  if (tok.issued > now + YAWT_Q_RETRY_TOKEN_SKEW) return YAWT_Q_RETRY_TOKEN_INVALID;
+
+  if (alen) {
+    if (!addr || addr_len != alen || memcmp(addr, bound, alen) != 0)
+      return YAWT_Q_RETRY_TOKEN_INVALID;
+  }
+
+  if (tok.scid.len == 0) return YAWT_Q_RETRY_TOKEN_INVALID;
+  if (tok.scid.len == tok.odcid.len && memcmp(tok.scid.id, tok.odcid.id, tok.scid.len) == 0)
+    return YAWT_Q_RETRY_TOKEN_INVALID;
+
+  /* The retried Initial must be addressed to the CID this token advertised
+   * (§17.2.5.3). A token presented under any other DCID would register the
+   * advertised CID with keys for a different one. */
+  if (!dcid || dcid->len != tok.scid.len ||
+      memcmp(dcid->id, tok.scid.id, tok.scid.len) != 0)
+    return YAWT_Q_RETRY_TOKEN_INVALID;
+
+  if (out) *out = tok;
+  return YAWT_Q_RETRY_TOKEN_VALID;
 }
 
 

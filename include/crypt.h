@@ -354,3 +354,75 @@ int YAWT_q_crypto_peer_initial_scid_differs(const YAWT_Q_Crypto_t *crypto,
  * @note Set by the TP receiver when a Retry-bound connection ID does not match.
  */
 int YAWT_q_crypto_tp_error(const YAWT_Q_Crypto_t *crypto);
+
+/**
+ * @internal
+ * @ingroup QUIC_Internal
+ * @brief Seal a Retry token: type byte || 12-byte nonce || AES-128-GCM(...) || tag.
+ * @param tok Plaintext. odcid and scid are read; issued is stamped from @p now.
+ * @param addr Peer blob to bind, not inspected. NULL or a zero @p addr_len leaves
+ *             the token unbound. Longer than 255 bytes is rejected.
+ * @param addr_len Length of @p addr.
+ * @param now Caller time, the same value later passed to open. Not unix time, and
+ *            not read from a clock here. A non-finite value is rejected.
+ * @param out Output buffer.
+ * @param out_len In: capacity; out: bytes written.
+ * @return 0 on success, negative on error.
+ * @note The type byte 0x01 sits outside the AEAD so a Retry token is distinguishable
+ *       from a future NEW_TOKEN without the key (RFC 9000 §8.1.1). The key is
+ *       process-wide and drawn on first use. It is not per-connection: Retry exists
+ *       to forget the connection.
+ */
+int YAWT_q_crypto_retry_token_seal(const YAWT_Q_RetryToken_t *tok,
+                                   const void *addr, size_t addr_len,
+                                   double now, uint8_t *out, size_t *out_len);
+
+/**
+ * @internal
+ * @ingroup QUIC_Internal
+ * @brief Open and classify a token from an inbound Initial.
+ * @param token Raw token bytes. NULL or a zero @p len is empty.
+ * @param len Token length.
+ * @param addr Peer blob to compare with the blob sealed into the token. Not inspected.
+ * @param addr_len Length of @p addr. A zero length is unbound.
+ * @param dcid Destination Connection ID of the Initial carrying the token, checked
+ *             against the SCID this token advertised. NULL fails closed.
+ * @param now Caller time, the same clock seal stamped. A non-finite value is INVALID.
+ * @param out Filled on VALID. Ignored otherwise. May be NULL.
+ * @return Classification, see YAWT_Q_RetryToken_Result_t.
+ * @note A non-empty sealed blob must match length and bytes (RFC 9000 §8.1.4).
+ *       An empty blob is unbound.
+ */
+YAWT_Q_RetryToken_Result_t YAWT_q_crypto_retry_token_open(const uint8_t *token, size_t len,
+                                                          const void *addr, size_t addr_len,
+                                                          const YAWT_Q_Cid_t *dcid,
+                                                          double now, YAWT_Q_RetryToken_t *out);
+
+/**
+ * @internal
+ * @ingroup QUIC_Internal
+ * @brief Compute the Retry Integrity Tag over an encoded Retry body.
+ * @param body Encoded Retry packet without the trailing 16-byte tag.
+ * @param body_len Length of @p body.
+ * @param odcid Original Destination Connection ID. Covered by the tag, not present
+ *              in the Retry header (RFC 9001 §5.8).
+ * @param tag Output. 16 bytes.
+ * @return 0 on success, negative on error.
+ * @note Uses the fixed v1 key and nonce, not the process token key. Called by
+ *       packet encode after the header and token are written.
+ */
+int YAWT_q_crypto_retry_integrity_tag(const uint8_t *body, size_t body_len,
+                                      const YAWT_Q_Cid_t *odcid, uint8_t tag[16]);
+
+/**
+ * @internal
+ * @ingroup QUIC_Internal
+ * @brief Verify the Retry Integrity Tag on a received Retry packet.
+ * @param odcid Our original Destination Connection ID.
+ * @param pkt Full Retry packet bytes, including the trailing 16-byte tag.
+ * @param pkt_len Length of @p pkt.
+ * @return 1 if the tag validates, 0 otherwise.
+ * @note RFC 9001 §5.8: a client MUST discard a Retry whose tag cannot be validated.
+ */
+int YAWT_q_crypto_retry_integrity_ok(const YAWT_Q_Cid_t *odcid, const uint8_t *pkt,
+                                     size_t pkt_len);

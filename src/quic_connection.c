@@ -1,7 +1,6 @@
 #include "quic_connection.h"
 #include "quic.h"
 #include "impl/quic_types.h"
-#include "retry.h"
 #include <stdio.h>
 #include <uthash/uthash.h>
 #include <allocnbuffer/slab.h>
@@ -1569,16 +1568,28 @@ static int _send_retry_packet(const YAWT_Q_Packet_t *pkt, const YAWT_Q_PeerAddr_
 
   uint8_t token[YAWT_Q_MAX_PKT_SIZE];
   size_t token_len = sizeof(token);
-  if (YAWT_q_retry_token_seal(&tok, peer_addr, now, token, &token_len) < 0) return -1;
+  const void *addr = (peer_addr && peer_addr->addr) ? peer_addr->addr : NULL;
+  size_t addr_len = addr ? peer_addr->len : 0;
+  if (YAWT_q_crypto_retry_token_seal(&tok, addr, addr_len, now, token, &token_len) < 0)
+    return -1;
 
-  uint8_t buf[YAWT_Q_MAX_PKT_SIZE];
-  int n = YAWT_q_retry_build(&pkt->dest_cid, pkt->version, &pkt->src_cid, &scid,
-                             token, token_len, buf, sizeof(buf));
-  if (n <= 0) return -1;
+  YAWT_Q_Packet_t retry;
+  memset(&retry, 0, sizeof(retry));
+  retry.type = YAWT_Q_PKT_TYPE_RETRY;
+  retry.version = pkt->version;
+  retry.dest_cid = pkt->src_cid;          /* back to the client's Source Connection ID */
+  retry.src_cid = scid;
+  retry.extra.retry.odcid = pkt->dest_cid; /* client's original DCID, covered by the tag */
+  retry.extra.retry.token = token;
+  retry.extra.retry.token_len = token_len;
+
+  const uint8_t *wire = NULL;
+  int n = YAWT_q_encode_packet(&retry, NULL, &wire);
+  if (n <= 0 || !wire) return -1;
 
   YAWT_Q_EventParam_t param;
   memset(&param, 0, sizeof(param));
-  param.P_EVT_TX.buf = buf;
+  param.P_EVT_TX.buf = wire;
   param.P_EVT_TX.len = (size_t)n;
   param.P_EVT_TX.peer = peer_addr;
   _event_handler(listener, YAWT_Q_EVT_TX, param);
@@ -1669,7 +1680,7 @@ static void _handle_client_retry(YAWT_Q_Context_t *con, const YAWT_Q_Packet_t *p
     YAWT_LOG(YAWT_LOG_WARN, "Client: discarding Retry whose SCID equals our DCID");
     return;
   }
-  if (!YAWT_q_retry_integrity_ok(&con->original_dcid.cid, pkt->raw, pkt_len)) {
+  if (!YAWT_q_crypto_retry_integrity_ok(&con->original_dcid.cid, pkt->raw, pkt_len)) {
     YAWT_LOG(YAWT_LOG_WARN, "Client: discarding Retry with bad integrity tag");
     return;
   }
@@ -1760,9 +1771,11 @@ void YAWT_q_con_rx(uint8_t *data, size_t len, YAWT_Q_Crypto_Cred_t *cred,
       // a client always resolves to its own con above, so `parent` is a listener.
       YAWT_Q_Context_t *listener = (YAWT_Q_Context_t *)parent;
       YAWT_Q_RetryToken_t rtok;
-      YAWT_Q_RetryToken_Result_t rr = YAWT_q_retry_token_open(
-          pkt.extra.initial.token, (size_t)pkt.extra.initial.token_len, peer_addr,
-          &pkt.dest_cid, now, &rtok);
+      const void *addr = (peer_addr && peer_addr->addr) ? peer_addr->addr : NULL;
+      size_t addr_len = addr ? peer_addr->len : 0;
+      YAWT_Q_RetryToken_Result_t rr = YAWT_q_crypto_retry_token_open(
+          pkt.extra.initial.token, (size_t)pkt.extra.initial.token_len,
+          addr, addr_len, &pkt.dest_cid, now, &rtok);
 
       if (rr == YAWT_Q_RETRY_TOKEN_VALID) {
         // Address proven by the echoed token, and open() has already confirmed this

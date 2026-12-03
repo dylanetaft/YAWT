@@ -200,6 +200,35 @@ typedef enum {
 /**
  * @internal
  * @ingroup QUIC_Internal
+ * @brief Decoded Retry token plaintext.
+ * @note Stack-only: sealed on send, opened on the retried Initial, then discarded.
+ *       The connection keeps the CIDs, not this struct. The bound peer address is
+ *       not a member: seal copies the caller's opaque bytes, and open compares
+ *       them to the peer it was given.
+ */
+typedef struct {
+  double issued;       /* caller now at seal; not unix time */
+  YAWT_Q_Cid_t odcid;  /* Destination Connection ID of the first Initial */
+  YAWT_Q_Cid_t scid;   /* Source Connection ID advertised in the Retry */
+} YAWT_Q_RetryToken_t;
+
+/**
+ * @internal
+ * @ingroup QUIC_Internal
+ * @brief Outcome of opening a token carried on an inbound Initial.
+ * @note The server branches on this: mint a fresh Retry, accept the connection,
+ *       or reject with INVALID_TOKEN. RFC 9000 §8.1.2 / §8.1.3.
+ */
+typedef enum {
+  YAWT_Q_RETRY_TOKEN_EMPTY = 0, /* no token, or one too short to classify: send a Retry */
+  YAWT_Q_RETRY_TOKEN_VALID,     /* our Retry token, opened cleanly: accept the connection */
+  YAWT_Q_RETRY_TOKEN_INVALID,   /* our Retry token type, but failed a check: INVALID_TOKEN */
+  YAWT_Q_RETRY_TOKEN_OTHER      /* not minted here (e.g. future NEW_TOKEN): send a Retry */
+} YAWT_Q_RetryToken_Result_t;
+
+/**
+ * @internal
+ * @ingroup QUIC_Internal
  * @brief Flat packet struct — all packet types collapsed into one.
  * @warning Transience: when produced by YAWT_q_parse_packet, the pointer fields below
  * (payload, raw, and extra.*.token) borrow INTO the input datagram buffer.
@@ -239,7 +268,11 @@ typedef struct {
     struct {
       uint64_t token_len;
       uint8_t *token;
-      uint8_t retry_integrity_tag[16];
+      uint8_t retry_integrity_tag[16]; /* filled by parse; encode computes its own */
+      /* Send-only. Not a Retry header field. The integrity tag covers this
+       * original Destination Connection ID plus the encoded packet without the
+       * tag (RFC 9001 §5.8). Parse leaves it zero. */
+      YAWT_Q_Cid_t odcid;
     } retry;
   } extra;
 } YAWT_Q_Packet_t;
