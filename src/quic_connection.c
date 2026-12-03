@@ -1747,13 +1747,15 @@ void YAWT_q_con_rx(uint8_t *data, size_t len, YAWT_Q_Crypto_Cred_t *cred,
       YAWT_Q_Context_t *listener = (YAWT_Q_Context_t *)parent;
       YAWT_Q_RetryToken_t rtok;
       YAWT_Q_RetryToken_Result_t rr = YAWT_q_retry_token_open(
-          pkt.extra.initial.token, (size_t)pkt.extra.initial.token_len, peer_addr, now, &rtok);
+          pkt.extra.initial.token, (size_t)pkt.extra.initial.token_len, peer_addr,
+          &pkt.dest_cid, now, &rtok);
 
       if (rr == YAWT_Q_RETRY_TOKEN_VALID) {
-        // Address proven by the echoed token. Create the connection with the CID
-        // we advertised in the Retry, and index it under the client's ORIGINAL
-        // DCID (from the token), not this packet's DCID — the retried packet's
-        // DCID is our advertised SCID, which is already con->cid.
+        // Address proven by the echoed token, and open() has already confirmed this
+        // packet is addressed to the SCID the token advertised. Create the
+        // connection with that CID, and index it under the client's ORIGINAL DCID
+        // (from the token), not this packet's DCID — the retried packet's DCID is
+        // our advertised SCID, which is already con->cid.
         YAWT_Q_Con_Create_Info_t info;
         memset(&info, 0, sizeof(info));
         info.is_server = 1;
