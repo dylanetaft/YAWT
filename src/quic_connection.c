@@ -1070,14 +1070,12 @@ static YAWT_Err_t _handle_frames(YAWT_Q_Context_t *con,
         if (YAWT_q_crypto_is_handshake_complete(con->crypto) && con->original_dcid.cid.len > 0) {
           YAWT_q_con_clear_odcid(con);
 
-          // RFC 9000 §8.1: address validated after successful handshake.
-          // This freezes the amp_* meter — its two writers are gated on the
-          // flag, so validation ends the anti-amplification window without
-          // a reset here. The fc_* counters need no transition: §4.5/§19.9
-          // meter stream bytes over the connection's whole life, and the
-          // seam previously erased stream data that overtook the local
-          // completion signal (C_BUGS_ADDRESSED.md #4).
-          con->state |= YAWT_Q_STATE_ADDR_VALIDATED;
+          // Handshake completion, not address validation. §8.1 is recorded
+          // earlier — Retry accept, or the first unprotected Handshake packet —
+          // and that is what freezes amp_*. The fc_* counters need no transition
+          // here either: §4.5/§19.9 meter stream bytes over the connection's
+          // whole life, and the seam previously erased stream data that overtook
+          // the local completion signal (C_BUGS_ADDRESSED.md #4).
 
           YAWT_LOG(YAWT_LOG_INFO, "Peer flow control: max_data=%lu, streams_bidi=%lu, streams_uni=%lu",
                     con->peer_fc.max_data, con->peer_fc.max_streams_bidi, con->peer_fc.max_streams_uni);
@@ -1682,6 +1680,11 @@ static void _handle_client_retry(YAWT_Q_Context_t *con, const YAWT_Q_Packet_t *p
     return;
   }
 
+  // RFC 9000 §8.1: a Retry whose integrity tag checks out proves the server
+  // received our first Initial. The 3× limit does not apply to a client; this
+  // only freezes the amp meter. Set before the resent Initial is drained.
+  con->state |= YAWT_Q_STATE_ADDR_VALIDATED;
+
   // Re-arm the already-queued ClientHello for resend under the new keys.
   ANB_SlabIter_t iter = {0};
   size_t item_size;
@@ -1694,7 +1697,7 @@ static void _handle_client_retry(YAWT_Q_Context_t *con, const YAWT_Q_Packet_t *p
       f->retransmit_count = 0;
     }
   }
-  YAWT_LOG(YAWT_LOG_INFO, "Client: Retry accepted, resending Initial to CID=%s",
+  YAWT_LOG(YAWT_LOG_INFO, "Client: Retry accepted, address validated, resending Initial to CID=%s",
            YAWT_q_cid_to_hex(&con->peer_cid));
   _drain_tx(con, now);
 }
@@ -1772,13 +1775,11 @@ void YAWT_q_con_rx(uint8_t *data, size_t len, YAWT_Q_Crypto_Cred_t *cred,
           continue;
         }
         con->version = pkt.version;
-        // NOTE: we deliberately do NOT set YAWT_Q_STATE_ADDR_VALIDATED here even
-        // though the token proves the address. That flag also gates
-        // _maint_retransmit's "handshake keys retired, drop Handshake frames"
-        // path, which is only correct once the handshake actually completes;
-        // setting it now would strand the server's Handshake flight under loss.
-        // The §8.1 anti-amplification meter is observability-only in this tree,
-        // so freezing it early buys nothing. It is set at completion as before.
+        // RFC 9000 §8.1.2: the echoed token proves this address received the
+        // Retry. Set before decrypt and _drain_tx so the server flight is not
+        // held to the 3× cap Retry exists to lift. Handshake-frame retirement
+        // is gated on handshake completion, not on this flag.
+        con->state |= YAWT_Q_STATE_ADDR_VALIDATED;
         YAWT_q_crypto_set_retry(con->crypto, &rtok.scid);
         // Client's initial_source_connection_id (0x0f) must equal the SCID we saw
         // on its Initial; it is unchanged across the Retry.
@@ -1906,6 +1907,17 @@ void YAWT_q_con_rx(uint8_t *data, size_t len, YAWT_Q_Crypto_Cred_t *cred,
     con->stats.last_rx = now;
     if (!(con->state & YAWT_Q_STATE_ADDR_VALIDATED)) {
       con->stats.amp_rx_bytes += pkt.payload_len;   // §8.1 wire bytes, not §4.5 stream bytes
+    }
+
+    // RFC 9000 §8.1: successfully processing a Handshake packet validates the
+    // peer address. Counted above first — it arrived before validation. This is
+    // the proof on the no-Retry path (RNG failure) and for a client that never
+    // accepted a Retry. A Retry accept has already set the flag.
+    if (pkt.type == YAWT_Q_PKT_TYPE_HANDSHAKE &&
+        !(con->state & YAWT_Q_STATE_ADDR_VALIDATED)) {
+      con->state |= YAWT_Q_STATE_ADDR_VALIDATED;
+      YAWT_LOG(YAWT_LOG_INFO, "Address validated by Handshake packet: CID=%s",
+               YAWT_q_cid_to_hex(&con->cid.cid));
     }
 
     // pkt.packet_num already holds the full reconstructed PN (done in unprotect).
@@ -2370,11 +2382,13 @@ static void _maint_retransmit(YAWT_Q_Context_t *con, double now) {
 
     // RFC 9001 §4.9.2: After handshake completion, endpoints discard Handshake keys.
     // Any unacknowledged Handshake-level frames can never be ACKed, so purge them
-    // to prevent infinite retransmit loops.
-    if (f->level == YAWT_Q_LEVEL_HANDSHAKE && (con->state & YAWT_Q_STATE_ADDR_VALIDATED) != 0)
+    // to prevent infinite retransmit loops. Not address validation — that flag is
+    // set at Retry accept, while these keys are still in use.
+    if (f->level == YAWT_Q_LEVEL_HANDSHAKE &&
+        YAWT_q_crypto_is_handshake_complete(con->crypto))
     {
       ANB_slab_pop_item(con->tx_buffer, &iter);
-      YAWT_LOG(YAWT_LOG_INFO, "Dropping handshake frame after address validation: level=%d, type=0x%02x",
+      YAWT_LOG(YAWT_LOG_INFO, "Dropping handshake frame after handshake completion: level=%d, type=0x%02x",
                 f->level, f->type);
       continue;
     }

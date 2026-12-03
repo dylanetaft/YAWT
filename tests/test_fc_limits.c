@@ -108,8 +108,9 @@ typedef struct {
 } Srv_t;
 
 /* Snapshot of the four §4.5/§8.1 counters (C_BUGS_ADDRESSED.md #4), taken at
- * EVT_CONNECTED — the instant address validation runs. amp_* must freeze
- * there; fc_* must be intact and must never be reset. */
+ * EVT_CONNECTED. Address validation runs earlier (Retry accept, or the first
+ * Handshake packet), so amp_* must already be frozen here; fc_* must be intact
+ * and must never be reset. */
 typedef struct {
   uint64_t fc_rx, fc_tx, amp_rx, amp_tx;
 } Counters_t;
@@ -851,15 +852,25 @@ static void _run_counter_case(void) {
   _pump(t0 + 5.0, _pred_all_connected);
   if (!_pred_all_connected()) { _report("handshake did not complete"); _case_end(); return; }
 
-  /* The seam: bytes counted before validation survive it (the erasure fix),
-   * and the amp window has real wire bytes in it — Initial/Handshake traffic
-   * both directions, which no longer shares a field with flow control. */
+  /* The seam: bytes counted before validation survive it (the erasure fix).
+   * On the Retry path validation is the token, not handshake completion, so by
+   * EVT_CONNECTED the server's amp pair is already frozen at 0 (the flag is set
+   * before the retried Initial is counted and before the server flight), and
+   * the client's amp_rx is 0 because the Retry is intercepted before the meter.
+   * The client's first Initial is the one pre-validation send. */
   _expect(p->cli_at_conn.fc_rx == POKED,
           "fc_rx_bytes was %llu at EVT_CONNECTED, expected poked %llu: the reset is back",
           (unsigned long long)p->cli_at_conn.fc_rx, (unsigned long long)POKED);
   _expect(p->cli_at_conn.amp_tx > 0, "client sent pre-validation wire but amp_tx froze at 0");
-  _expect(p->cli_at_conn.amp_rx > 0, "client received pre-validation wire but amp_rx is 0");
-  _expect(p->srv_at_conn.amp_rx > 0, "server saw no wire bytes before validation");
+  _expect(p->cli_at_conn.amp_rx == 0,
+          "client amp_rx is %llu: Retry acceptance should have frozen the meter before any counted packet",
+          (unsigned long long)p->cli_at_conn.amp_rx);
+  _expect(p->srv_at_conn.amp_rx == 0,
+          "server amp_rx is %llu: token accept should have validated before the retried Initial was counted",
+          (unsigned long long)p->srv_at_conn.amp_rx);
+  _expect(p->srv_at_conn.amp_tx == 0,
+          "server amp_tx is %llu: the server flight must go out after token accept",
+          (unsigned long long)p->srv_at_conn.amp_tx);
   _expect(p->srv_at_conn.fc_rx == 0,
           "server fc_rx is %llu before any stream data: wire bytes are polluting it",
           (unsigned long long)p->srv_at_conn.fc_rx);
