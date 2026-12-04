@@ -137,13 +137,6 @@ typedef struct {
   // enqueue-vs-send stall is C_BUGS_ADDRESSED.md #3, separate from this.
   uint64_t fc_rx_bytes;  // stream body bytes consumed, largest-offset metering
   uint64_t fc_tx_bytes;  // stream body bytes queued for send
-  // Anti-amplification meter (RFC 9000 §8.1): WIRE bytes — headers, CRYPTO,
-  // padding, everything on the socket — while the peer's address is
-  // unvalidated. Accumulation is self-limiting: both writers are gated on
-  // !YAWT_Q_STATE_ADDR_VALIDATED, so the values freeze at validation and
-  // remain for observability. Never used for flow control.
-  uint64_t amp_rx_bytes; // wire payload bytes received, pre-validation
-  uint64_t amp_tx_bytes; // wire bytes sent, pre-validation
   // RFC 9000 Section 12.3 - Counters for each space, indexed by YAWT_Q_Encryption_Level_t
   uint64_t next_pkt_num_tx[4];   // per encryption level: next TX packet number to send
   uint64_t next_pkt_num_rx[4];   // per encryption level: high-water RX PN + 1 (drives PN reconstruction, RFC 9000 App. A); monotonic

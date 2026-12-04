@@ -1906,15 +1906,11 @@ void YAWT_q_con_rx(uint8_t *data, size_t len, YAWT_Q_Crypto_Cred_t *cred,
     }
 
     con->stats.last_rx = now;
-    if (!(con->state & YAWT_Q_STATE_ADDR_VALIDATED)) {
-      con->stats.amp_rx_bytes += pkt.payload_len;   // §8.1 wire bytes, not §4.5 stream bytes
-    }
 
     // RFC 9000 §8.1: successfully processing a Handshake packet validates the
-    // peer address. Counted above first — it arrived before validation. A
-    // server connection is only created from a valid Retry token, which has
-    // already set the flag. This is the proof for a client that never
-    // accepted a Retry.
+    // peer address. A server connection is only created from a valid Retry
+    // token, which has already set the flag. This is the proof for a client
+    // that never accepted a Retry.
     if (pkt.type == YAWT_Q_PKT_TYPE_HANDSHAKE &&
         !(con->state & YAWT_Q_STATE_ADDR_VALIDATED)) {
       con->state |= YAWT_Q_STATE_ADDR_VALIDATED;
@@ -2028,15 +2024,11 @@ static void _drain_tx(YAWT_Q_Context_t *con, double now) {
   for (int lvl = 0; lvl < 4; lvl++) {
     // Send all queued packets for this level
     while (1) {
-      // RFC 9000 §8.1: anti-amplification — server MUST NOT send more than 3x bytes
-      // received before address validation. Clients are not subject to this limit.
-      // TEMPORARILY DISABLED: log-only for debugging handshake issues
-      if (con->role == YAWT_Q_ROLE_SERVER && !(con->state & YAWT_Q_STATE_ADDR_VALIDATED)) {
-        if (con->stats.amp_tx_bytes >= 3 * con->stats.amp_rx_bytes) {
-          YAWT_LOG(YAWT_LOG_WARN, "anti-amplification limit WOULD be reached: amp_tx=%lu, amp_rx=%lu, limit=%lu (ALLOWED for debugging)",
-                   con->stats.amp_tx_bytes, con->stats.amp_rx_bytes, 3 * con->stats.amp_rx_bytes);
-        }
-      }
+      // RFC 9000 §8.1 anti-amplification is met structurally: a server
+      // connection is created only from a validated Retry token, so it is born
+      // with YAWT_Q_STATE_ADDR_VALIDATED set and no flight here is ever sent to
+      // an unvalidated peer. The sole pre-validation server output is the
+      // stateless Retry datagram, bounded by the single Initial it answers.
 
       size_t max_payload = (lvl <= YAWT_Q_LEVEL_HANDSHAKE)
           ? YAWT_Q_MAX_FRAME_PAYLOAD_LONG
@@ -2150,9 +2142,6 @@ static void _drain_tx(YAWT_Q_Context_t *con, double now) {
       param.P_EVT_TX.peer = &con->peer_addr;
       _event_handler(con, YAWT_Q_EVT_TX, param);
       con->stats.last_tx = now;
-      if (!(con->state & YAWT_Q_STATE_ADDR_VALIDATED)) {
-        con->stats.amp_tx_bytes += send_size;   // §8.1 wire bytes only
-      }
 
       // Mark frames as sent. Only mark frames that were actually included in this packet.
       // We iterate again and mark frames until we've accounted for payload_len bytes.

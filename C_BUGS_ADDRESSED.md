@@ -36,8 +36,8 @@ API/event mistakes or narrow edge cases.
 | 1 | QUIC `src/quic.c` | `YAWT_q_parse_frame` has no cases for ACK_ECN, NEW_TOKEN, STREAMS_BLOCKED, or RETIRE_CONNECTION_ID | High | Fixed in C: all four parse and dispatch; ACK_ECN's ACK is processed, its ECN counts ignored | `89bf383` |
 | 2 | QUIC `src/quic_connection.c` | Stream metadata is never freed; `MAX_STREAMS` is never sent; no RX `STREAM_LIMIT_ERROR` | High | Fixed only in Rust (Phase 2); still in C | Design §6.1 #5; t13s1 |
 | 3 | QUIC `_drain_tx` | Send gate holds *all* STREAM frames once total queued bytes exceed the window | Medium | Fixed only in Rust (Phase 2); still in C | Design §6.1 #6; t13s1; `FLOW_CONTROL.md` §4.4 |
-| 4 | QUIC stats | Flow-control and anti-amplification counters shared the same fields, and were zeroed at address validation | Medium | Fixed in C: split into `fc_rx_bytes`/`fc_tx_bytes` (§4.5 stream bodies, never reset) and `amp_rx_bytes`/`amp_tx_bytes` (§8.1 wire, gated at validation); reset deleted at the completion seam; `test_fc_limits.c` counter case | this change |
-| 5 | QUIC `_drain_tx` | Anti-amplification is log-only (“TEMPORARILY DISABLED”) | High | Fixed only in Rust (Phase 2); still in C | Design §6.1 #8; t13s1; `quic_connection.c:1397` |
+| 4 | QUIC stats | Flow-control and anti-amplification counters shared the same fields, and were zeroed at address validation | Medium | Fixed in C (`6cd7b46`): split into `fc_rx_bytes`/`fc_tx_bytes` (§4.5 stream bodies, never reset); reset deleted at the completion seam; `test_fc_limits.c` counter case. The companion `amp_*` wire meter was later removed by #5 | `6cd7b46` |
+| 5 | QUIC `_drain_tx` | Anti-amplification is log-only ("TEMPORARILY DISABLED") | High | Closed — not applicable: §8.1 enforced structurally by mandatory Retry (server con born `ADDR_VALIDATED`); `amp_*` meters and log-only stub removed | Design §6.1 #8; t13s1 |
 | 6 | TLS `src/crypt.c` | ChaCha20-Poly1305 header protection uses AES-128 | High | Fixed only in Rust (Phase 3, ring/rustls); still in C | Design §3.3 / §6.1 #9; t33s2; `_hp_cipher_for_aead` |
 | 7 | QUIC `_pn_is_acked` | `largest_ack - first_ack_range` can underflow | Medium | Fixed in C | `a1eed7d` |
 | 8 | QUIC `YAWT_q_con_rx` | `YAWT_q_con_create()` result is used before the NULL check | High | Fixed in C | `8685bd6` |
@@ -228,27 +228,26 @@ wrong; with 0-RTT the same payload would have entered both meters,
 inflating the 3× denominator at the §8.1 check. Design §6.1 #7;
 `FLOW_CONTROL.md` §4.4.
 
-**Fix.** `YAWT_Q_Stats_t` now carries four single-purpose fields.
+**Fix.** `YAWT_Q_Stats_t` now carries single-purpose fields.
 `fc_rx_bytes` / `fc_tx_bytes` count stream body bytes only (§4.5/§19.9:
 largest-offset extension on receive, queued payload on send — not
 frame headers, not wire size), are written un-gated, and are never
-reset; the zeroing in the completion block is deleted.
-`amp_rx_bytes` / `amp_tx_bytes` count wire bytes (§8.1) and keep the
-`!YAWT_Q_STATE_ADDR_VALIDATED` gates, so the pair freezes at validation
-rather than being erased. Common-path numbers are unchanged —
-post-validation the old code already metered stream bytes — the
-difference is exactly the three broken corners: pollution, erasure,
-and the double-count. All enforcement, preemptive events, `.consumed`
-reporting, and the send gates follow `fc_*`; only the §8.1 check at
-`_drain_tx` reads `amp_*`, and its inputs are now honest. Enforcing
-that check is still #5.
+reset; the zeroing in the completion block is deleted. Common-path
+numbers are unchanged — post-validation the old code already metered
+stream bytes — the difference is exactly the broken corners: pollution,
+erasure, and the double-count. All enforcement, preemptive events,
+`.consumed` reporting, and the send gates follow `fc_*`.
 
-**Tests.** New `tests/test_fc_limits.c` case "amp/fc counter split":
-`fc_rx_bytes` poked before completion must survive EVT_CONNECTED (the
-deleted reset is what the case regresses against); the amp pair is
-nonzero pre-validation and frozen after; server `fc_rx` stays 0 across
-a CRYPTO-carrying handshake; server `fc_tx` equals the exact queued
-payload; `fc_*` never decreases.
+(This change originally also introduced a dedicated `amp_rx_bytes` /
+`amp_tx_bytes` wire-meter pair for §8.1. Those are now removed — see #5 —
+because mandatory Retry makes §8.1 a structural guarantee, so the meter
+had no enforcement point.)
+
+**Tests.** New `tests/test_fc_limits.c` counter case: `fc_rx_bytes` poked
+before completion must survive EVT_CONNECTED (the deleted reset is what the
+case regresses against); server `fc_rx` stays 0 across a CRYPTO-carrying
+handshake; server `fc_tx` equals the exact queued payload; `fc_*` never
+decreases.
 
 **How it was found.** Design review §6.1 #7; reclassified from
 "documented choice" to fix in the 2026-11-30 reordering analysis,
@@ -256,24 +255,37 @@ which also made it a stated precondition for any future 0-RTT work.
 
 **Rust port.** Yes — this change adopts Rust's `amp_*`/`fc_*` split.
 
-#### 5. Anti-amplification is disabled
+#### 5. Anti-amplification is disabled — closed, not applicable
 
-**Symptom.** A YAWT server can send more than three times the bytes it has
-received before the client's address is validated (RFC 9000 §8.1).
+**Symptom.** A YAWT server could send more than three times the bytes it has
+received before the client's address is validated (RFC 9000 §8.1). The
+`_drain_tx` check was explicitly log-only (`TEMPORARILY DISABLED`).
 
-**Root cause.** In `_drain_tx` the check is explicitly log-only:
+**Resolution.** This is now enforced **structurally**, so the byte-meter is
+dead weight and has been **removed**. §8.1 bounds what a server may send to an
+address it has not yet validated. In this tree that set is empty: a server
+connection is created only from a packet carrying a valid Retry token
+(`quic_connection.c`, the `RETRY_TOKEN_VALID` accept path), which stamps
+`YAWT_Q_STATE_ADDR_VALIDATED` at birth. A first Initial with no (or a foreign)
+token never creates a connection — the server replies with a single small
+stateless Retry datagram and drops. That Retry is the only pre-validation
+server output, and it is bounded by the one Initial that provoked it, so the
+3× limit holds by construction. There is no `retry_policy` knob to disable
+Retry, so the old `role == SERVER && !ADDR_VALIDATED` branch was unreachable.
 
-```c
-// TEMPORARILY DISABLED: log-only for debugging handshake issues
-```
+The `amp_rx_bytes` / `amp_tx_bytes` meters, their `!ADDR_VALIDATED` gates, and
+the log-only §8.1 stub are deleted. `YAWT_Q_STATE_ADDR_VALIDATED` itself is
+kept (public enum, semantically correct, and the natural gate for the planned
+migration / path-validation work); only its amp-specific reads went away, so
+for now it is written and not read.
 
-(`src/quic_connection.c:1397`, still present.)
+**How it was found.** Design review §6.1 #8; reclassified as dead code when
+mandatory Retry landed (`338c2a9`..`ab0ea24`), which post-dated the original
+write-up.
 
-**Fix.** Rust turned the limit back on in Phase 2 (t13s1). Not changed in C.
-
-**How it was found.** Design review §6.1 #8.
-
-**Rust port.** Yes.
+**Rust port.** Rust turns the 3× limit on (Phase 2, t13s1) because it permits
+servers to send before validation; this tree reaches the same safety property a
+different way — by never accepting an unvalidated connection.
 
 #### 6. ChaCha20 header protection is wrong
 
@@ -1101,11 +1113,11 @@ message.
 
 ## What this suggests, if you want a next step
 
-Remaining open items, in the agreed order: **#5**,
-**#3**, **#11**, **#6**, **#10**, **#2**.
-The #4 split is done, so the old "never start #5 alone" constraint is
-gone: all §8.1 inputs are dedicated `amp_*` counters now, and #5 only
-has to turn enforcement back on. **#9** is fixed (see its entry), and
+Remaining open items, in the agreed order: **#3**, **#6**, **#2**.
+**#5** is closed — not applicable: mandatory Retry makes §8.1 a structural
+guarantee (a server con is born `ADDR_VALIDATED`), so the `amp_*` meters and
+the log-only stub were dead code and have been removed. **#4** and **#11**
+are committed (`6cd7b46`, `3b77e99`). **#9** is fixed (see its entry), and
 **#15** was verified closed by a live `h3_client` fetch of rfc9114.txt
 on 2026-11-30 (3/3 clean).
 

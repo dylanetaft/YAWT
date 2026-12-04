@@ -19,9 +19,9 @@
  *
  * C_BUGS_ADDRESSED.md #4: tx_count_bytes/rx_count_bytes double-counted as the
  * §8.1 wire meter and the §4.5/§19.9 stream meter, and were zeroed at address
- * validation. They are now split into dedicated amp_ and fc_ fields with no
- * reset; the counter case checks the freeze, the unit purity, and that the
- * seam is lossless.
+ * validation. The §8.1 wire meter was later removed (mandatory Retry makes it
+ * unreachable — see #5); the surviving fc_ fields have no reset. The counter
+ * case checks the unit purity and that the seam is lossless.
  *
  * Single process over real UDP loopback: each case hosts the client (receiver of
  * the test data, whose §4.1 enforcement is under test) and the server (sender) in
@@ -107,20 +107,16 @@ typedef struct {
   YAWT_Q_Context_t *listener;
 } Srv_t;
 
-/* Snapshot of the four §4.5/§8.1 counters (C_BUGS_ADDRESSED.md #4), taken at
- * EVT_CONNECTED. Address validation runs earlier (Retry accept, or the first
- * Handshake packet), so amp_* must already be frozen here; fc_* must be intact
- * and must never be reset. */
+/* Snapshot of the two §4.5 flow-control counters (C_BUGS_ADDRESSED.md #4), taken
+ * at EVT_CONNECTED. fc_* must be intact here and must never be reset. */
 typedef struct {
-  uint64_t fc_rx, fc_tx, amp_rx, amp_tx;
+  uint64_t fc_rx, fc_tx;
 } Counters_t;
 
 static Counters_t _counters(const YAWT_Q_Context_t *con) {
   Counters_t c;
   c.fc_rx = con->stats.fc_rx_bytes;
   c.fc_tx = con->stats.fc_tx_bytes;
-  c.amp_rx = con->stats.amp_rx_bytes;
-  c.amp_tx = con->stats.amp_tx_bytes;
   return c;
 }
 
@@ -818,13 +814,12 @@ static void _run_two_servers_case(void) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Counter split regression (#4): amp_* freezes at validation, fc_* never resets */
+/* fc meter regression (#4/#11): fc_* counts stream bytes and never resets */
 /* ------------------------------------------------------------------ */
 
 /* The shared tx_count_bytes/rx_count_bytes fields counted wire bytes while
- * pre-validation, stream bytes after, and were zeroed at the seam. The split
- * gives each RFC meter its own field (§8.1 wire vs §4.5/§19.9 stream), and
- * deleting the reset closes the erasure race: a stream frame that overtakes
+ * pre-validation, stream bytes after, and were zeroed at the validation seam.
+ * Deleting the reset closes the erasure race: a stream frame that overtakes
  * the local handshake-completion signal — UDP reordering today, 0-RTT if it
  * is ever implemented — keeps counting.
  *
@@ -834,7 +829,7 @@ static void _run_two_servers_case(void) {
  * before EVT_CONNECTED fired, so the seam assertion is what a reset reintroduction
  * would trip. The rest pins the unit purity on the honest path. */
 static void _run_counter_case(void) {
-  const char *label = "amp/fc counter split";
+  const char *label = "fc meter purity";
   int failures_before = g_failures;
   _case_begin(label);
   Srv_t *srv = _srv_add();
@@ -852,25 +847,10 @@ static void _run_counter_case(void) {
   _pump(t0 + 5.0, _pred_all_connected);
   if (!_pred_all_connected()) { _report("handshake did not complete"); _case_end(); return; }
 
-  /* The seam: bytes counted before validation survive it (the erasure fix).
-   * On the Retry path validation is the token, not handshake completion, so by
-   * EVT_CONNECTED the server's amp pair is already frozen at 0 (the flag is set
-   * before the retried Initial is counted and before the server flight), and
-   * the client's amp_rx is 0 because the Retry is intercepted before the meter.
-   * The client's first Initial is the one pre-validation send. */
+  /* The seam: bytes counted before validation survive it (the erasure fix). */
   _expect(p->cli_at_conn.fc_rx == POKED,
           "fc_rx_bytes was %llu at EVT_CONNECTED, expected poked %llu: the reset is back",
           (unsigned long long)p->cli_at_conn.fc_rx, (unsigned long long)POKED);
-  _expect(p->cli_at_conn.amp_tx > 0, "client sent pre-validation wire but amp_tx froze at 0");
-  _expect(p->cli_at_conn.amp_rx == 0,
-          "client amp_rx is %llu: Retry acceptance should have frozen the meter before any counted packet",
-          (unsigned long long)p->cli_at_conn.amp_rx);
-  _expect(p->srv_at_conn.amp_rx == 0,
-          "server amp_rx is %llu: token accept should have validated before the retried Initial was counted",
-          (unsigned long long)p->srv_at_conn.amp_rx);
-  _expect(p->srv_at_conn.amp_tx == 0,
-          "server amp_tx is %llu: the server flight must go out after token accept",
-          (unsigned long long)p->srv_at_conn.amp_tx);
   _expect(p->srv_at_conn.fc_rx == 0,
           "server fc_rx is %llu before any stream data: wire bytes are polluting it",
           (unsigned long long)p->srv_at_conn.fc_rx);
@@ -902,16 +882,7 @@ static void _run_counter_case(void) {
           "server fc_rx_bytes is %llu, expected 0: CRYPTO handshake bytes must not count",
           (unsigned long long)p->srv_con->stats.fc_rx_bytes);
 
-  /* Frozen: the ADDR_VALIDATED gates hold the amp pair still forever after. */
   Counters_t cli_now = _counters(p->con), srv_now = _counters(p->srv_con);
-  _expect(cli_now.amp_rx == p->cli_at_conn.amp_rx && cli_now.amp_tx == p->cli_at_conn.amp_tx,
-          "client amp pair moved after validation: %llu/%llu -> %llu/%llu",
-          (unsigned long long)p->cli_at_conn.amp_rx, (unsigned long long)p->cli_at_conn.amp_tx,
-          (unsigned long long)cli_now.amp_rx, (unsigned long long)cli_now.amp_tx);
-  _expect(srv_now.amp_rx == p->srv_at_conn.amp_rx && srv_now.amp_tx == p->srv_at_conn.amp_tx,
-          "server amp pair moved after validation: %llu/%llu -> %llu/%llu",
-          (unsigned long long)p->srv_at_conn.amp_rx, (unsigned long long)p->srv_at_conn.amp_tx,
-          (unsigned long long)srv_now.amp_rx, (unsigned long long)srv_now.amp_tx);
 
   /* fc monotonic across and past the seam — nothing decreases, ever. */
   _expect(cli_now.fc_rx >= p->cli_at_conn.fc_rx, "client fc_rx went backwards");
@@ -996,8 +967,8 @@ int main(void) {
   _run_two_clients_case();
   _run_two_servers_case();
 
-  /* #4: the amp/fc split — validation freezes the amp window, flow
-   * control is stream-only, and the seam no longer erases counted bytes. */
+  /* #4/#11: fc is stream-only, and the validation seam no longer erases
+   * counted bytes. */
   _run_counter_case();
 
   gnutls_global_deinit();
