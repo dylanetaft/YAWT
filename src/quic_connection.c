@@ -1739,7 +1739,12 @@ YAWT_Err_t YAWT_q_con_rx(const YAWT_Q_Endpoint_t *ep, uint8_t *data, size_t len,
 
     YAWT_Q_Context_t *con = YAWT_q_con_find_by_cid(&pkt.dest_cid);
     if (con && con->role != ep->role) {
-      // Never cross-dispatch between client and server sockets sharing a process.
+      // Avoid cross dispatch between client\server in single process
+      // Supported, but user should route RX with the appropriate sockets
+      YAWT_LOG(YAWT_LOG_WARN, "discarding packet for %s CID=%s on a %s endpoint",
+               con->role == YAWT_Q_ROLE_SERVER ? "server" : "client",
+               YAWT_q_cid_to_hex(&pkt.dest_cid),
+               ep->role == YAWT_Q_ROLE_SERVER ? "server" : "client");
       continue;
     }
 
