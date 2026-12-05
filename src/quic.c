@@ -337,7 +337,10 @@ static int _encode_long_header(const YAWT_Q_Packet_t *pkt, uint8_t long_packet_t
   return 0;
 }
 
-static int _encode_pkt_initial(YAWT_Q_Packet_t *pkt, size_t *written) {
+/* pad_to_1200: client Initials, and server Initials that are ack-eliciting, must
+ * fill the datagram to 1200 (RFC 9000 §14.1). A server Initial whose only frame
+ * is CONNECTION_CLOSE is not ack-eliciting, so the caller passes 0. */
+static int _encode_pkt_initial(YAWT_Q_Packet_t *pkt, size_t *written, int pad_to_1200) {
   size_t cursor = 0;
   uint64_t n;
   YAWT_Err_t err;
@@ -358,10 +361,13 @@ static int _encode_pkt_initial(YAWT_Q_Packet_t *pkt, size_t *written) {
     cursor += pkt->extra.initial.token_len;
   }
 
-  // Calculate PADDING needed for 1200-byte minimum datagram (RFC 9000 §14.1)
-  // Assume 2-byte varint for Length (always correct when padding is applied)
-  size_t base_total = cursor + 2 + pkt->packet_number_length + pkt->payload_len + 16;
-  size_t padding_len = (base_total < 1200) ? (1200 - base_total) : 0;
+  // PADDING to 1200 when required. Assume a 2-byte Length varint, which is
+  // correct once padding is applied (the datagram is far past 63 bytes).
+  size_t padding_len = 0;
+  if (pad_to_1200) {
+    size_t base_total = cursor + 2 + pkt->packet_number_length + pkt->payload_len + 16;
+    padding_len = (base_total < 1200) ? (1200 - base_total) : 0;
+  }
 
   // Length (varint): pkt_num_len + payload_len + padding + 16 (AEAD tag)
   uint64_t wire_len = pkt->packet_number_length + pkt->payload_len + padding_len + 16;
@@ -1287,7 +1293,7 @@ int YAWT_q_encode_packet(YAWT_Q_Packet_t *pkt,
 
   switch (pkt->type) {
     case YAWT_Q_PKT_TYPE_INITIAL:
-      rc = _encode_pkt_initial(pkt, &written);
+      rc = _encode_pkt_initial(pkt, &written, !pkt->extra.initial.omit_min_padding);
       break;
     case YAWT_Q_PKT_TYPE_0RTT:
       rc = _encode_pkt_0rtt(pkt, &written);

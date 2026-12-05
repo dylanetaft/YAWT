@@ -27,8 +27,8 @@
 
 static int sockfd;
 static YAWT_Q_Crypto_Cred_t *server_cred;
+static YAWT_Q_Endpoint_t server_ep;
 static uint8_t recv_buf[BUF_SIZE];
-static YAWT_Q_Context_t *listener;  // endpoint anchor: scopes con_rx to this server's namespace
 
 // UDP send callback for QUIC.
 // You can implement this with whichever socket library you want -
@@ -250,7 +250,7 @@ static void udp_read_cb(EV_P_ ev_io *w, int revents) {
 
   YAWT_Q_PeerAddr_t peer = { .addr = &from_addr, .len = from_len };
   double now = ev_now(loop);
-  YAWT_q_con_rx(recv_buf, (size_t)nread, server_cred, &peer, now, listener);
+  YAWT_q_con_rx(&server_ep, recv_buf, (size_t)nread, &peer, now);
 }
 
 // QUIC connections need periodic maintenance for retransmissions, timeouts,
@@ -308,14 +308,7 @@ int main(int argc, char *argv[]) {
   // call — the library spins up a connection context when the first packet of
   // a new connection arrives via YAWT_q_con_rx().
   YAWT_q_con_set_event_handler(on_event);
-
-  // The listener anchors this server's CID-lookup namespace. It is not a
-  // connection; incoming Initials create child connections that inherit it.
-  listener = YAWT_q_con_listen();
-  if (!listener) {
-    YAWT_LOG(YAWT_LOG_ERROR, "failed to create server listener");
-    return 1;
-  }
+  server_ep = (YAWT_Q_Endpoint_t){ .role = YAWT_Q_ROLE_SERVER, .cred = server_cred };
 
   YAWT_LOG(YAWT_LOG_INFO, "Starting WebTransport server...");
   // Standard BSD sockets again - a dual-stack IPv6 socket (v6only off below)
@@ -360,7 +353,6 @@ int main(int argc, char *argv[]) {
 
   ev_run(loop, 0);
 
-  YAWT_q_con_free(&listener);
   YAWT_q_crypto_cred_free(&server_cred);
   gnutls_global_deinit();
   close(sockfd);

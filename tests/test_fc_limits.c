@@ -25,13 +25,11 @@
  *
  * Single process over real UDP loopback: each case hosts the client (receiver of
  * the test data, whose §4.1 enforcement is under test) and the server (sender) in
- * one process. This works because CID lookup is generation-namespaced: every
- * endpoint mints a namespace — con_connect for clients, con_listen for server
- * anchors — and con_rx takes the endpoint's anchor as its required `parent`
- * scope. The client's own random DCID is still indexed in _hash_odcid, but under
- * its own generation, so it can no longer shadow the server connection's
- * identical odcid key. The final cases pin that isolation directly: two clients
- * against one server, and two servers, all in one process.
+ * one process. Every connection is indexed solely by its own locally minted
+ * 20-byte CID (no odcid hash table), and con_rx matches connections against the
+ * receiving endpoint's role (YAWT_Q_Endpoint_t). The final cases pin that
+ * coexistence directly: two clients against one server, and two servers, all in
+ * one process.
  *
  * Frame sizing is what makes the ordering observable. The #12 sender splits its
  * stream data into YAWT_Q_STREAM_CHUNK_MAX (1284) byte frames, so a 2568-byte write
@@ -97,14 +95,14 @@ typedef struct {
   uint64_t fc_consumed;
 } Outcome_t;
 
-/* One server endpoint: socket, credentials, and the listener that anchors its
- * CID-lookup namespace. Cases with one server share it across pairs; the
- * two-servers case gives each pair its own. */
+/* One server endpoint: socket, credentials, and endpoint config. Cases with
+ * one server share it across pairs; the two-servers case gives each pair its
+ * own. */
 typedef struct {
   int fd;
   struct sockaddr_in sa;
   YAWT_Q_Crypto_Cred_t *cred;
-  YAWT_Q_Context_t *listener;
+  YAWT_Q_Endpoint_t ep;
 } Srv_t;
 
 /* Snapshot of the two §4.5 flow-control counters (C_BUGS_ADDRESSED.md #4), taken
@@ -126,8 +124,9 @@ typedef struct {
   int cli_fd;
   struct sockaddr_in cli_sa;
   YAWT_Q_Crypto_Cred_t *cred;
+  YAWT_Q_Endpoint_t ep;
   Srv_t *srv;                     /* server endpoint this client talks to */
-  YAWT_Q_Context_t *con;          /* client con; NULL once closed/freed */
+  YAWT_Q_Context_t *con;          /* client con; captured from events, NULL once closed/freed */
   int connected;
   uint64_t expect_bytes;
   int split_writes;               /* sender: one con_send_stream per CHUNK, or one call for all */
@@ -150,7 +149,6 @@ static int g_nsrv;
 
 static Pair_t g_pairs[MAX_PAIRS];
 static int g_npairs;
-static Pair_t *g_connecting;      /* con_connect fires EVT_TX before it returns */
 
 static uint8_t g_payload[4096];
 static int g_failures;
@@ -190,17 +188,13 @@ static void _expect(int cond, const char *fmt, ...) {
 /* One event handler for every connection in the process               */
 /* ------------------------------------------------------------------ */
 
-/* Map a con to its pair. Client cons are known pointers. A server con is
- * identified by the address it talks to — each client owns a distinct loopback
- * socket. During con_connect the new client con fires EVT_TX before the caller
- * can store the pointer, so g_connecting adopts it. */
+/* Map a con to its pair. Client cons are captured from their initial EVT_TX
+ * via endpoint_user_data. A server con is identified by the address it talks
+ * to — each client owns a distinct loopback socket. */
 static Pair_t *_pair_for(YAWT_Q_Context_t *con) {
+  if (!con) return NULL;
   for (int i = 0; i < g_npairs; i++) {
     if (g_pairs[i].con == con || g_pairs[i].srv_con == con) return &g_pairs[i];
-  }
-  if (g_connecting && con->role == YAWT_Q_ROLE_CLIENT) {
-    g_connecting->con = con;
-    return g_connecting;
   }
   if (con->peer_addr.addr && con->peer_addr.len == sizeof(struct sockaddr_in)) {
     const struct sockaddr_in *pa = (const struct sockaddr_in *)con->peer_addr.addr;
@@ -214,25 +208,23 @@ static Pair_t *_pair_for(YAWT_Q_Context_t *con) {
   return NULL;
 }
 
-/* A stateless Retry / INVALID_TOKEN is emitted by the LISTENER, not a connection:
- * the whole point is that no connection exists yet. The listener has no
- * peer_addr, so _pair_for cannot route it. Match it to its server endpoint by
- * pointer and send on that socket. */
-static Srv_t *_srv_for_listener(const YAWT_Q_Context_t *con) {
-  for (int i = 0; i < g_nsrv; i++) {
-    if (g_srvs[i].listener == con) return &g_srvs[i];
-  }
-  return NULL;
-}
-
 static void _on_event(YAWT_Q_Context_t *con, YAWT_Q_EventType_t evt, YAWT_Q_EventParam_t param) {
-  if (evt == YAWT_Q_EVT_TX) {
-    Srv_t *l_srv = _srv_for_listener(con);
+  /* A stateless Retry or INVALID_TOKEN close has con == NULL because no
+   * connection exists yet. Route it to the receiving server socket via
+   * endpoint_user_data. */
+  if (evt == YAWT_Q_EVT_TX && !con) {
+    Srv_t *l_srv = (Srv_t *)param.P_EVT_TX.endpoint_user_data;
     if (l_srv) {
       sendto(l_srv->fd, param.P_EVT_TX.buf, param.P_EVT_TX.len, 0,
              (const struct sockaddr *)param.P_EVT_TX.peer->addr, param.P_EVT_TX.peer->len);
-      return;
     }
+    return;
+  }
+
+  /* Adopt a newly initiated client connection on its first synchronous EVT_TX. */
+  if (evt == YAWT_Q_EVT_TX && con->role == YAWT_Q_ROLE_CLIENT) {
+    Pair_t *cp = (Pair_t *)param.P_EVT_TX.endpoint_user_data;
+    if (cp && !cp->con) cp->con = con;
   }
 
   Pair_t *p = _pair_for(con);
@@ -322,16 +314,11 @@ static void _pump(double deadline, int (*pred)(void)) {
         if (r <= 0) continue;
         YAWT_Q_PeerAddr_t addr = { .addr = &from, .len = fl };
         if (k < g_nsrv) {
-          /* Server socket: cred matters where a connection gets created.
-           * The listener anchors this server's namespace. */
           Srv_t *s = &g_srvs[k];
-          YAWT_q_con_rx(buf, (size_t)r, s->cred, &addr, _now(), s->listener);
+          YAWT_q_con_rx(&s->ep, buf, (size_t)r, &addr, _now());
         } else {
           Pair_t *p = &g_pairs[k - g_nsrv];
-          /* Scope lookup to this client's namespace. Once its con is gone,
-           * just drain the socket — a stray Initial must not mint a server
-           * con under another endpoint's namespace on a client socket. */
-          if (p->con) YAWT_q_con_rx(buf, (size_t)r, NULL, &addr, _now(), p->con);
+          YAWT_q_con_rx(&p->ep, buf, (size_t)r, &addr, _now());
         }
       }
     }
@@ -370,14 +357,13 @@ static void _case_begin(const char *label) {
   g_case = label;
   g_npairs = 0;
   g_nsrv = 0;
-  g_connecting = NULL;
   memset(g_pairs, 0, sizeof(g_pairs));
   memset(g_srvs, 0, sizeof(g_srvs));
   memset(g_payload, 0x5a, sizeof(g_payload));
 }
 
-/* Add a server endpoint: socket, credentials, and a listener anchoring its own
- * CID-lookup namespace. Returns NULL on failure (already reported). */
+/* Add a server endpoint: socket, credentials, and endpoint config. Returns NULL
+ * on failure (already reported). */
 static Srv_t *_srv_add(void) {
   if (g_nsrv >= MAX_PAIRS) { _report("too many servers"); return NULL; }
   Srv_t *s = &g_srvs[g_nsrv++];
@@ -385,8 +371,11 @@ static Srv_t *_srv_add(void) {
   if (s->fd < 0) { _report("could not bind server socket: %s", strerror(errno)); return NULL; }
   s->cred = YAWT_q_crypto_cred_new(g_cert, g_key, g_cert);
   if (!s->cred) { _report("server credentials failed"); return NULL; }
-  s->listener = YAWT_q_con_listen();
-  if (!s->listener) { _report("YAWT_q_con_listen failed"); return NULL; }
+  s->ep = (YAWT_Q_Endpoint_t){
+    .role = YAWT_Q_ROLE_SERVER,
+    .cred = s->cred,
+    .user_data = s,
+  };
   return s;
 }
 
@@ -410,20 +399,23 @@ static void _pair_add(Srv_t *srv, uint64_t conn_limit, uint64_t stream_limit,
   fc.max_data = conn_limit;
   fc.max_stream_data_bidi_remote = stream_limit;
 
+  p->ep = (YAWT_Q_Endpoint_t){
+    .role = YAWT_Q_ROLE_CLIENT,
+    .cred = p->cred,
+    .user_data = p,
+  };
+
   YAWT_Q_Con_Create_Info_t info;
   memset(&info, 0, sizeof(info));
-  info.is_server = 0;
-  info.cred = p->cred;
   info.peer_addr.addr = &srv->sa;
   info.peer_addr.len = sizeof(srv->sa);
   info.hostname = "localhost";
   info.local_fc = &fc;
 
-  g_connecting = p;
-  YAWT_Q_Context_t *con = YAWT_q_con_connect(&info, _now());
-  g_connecting = NULL;
-  if (!con) { _report("YAWT_q_con_connect failed"); return; }
-  p->con = con;
+  if (YAWT_q_con_connect(&p->ep, &info, _now()) != YAWT_Q_OK) {
+    _report("YAWT_q_con_connect failed");
+    return;
+  }
 }
 
 /* The receiver advertised tight limits in its transport parameters. Overstate
@@ -497,10 +489,8 @@ static void _case_end(void) {
     if (p->cred) YAWT_q_crypto_cred_free(&p->cred);
     if (p->cli_fd >= 0) close(p->cli_fd);
   }
-  /* Listeners outlive their connections: free them after the cons above. */
   for (int i = 0; i < g_nsrv; i++) {
     Srv_t *s = &g_srvs[i];
-    if (s->listener) YAWT_q_con_free(&s->listener);
     if (s->cred) YAWT_q_crypto_cred_free(&s->cred);
     if (s->fd >= 0) close(s->fd);
   }
@@ -702,15 +692,12 @@ static void _run_loss_case(void) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Namespace regression: two clients, one server, one process          */
+/* Coexistence regression: two clients, one server, one process        */
 /* ------------------------------------------------------------------ */
 
-/* Each client's random DCID is indexed in _hash_odcid by both the client itself
- * and its server connection — identical CID bytes, deliberately. Before CID
- * lookup was generation-namespaced, the client's entry shadowed the server's
- * and the handshake could never complete in one process. Two clients make the
- * isolation structural: distinct client generations, one shared server
- * namespace, and both deliveries must be complete and correctly addressed. */
+/* Two clients talking to one server in a single process. Every connection is
+ * indexed only by its locally minted CID and dispatched only on an endpoint of
+ * matching role; both handshakes and deliveries must complete cleanly. */
 static void _expect_full_delivery(const Pair_t *p, char tag) {
   Outcome_t snap;
   _snapshot(p, &snap);
@@ -766,11 +753,10 @@ static void _run_two_clients_case(void) {
   if (g_failures == failures_before) printf("PASS [%s]\n", label);
 }
 
-/* Two server endpoints in one process, each with its own listener. The odcid
- * key bytes are client-chosen, so if both servers shared one namespace a DCID
- * reused toward the second server would route to the first server's connection
- * (HASH_FIND returns the first-added match). Distinct listener generations make
- * that impossible by construction; this case pins the minting and coexistence. */
+/* Two server endpoints in one process, each on its own UDP socket. Every
+ * connection is indexed solely by its locally minted 20-byte CID, and
+ * stateless Retry replies route back to the receiving socket via
+ * endpoint_user_data. */
 static void _run_two_servers_case(void) {
   const char *label = "two servers, one process";
   int failures_before = g_failures;
@@ -778,9 +764,6 @@ static void _run_two_servers_case(void) {
   Srv_t *srv_a = _srv_add();
   Srv_t *srv_b = _srv_add();
   if (!srv_a || !srv_b) { _case_end(); return; }
-
-  _expect(srv_a->listener->cid.generation != srv_b->listener->cid.generation,
-          "both server listeners share one namespace");
 
   YAWT_q_con_set_event_handler(_on_event);
   _pair_add(srv_a, BIG, BIG, MULTIFRAME, 0);

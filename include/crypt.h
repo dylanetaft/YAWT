@@ -334,16 +334,28 @@ void YAWT_q_crypto_note_peer_initial_scid(YAWT_Q_Crypto_t *crypto, const YAWT_Q_
  * @ingroup QUIC_Internal
  * @brief Whether a Source Connection ID differs from the recorded first Initial.
  * @param crypto The crypto object.
- * @param scid The Source Connection ID of a packet just unprotected.
+ * @param scid The Source Connection ID from the long header. Cleartext; the
+ *             caller compares it before unprotect.
  * @return 1 if a first Initial SCID is already recorded and this one differs in
  *         length or bytes. 0 if none is recorded yet, or this one matches.
  * @note 0 means nothing is recorded yet, which is the first Initial itself.
- *       A Handshake cannot reach the caller before that: its keys are installed
- *       while handling the Initial. The caller discards on 1 (§7.2) and does
- *       not adopt from it.  YAWT_q_crypto_note_peer_initial records the first initial.
+ *       The caller discards on 1 (§7.2) and does not adopt from it. Recording
+ *       happens only after that first Initial unprotects.
  */
 int YAWT_q_crypto_peer_initial_scid_differs(const YAWT_Q_Crypto_t *crypto,
                                             const YAWT_Q_Cid_t *scid);
+
+/**
+ * @internal
+ * @ingroup QUIC_Internal
+ * @brief Whether a first Initial Source Connection ID has been recorded.
+ * @param crypto The crypto object.
+ * @return 1 if recorded, 0 otherwise.
+ * @note Set only when the peer's first Initial is unprotected and processed,
+ *       on both sides. On the client it doubles as the "a server Initial was
+ *       received and processed" marker for the §17.2.5.2 Retry-discard rule.
+ */
+int YAWT_q_crypto_peer_initial_scid_seen(const YAWT_Q_Crypto_t *crypto);
 
 /**
  * @internal

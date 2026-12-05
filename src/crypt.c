@@ -905,8 +905,10 @@ int YAWT_q_crypto_random_nonce(void *buf, size_t len) {
 // For a client: secret_read = server secret, secret_write = client secret.
 int YAWT_q_crypto_derive_initial_keys(YAWT_Q_Crypto_t *crypto,
                                        const YAWT_Q_Cid_t *dcid) {
-  // RFC 9000 §7.2 — client DCID must be at least 8 bytes
-  if (dcid->len < 8) return -1;
+  // RFC 9000 §7.2 requires >= 8 bytes for a client's first Initial DCID
+  // (enforced on server ingress and token open), but a server-chosen Retry
+  // SCID may be 0..20 bytes (RFC 9000 §17.2.5, RFC 9001 §5.2).
+  if (!crypto || !dcid || dcid->len > YAWT_Q_CID_LEN) return -1;
   // RFC 9001 §5.2 initial keys are always derived 
   // using HKDF-SHA256 with AES-128-GCM
   YAWT_Q_Level_Keys_t *keys = &crypto->level_keys[YAWT_Q_LEVEL_INITIAL];
@@ -1241,6 +1243,10 @@ int YAWT_q_crypto_peer_initial_scid_differs(const YAWT_Q_Crypto_t *crypto,
   return memcmp(scid->id, crypto->peer_initial_scid.id, scid->len) != 0;
 }
 
+int YAWT_q_crypto_peer_initial_scid_seen(const YAWT_Q_Crypto_t *crypto) {
+  return (crypto && crypto->have_peer_initial_scid) ? 1 : 0;
+}
+
 int YAWT_q_crypto_tp_error(const YAWT_Q_Crypto_t *crypto) {
   return crypto ? crypto->tp_error : 0;
 }
@@ -1479,6 +1485,8 @@ YAWT_Q_RetryToken_Result_t YAWT_q_crypto_retry_token_open(const uint8_t *token, 
       return YAWT_Q_RETRY_TOKEN_INVALID;
   }
 
+  // RFC 9000 §7.2: the client's original DCID must be at least 8 bytes.
+  if (tok.odcid.len < 8) return YAWT_Q_RETRY_TOKEN_INVALID;
   if (tok.scid.len == 0) return YAWT_Q_RETRY_TOKEN_INVALID;
   if (tok.scid.len == tok.odcid.len && memcmp(tok.scid.id, tok.odcid.id, tok.scid.len) == 0)
     return YAWT_Q_RETRY_TOKEN_INVALID;

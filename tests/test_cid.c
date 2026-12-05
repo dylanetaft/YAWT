@@ -72,11 +72,11 @@ static void test_con_create_rejects_overlong(void) {
   YAWT_Q_Con_Create_Info_t info;
   memset(&info, 0, sizeof(info));
   info.peer_cid.len = 21;
-  TEST_ASSERT_NULL(YAWT_q_con_create(&info));
+  TEST_ASSERT_NULL(YAWT_q_con_create(&info, 0.0));
 
   memset(&info, 0, sizeof(info));
   info.original_dcid.len = 21;
-  TEST_ASSERT_NULL(YAWT_q_con_create(&info));
+  TEST_ASSERT_NULL(YAWT_q_con_create(&info, 0.0));
 }
 
 void test_cid_register(void) {

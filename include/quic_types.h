@@ -217,7 +217,8 @@ typedef struct {
  * @ingroup QUIC_Internal
  * @brief Outcome of opening a token carried on an inbound Initial.
  * @note The server branches on this: mint a fresh Retry, accept the connection,
- *       or reject with INVALID_TOKEN. RFC 9000 §8.1.2 / §8.1.3.
+ *       or send one stateless INVALID_TOKEN close and stop. RFC 9000 §8.1.2 /
+ *       §8.1.3. That close creates no connection and enters no closing period.
  */
 typedef enum {
   YAWT_Q_RETRY_TOKEN_EMPTY = 0, /* no token, or one too short to classify: send a Retry */
@@ -260,6 +261,10 @@ typedef struct {
     struct {
       uint64_t token_len;
       uint8_t *token;
+      /* Send-only. 0 (the memset default) pads an Initial datagram to 1200.
+       * Set to skip that pad: a server CONNECTION_CLOSE Initial is not
+       * ack-eliciting, so §14.1 does not require it. */
+      uint8_t omit_min_padding;
     } initial;
     struct {
       uint8_t spin_bit;
@@ -744,6 +749,7 @@ typedef union {
     const uint8_t *buf;
     size_t len;
     const YAWT_Q_PeerAddr_t *peer;
+    void *endpoint_user_data;     // copied from YAWT_Q_Endpoint_t.user_data
   } P_EVT_TX;
 
   struct {

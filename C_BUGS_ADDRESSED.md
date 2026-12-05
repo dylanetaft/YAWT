@@ -71,7 +71,12 @@ API/event mistakes or narrow edge cases.
 | 36 | WT capsules `src/wt.c` | `CLOSE_SESSION` application error code was parsed as a varint; draft-15 §6 says 32-bit big-endian | High | Fixed in C | `09bfee3` |
 | 37 | QUIC `src/quic.c` | A frame of unknown type closed with `PROTOCOL_VIOLATION`; RFC 9000 §12.4 requires `FRAME_ENCODING_ERROR` | High (MUST) | Fixed in C: `FRAME_ENCODING_ERROR`, reporting the offending frame type (§19.19) | `298e214` |
 | 38 | QUIC `src/quic_connection.c` | In a multi-chunk write, every STREAM frame after the first carries twice its intended offset, so the stream never reassembles | High | Fixed in C: encoder base hoisted above the chunking loop, covered by `tests/test_fc_limits.c` | `31c0b99` |
-| 39 | QUIC `src/quic_connection.c` | The client's own odcid entry in the process-wide `_hash_odcid` shadows the server connection's identical key, so one process cannot host both ends of a connection | High | Fixed in C: generation-namespaced composite CID keys (`YAWT_Q_CidKey_t`); `con_listen` anchors server endpoints, `con_rx`/`find_by_cid` require a parent scope; `tests/test_fc_limits.c` now single-process with two-clients and two-servers regression cases | `d031d72` |
+| 39 | QUIC `src/quic_connection.c` | The client's own odcid entry in the process-wide `_hash_odcid` shadows the server connection's identical key, so one process cannot host both ends of a connection | High | Fixed in C (`d031d72`), later simplified (uncommitted): mandatory Retry removed the need for `_hash_odcid`, so `YAWT_Q_CidKey_t`/`generation`/`con_listen`/`parent` were replaced by `_hash_cid`-only lookup on locally minted 20-byte CIDs plus `YAWT_Q_Endpoint_t` role gating; `tests/test_fc_limits.c` keeps both single-process coexistence cases | `d031d72` |
+| 40 | QUIC `src/quic_connection.c` | Server Initial with a zero-length SCID fails `initial_source_connection_id` TP validation with `TRANSPORT_PARAMETER_ERROR` | Medium | Fixed in C (uncommitted): record and adopt peer's first Initial SCID regardless of length (§5.1 / §7.2 / §7.3); `tests/test_retry.c` | RFC 9000 §5.1 / §7.2 / §7.3 |
+| 41 | QUIC `src/quic_connection.c`, `src/crypt.c` | Client accepted a Retry after already processing a server Initial (§17.2.5.2), and server did not discard subsequent Initials with a changed SCID (§7.2) | High | Fixed in C (uncommitted): discard Retry once `YAWT_q_crypto_peer_initial_scid_seen()` is set; discard changed-SCID Initials on cleartext SCID before unprotect on both sides without pinning on failed AEAD; `tests/test_retry.c` | RFC 9000 §7.2 / §17.2.5.2 |
+| 42 | QUIC `src/crypt.c`, `src/quic_connection.c` | Client Initial key derivation rejected `<8`-byte Retry SCIDs (§17.2.5 / RFC 9001 §5.2), while server Retry ingress and token-open accepted `<8`-byte client Initial DCIDs (§7.2) | Medium | Fixed in C (uncommitted): `YAWT_q_crypto_derive_initial_keys` accepts 0–20 byte CIDs; server discards first Initials with `dest_cid.len < 8` and `retry_token_open` rejects `odcid.len < 8`; `tests/test_retry.c` | RFC 9000 §7.2 / §17.2.5; RFC 9001 §5.2 |
+| 43 | QUIC `src/quic_connection.c` | Client `YAWT_q_con_rx` had no role gate: unknown-DCID Initials entered the server Retry / accept path, clients applied the server `<1200`-byte discard rule, and NULL/empty `peer_addr` could seal an unbound Retry token | High | Fixed in C (uncommitted): `YAWT_Q_Endpoint_t` gates `<1200` discard, Retry/accept, and connection lookup by role; `con_rx` requires valid `ep` and non-empty `peer_addr` and returns `YAWT_Err_t`; `tests/test_retry.c` | RFC 9000 §8.1.4 / §14.1 |
+| 44 | QUIC `src/quic_connection.c` | Server connection created from a valid Retry token whose Initial fails AEAD kept `stats.last_rx == 0`, so idle timeout never reaped it; `_maint_ping` could also fire before handshake completion | Medium | Fixed in C (uncommitted): `YAWT_q_con_create` arms `stats.last_rx = now` at birth; `_maint_ping` requires `last_tx != 0` and handshake completion; `tests/test_retry.c` | `tests/test_retry.c` |
 
 Rust-only fuzz bugs found after stream freeing was added (local-stream
 resurrection, `8768142`; a finished HTTP/3 stream treated as a pending
@@ -268,16 +273,23 @@ connection is created only from a packet carrying a valid Retry token
 (`quic_connection.c`, the `RETRY_TOKEN_VALID` accept path), which stamps
 `YAWT_Q_STATE_ADDR_VALIDATED` at birth. A first Initial with no (or a foreign)
 token never creates a connection — the server replies with a single small
-stateless Retry datagram and drops. That Retry is the only pre-validation
-server output, and it is bounded by the one Initial that provoked it, so the
-3× limit holds by construction. There is no `retry_policy` knob to disable
-Retry, so the old `role == SERVER && !ADDR_VALIDATED` branch was unreachable.
+stateless Retry datagram and returns from the datagram. A token this process
+minted that fails to open gets one stateless CONNECTION_CLOSE(INVALID_TOKEN)
+Initial, not padded to 1200 (the close is not ack-eliciting), and the datagram
+ends there. A server Initial in a datagram under 1200 bytes is discarded,
+including when a leading `0x00` has moved the packet off offset 0; the client
+is not closed. Those are the only pre-validation server outputs, each bounded
+one-for-one by a received ≥1200-byte Initial that provoked it, so the 3× limit
+holds by construction.
+There is no `retry_policy` knob to disable Retry, so the old
+`role == SERVER && !ADDR_VALIDATED` branch was unreachable.
 
 The `amp_rx_bytes` / `amp_tx_bytes` meters, their `!ADDR_VALIDATED` gates, and
 the log-only §8.1 stub are deleted. `YAWT_Q_STATE_ADDR_VALIDATED` itself is
 kept (public enum, semantically correct, and the natural gate for the planned
-migration / path-validation work); only its amp-specific reads went away, so
-for now it is written and not read.
+migration / path-validation work); only its amp-specific reads went away — the
+one remaining read is the validate-once guard on the Handshake path of the
+receive code, so today it is effectively write-only observability.
 
 **How it was found.** Design review §6.1 #8; reclassified as dead code when
 mandatory Retry landed (`338c2a9`..`ab0ea24`), which post-dated the original
@@ -675,6 +687,164 @@ log redirection, and exit-code protocol are gone) and adds two isolation cases:
 server namespace) and "two servers, one process" (two listeners with distinct
 generations). Both handshakes complete and both deliveries arrive complete and
 correctly addressed in each.
+
+**Follow-up (uncommitted).** Once mandatory Retry landed, neither clients nor
+servers needed `_hash_odcid` (a server connection is only created from a
+retried Initial addressed to our advertised 20-byte SCID, never from the
+client's random original DCID). The generation-namespaced `YAWT_Q_CidKey_t`,
+`_hash_odcid`, `YAWT_q_con_listen()`, `is_listener`, and the `parent` parameter
+have been removed. `_hash_cid` is keyed solely on each connection's locally
+minted 20-byte `con->cid`, `con->original_dcid` stays a plain field for Retry
+and TP checks, and `YAWT_q_con_rx` / `YAWT_q_con_connect` take a lightweight
+user-owned `YAWT_Q_Endpoint_t { role, cred, user_data }` with cross-role
+dispatch blocked (`con->role != ep->role`) and `P_EVT_TX.endpoint_user_data`
+routing stateless replies on multi-socket servers. Both single-process
+coexistence cases in `tests/test_fc_limits.c` continue to pass under this model.
+
+#### 40. Zero-length server SCID hard-fails the client
+
+**Symptom.** A server whose first Initial chose a zero-length Source Connection
+ID — legal per §5.1, and §7.3 requires the `initial_source_connection_id` TP
+(0x0f) with a zero-length value — made the client close the connection with
+TRANSPORT_PARAMETER_ERROR. The §7.2 adoption block gated on
+`pkt.src_cid.len > 0`, so `have_peer_initial_scid` was never set, and the
+fail-closed TP check ("no observed first-Initial SCID, cannot validate 0x0f")
+fired against a correct peer. Introduced by `ab0ea24` together with the
+fail-closed check; the pre-existing conjunctive comparison passed silently.
+
+**Fix.** Record the peer's first Initial SCID regardless of length, and adopt
+it as `peer_cid` even when the length is 0 (§7.2). `YAWT_q_con_update_peer_cid`
+still rejects an empty CID; that is a later-update API, not handshake adoption.
+Outgoing long-header and 1-RTT encoding already write zero DCID bytes. The TP
+comparison then matches a zero-length 0x0f, and a later Initial with a different
+SCID is discarded per §7.2 without closing.
+
+**Tests.** `test_client_records_zero_length_server_initial_scid`: the
+zero-length server Initial is adopted (`peer_cid.len == 0`), and a subsequent
+Initial carrying a different SCID is discarded rather than adopted or closed.
+
+**How it was found.** Review of `ab0ea24`..`6b865d9` against RFC 9000 §5.1 /
+§7.3 / §18.2.
+
+#### 41. Retry-after-Initial and changed-SCID-Initial discard rules unenforced
+
+**Symptom.** Two §7.2 / §17.2.5.2 discard rules had no enforcement point.
+(a) A client that had already processed a server Initial would still accept an
+injected Retry — `_handle_client_retry` checked only "have I spent my one
+Retry" — letting an on-path attacker redirect the Destination Connection ID
+mid-handshake. (b) A server did not discard subsequent Initials carrying a
+different Source Connection ID; only the client side had the rule.
+
+**Fix.** (a) `_handle_client_retry` also discards when the peer's first
+Initial SCID is recorded — a marker set only when that Initial is unprotected
+and processed, exposed as `YAWT_q_crypto_peer_initial_scid_seen()`. (b) The
+SCID is cleartext, so once it is recorded the differs-check runs before
+unprotect, on both sides. It discards; it does not close. The first SCID is
+not recorded at connection creation: a token-valid Initial whose AEAD fails
+leaves `peer_cid` empty, and the retransmission that does unprotect is the
+one that pins it.
+
+**Tests.** `test_client_discards_retry_after_server_initial` (a well-formed
+Retry with valid integrity is discarded once a server Initial was processed);
+`test_server_discards_initial_with_changed_scid`, with a same-SCID control
+whose CONNECTION_CLOSE is processed — proving the discard is the §7.2 rule and
+not a decrypt failure.
+
+**How it was found.** Review of `ab0ea24`..`6b865d9` against RFC 9000 §7.2 and
+§17.2.5.2.
+
+#### 42. Short Retry SCID rejected on client; short client Initial DCID accepted on server
+
+**Symptom.** Two complementary RFC 9000 §7.2 / §17.2.5 CID-length bugs. (a) A
+server that sends a Retry with a Source Connection ID shorter than 8 bytes
+(including 0 bytes, legal per §17.2.5 and RFC 9001 §5.2) caused the client to
+fail Initial key re-derivation after accepting the Retry. (b) Conversely, a
+server receiving a client's first Initial with a Destination Connection ID
+shorter than 8 bytes (illegal per §7.2) would still mint and send a Retry token
+wrapping that illegal `odcid`, and `YAWT_q_crypto_retry_token_open` did not
+reject `odcid.len < 8`.
+
+**Root cause.** `YAWT_q_crypto_derive_initial_keys()` in `src/crypt.c` enforced
+`dcid->len < 8` unconditionally, conflating the §7.2 client first-Initial DCID
+minimum with general Initial key derivation (which must accept any 0–20 byte
+server-chosen Retry SCID). Meanwhile, server Retry ingress in `YAWT_q_con_rx`
+and `YAWT_q_crypto_retry_token_open` had no `< 8` check on the client's first
+Initial DCID.
+
+**Fix.** `YAWT_q_crypto_derive_initial_keys()` now accepts any legal CID length
+`0..20`. Server Retry ingress discards a tokenless/foreign-token Initial when
+`pkt.dest_cid.len < 8`, and `YAWT_q_crypto_retry_token_open()` rejects any
+token with `tok.odcid.len < 8` as `YAWT_Q_RETRY_TOKEN_INVALID`. In the same
+Retry-handling pass, `_handle_client_retry` now allocates the token buffer and
+derives the new Initial keys before mutating `peer_cid` / `retry_token` /
+`used_retry`, and `_drain_tx` deducts the Retry token and its varint overhead
+from the Initial packet payload budget so encoded packets stay within
+`YAWT_Q_MAX_PKT_SIZE`.
+
+**Tests.** `test_client_accepts_short_retry_scid` (0-byte Retry SCID accepted
+and Initial resent) and `test_server_rejects_short_client_odcid` (4-byte DCID
+discarded with no Retry; sealed token with 4-byte `odcid` rejected on open) in
+`tests/test_retry.c`.
+
+**How it was found.** Review of Retry ingress and key derivation against RFC
+9000 §7.2 / §17.2.5 and RFC 9001 §5.2.
+
+#### 43. Client `YAWT_q_con_rx` entered server Retry/accept path and allowed unbound `peer_addr`
+
+**Symptom.** `YAWT_q_con_rx` did not distinguish client and server endpoints
+when handling Initial packets: (a) a client socket receiving an Initial with an
+unknown DCID entered the server Retry / `INVALID_TOKEN` / accept branch and
+could emit server Retry packets or spawn server connections; (b) clients also
+applied the server-only §14.1 `< 1200`-byte Initial discard rule; and (c)
+passing a NULL or empty `peer_addr` was tolerated instead of rejected, which
+would seal a Retry token bound to an empty address (§8.1.4).
+
+**Root cause.** `YAWT_q_con_rx` only took `parent` for namespace scoping and
+checked `!con && pkt.type == YAWT_Q_PKT_TYPE_INITIAL` without checking endpoint
+role, and fell back to `addr = NULL, addr_len = 0` when `peer_addr` was absent.
+
+**Fix.** Replaced `parent`/`YAWT_q_con_listen()` with a required
+`const YAWT_Q_Endpoint_t *ep` carrying `{ role, cred, user_data }`, and made
+`YAWT_q_con_rx` return `YAWT_Err_t`. `con_rx` now validates `ep` (client or
+server role), non-empty `peer_addr`, and non-NULL `data` (returning
+`YAWT_Q_ERR_INVALID_PARAM`), guards against cross-role connection dispatch
+(`con->role != ep->role`), restricts both the `< 1200`-byte Initial discard and
+the Retry/accept path to `ep->role == YAWT_Q_ROLE_SERVER`, and passes
+`con = NULL` with `ep->user_data` in `P_EVT_TX.endpoint_user_data` for
+stateless Retry / `INVALID_TOKEN` replies. `YAWT_q_con_connect` likewise takes
+`const YAWT_Q_Endpoint_t *ep` (requiring `YAWT_Q_ROLE_CLIENT`) and returns
+`YAWT_Err_t`.
+
+**Tests.** `test_client_ignores_unknown_dcid_initial` and
+`test_con_rx_rejects_missing_endpoint_and_peer` in `tests/test_retry.c`.
+
+**How it was found.** Review of `YAWT_q_con_rx` server/client dispatch paths
+and endpoint lifecycle refactor.
+
+#### 44. Zombie server connections from inert retried Initials never timed out
+
+**Symptom.** If a peer sent a valid Retry token in a retried Initial whose
+ciphertext failed AEAD (or never sent another valid packet), the server created
+a `YAWT_Q_Context_t` that stayed in `_hash_cid` forever and was never reaped by
+`YAWT_q_con_maintain()`. Separately, `_maint_ping` could enqueue keepalive
+PINGs before the handshake completed or before any packet had been sent.
+
+**Root cause.** `YAWT_q_con_create()` left `con->stats.last_rx` at `0`, and
+`_maint_kill()` skips idle-timeout checks whenever `last_rx == 0` (waiting for
+the first successfully unprotected packet to populate it). If that first packet
+never unprotected, the idle timer was never armed.
+
+**Fix.** `YAWT_q_con_create()` now takes `double now` and initializes
+`con->stats.last_rx = now` at connection birth so idle timeout always runs.
+`_maint_ping()` now requires both `con->stats.last_tx != 0` and
+`YAWT_q_crypto_is_handshake_complete(con->crypto)` before emitting keepalive
+PINGs.
+
+**Tests.** `test_server_zombie_after_inert_retried_initial_times_out` in
+`tests/test_retry.c`.
+
+**How it was found.** Review of server connection creation on the `RETRY_TOKEN_VALID`
+path after deferring SCID recording until AEAD success (#41).
 
 ### HTTP/3
 

@@ -21,45 +21,23 @@
 /**
  * @internal
  * @ingroup QUIC_Internal
- * @brief A CID namespaced by endpoint generation — composite hash key.
- * @note The generation isolates endpoints sharing the process-wide CID hash
- *       tables (e.g. a client and a server in one process): every endpoint
- *       mints one — con_connect for clients, con_listen for server anchors —
- *       and server children inherit their listener's generation via con_rx.
- *       Hash key bytes are generation + cid.id[0..len): keylen = 8 + cid.len.
- *       The trailing len byte is OUTSIDE the hashed bytes (variable-length
- *       keys are distinguished by keylen, same as bare-CID hashing) — never
- *       use sizeof(YAWT_Q_CidKey_t) as keylen (padding/len would collide).
- *       Generation is a monotonic counter, deliberately NOT the CID: it must
- *       stay fixed across future CID rotation (RFC 9000 §5.1.1). On rotation,
- *       re-hash the cid key (HASH_DELETE -> update cid.id -> HASH_ADD);
- *       the generation rides along unchanged.
- */
-typedef struct {
-  uint64_t generation;
-  YAWT_Q_Cid_t cid;  /* id[20] then len */
-} YAWT_Q_CidKey_t;
-
-/**
- * @internal
- * @ingroup QUIC_Internal
  * @brief A QUIC connection.
  * @note Owned by the QUIC layer (created in con_create, destroyed in con_free).
- *       Indexed in global CID hash tables; found via con_find_by_cid.
+ *       Indexed in global CID hash table; found via con_find_by_cid.
  *       Threading: NOT thread-safe — one libev loop drives all connections. All
  *       fields are mutated only on that thread, synchronously with con_rx / con_maintain.
  *       Most fields are QUIC-internal; `user_data[]` is the app's per-slot array.
  */
 struct YAWT_Q_Context_t {
-  YAWT_Q_CidKey_t cid;
+  YAWT_Q_Cid_t cid;
   YAWT_Q_Cid_t peer_cid;
-  YAWT_Q_CidKey_t original_dcid;  // client's random DCID from first Initial (temporary index)
+  YAWT_Q_Cid_t original_dcid;     // client's random DCID from first Initial (Retry tag / TP validation; cleared once handshake completes)
   uint32_t version;
   ANB_Slab_t *recv_buffer;
   ANB_Slab_t *tx_buffer;            // queued YAWT_Q_WireFrame_t, flushed by con_maintain
   UT_hash_handle hh_cid;
-  UT_hash_handle hh_odcid;
   YAWT_Q_PeerAddr_t peer_addr;
+  void *endpoint_user_data;         // opaque app pointer copied from YAWT_Q_Endpoint_t.user_data
   YAWT_Q_Crypto_t *crypto;
   ANB_Slab_t *stream_rx;            // out-of-order RX: YAWT_Q_Frame_BufferedStream_t items
   ANB_Slab_t *stream_userdata;      // YAWT_Q_StreamUserData_t per open stream
@@ -80,7 +58,6 @@ struct YAWT_Q_Context_t {
    * packet (PN 0) is not a sample; a later higher PN is. A reorder does
    * not move it. */
   uint64_t largest_acked[4];
-  bool is_listener;               /* endpoint anchor from con_listen: no crypto/slabs/hash registration, never maintained, emits no events */
   YAWT_Q_ConnectionStats_t stats;   // byte counters
   void *user_data[YAWT_UD_COUNT];   // opaque per-slot state; QUIC never dereferences
   uint64_t close_code;              // recorded by close triggers, emitted once by con_free

@@ -18,9 +18,9 @@
 
 static int sockfd;
 static YAWT_Q_Crypto_Cred_t *client_cred;
+static YAWT_Q_Endpoint_t client_ep;
 static uint8_t recv_buf[BUF_SIZE];
 static struct ev_loop *main_loop;
-static YAWT_Q_Context_t *g_con;  // our connection — scopes con_rx to our namespace
 
 static char req_host[256];
 static char req_path[2048];
@@ -145,7 +145,7 @@ static void udp_read_cb(EV_P_ ev_io *w, int revents) {
 
   YAWT_Q_PeerAddr_t peer = { .addr = &from_addr, .len = from_len };
   double now = ev_now(loop);
-  YAWT_q_con_rx(recv_buf, (size_t)nread, client_cred, &peer, now, g_con);
+  YAWT_q_con_rx(&client_ep, recv_buf, (size_t)nread, &peer, now);
 }
 
 static void maintain_cb(EV_P_ ev_timer *w, int revents) {
@@ -236,25 +236,22 @@ int main(int argc, char *argv[]) {
   }
 
   YAWT_q_con_set_event_handler(on_event);
+  client_ep = (YAWT_Q_Endpoint_t){ .role = YAWT_Q_ROLE_CLIENT, .cred = client_cred };
 
   YAWT_Q_Con_Create_Info_t info;
   memset(&info, 0, sizeof(info));
-  info.is_server = 0;
-  info.cred = client_cred;
   info.peer_addr = (YAWT_Q_PeerAddr_t){ .addr = &server_addr, .len = sizeof(server_addr) };
   info.hostname = req_host;
 
   main_loop = ev_default_loop(0);
   double now = ev_now(main_loop);
 
-  YAWT_Q_Context_t *con = YAWT_q_con_connect(&info, now);
-  if (!con) {
+  if (YAWT_q_con_connect(&client_ep, &info, now) != YAWT_Q_OK) {
     fprintf(stderr, "failed to initiate QUIC connection\n");
     freeaddrinfo(res);
     close(sockfd);
     return 1;
   }
-  g_con = con;
 
   freeaddrinfo(res);
 

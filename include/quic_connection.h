@@ -31,6 +31,20 @@ typedef struct YAWT_Q_PeerAddr_t {
 
 /**
  * @ingroup QUIC_Connection
+ * @brief Socket-level endpoint configuration passed to con_connect / con_rx.
+ * @note Owned by userspace (typically stack or static alongside the UDP socket);
+ *       no heap allocation or free is needed. QUIC never retains a pointer to
+ *       the struct itself — only the opaque @p user_data pointer value is copied
+ *       onto connections and echoed back in P_EVT_TX.endpoint_user_data.
+ */
+typedef struct YAWT_Q_Endpoint_t {
+  YAWT_Q_Con_Role_t role;      // YAWT_Q_ROLE_SERVER or YAWT_Q_ROLE_CLIENT
+  YAWT_Q_Crypto_Cred_t *cred;  // credentials for new connections on this endpoint
+  void *user_data;             // opaque app pointer (e.g., socket fd / app struct)
+} YAWT_Q_Endpoint_t;
+
+/**
+ * @ingroup QUIC_Connection
  * @brief A QUIC connection.
  * @note Definition in impl/quic_types.h — include it to access fields directly.
  */
@@ -48,7 +62,7 @@ typedef struct YAWT_Q_Con_Create_Info_t {
   YAWT_Q_PeerAddr_t peer_addr;
   YAWT_Q_FlowControl_t *local_fc;  // NULL = use global defaults
   const char *hostname;            // SNI hostname for client connections (NULL for server)
-  uint64_t generation;             // internal namespace hook: populated by con_connect / con_rx; leave zero-initialized
+  void *endpoint_user_data;        // opaque app pointer from YAWT_Q_Endpoint_t.user_data
   /* Server Retry: the Source Connection ID we advertised in the Retry, recovered
    * from the opened token. con_create mints a random CID when len == 0 (the
    * pre-retry path); a non-zero length both fixes this connection's CID — so the
@@ -84,49 +98,36 @@ typedef struct {
  * @details This is created in response to an incoming quic packet
  * with an unrecognized CID, managed by the QUIC library
  * @param info Connection creation parameters.
+ * @param now Current time (e.g., from ev_now()), used to arm the idle timer at birth.
  * @return Pointer to the new connection, or NULL on failure.
  * @note Registers it in the CID hash. Lifetime: until YAWT_q_con_free.
  */
-YAWT_Q_Context_t *YAWT_q_con_create(YAWT_Q_Con_Create_Info_t *info);
+YAWT_Q_Context_t *YAWT_q_con_create(YAWT_Q_Con_Create_Info_t *info, double now);
 
 /**
  * @ingroup QUIC_Connection
  * @brief Initiate a QUIC connection as a client.
- * @param info Connection creation parameters (is_server=0, peer_addr=server, hostname=SNI).
+ * @param ep Client endpoint configuration (role must be YAWT_Q_ROLE_CLIENT;
+ *        supplies credentials and opaque endpoint_user_data).
+ * @param info Connection parameters (peer_addr=server, hostname=SNI, optional
+ *        local_fc). Role, cred, and endpoint_user_data are taken from @p ep.
  * @param now Current time (e.g., from ev_now()).
- * @return Pointer to the new connection, or NULL on failure.
- * @note Generates a random DCID, mints a fresh endpoint generation (namespace
- *       for CID lookup), creates the connection, derives initial keys,
- *       starts the TLS handshake (producing ClientHello), and emits the first
- *       Initial packet via EVT_TX. The event handler must be installed before calling.
+ * @return YAWT_Q_OK on success, or an error code (e.g., YAWT_Q_ERR_INVALID_PARAM,
+ *         YAWT_Q_ERR_ALLOC, YAWT_Q_ERR_INTERNAL_ERROR).
+ * @note The connection is owned by the QUIC layer; userspace interacts with it
+ *       through the event handler (starting with the initial EVT_TX fired
+ *       synchronously before this function returns, through EVT_CLOSE).
  */
-YAWT_Q_Context_t *YAWT_q_con_connect(YAWT_Q_Con_Create_Info_t *info, double now);
+YAWT_Err_t YAWT_q_con_connect(const YAWT_Q_Endpoint_t *ep,
+                              const YAWT_Q_Con_Create_Info_t *info, double now);
 
 /**
  * @ingroup QUIC_Connection
- * @brief Create a server endpoint anchor (listener).
- * @return Pointer to the listener, or NULL on allocation failure.
- * @note A listener is not a connection: it has no peer, no crypto state, and
- *       is never hash-registered or maintained. Its sole purpose is to mint
- *       and carry the endpoint's CID-lookup namespace. Pass it as `parent`
- *       to every YAWT_q_con_rx call on the server's socket; connections
- *       created from incoming Initials inherit its namespace. Each listener
- *       gets a distinct namespace, so multiple servers can coexist in one
- *       process. Free with YAWT_q_con_free when the endpoint shuts down
- *       (after its connections). Emits no events.
- */
-YAWT_Q_Context_t *YAWT_q_con_listen(void);
-
-/**
- * @ingroup QUIC_Connection
- * @brief Find a connection by Connection ID within an endpoint namespace.
+ * @brief Find a connection by its local Connection ID.
  * @param cid The Connection ID to search for.
- * @param parent The endpoint's anchor: the client's own con, or a server's
- *        listener from YAWT_q_con_listen. Required; NULL returns NULL.
  * @return Pointer to the connection, or NULL if not found.
  */
-YAWT_Q_Context_t *YAWT_q_con_find_by_cid(const YAWT_Q_Cid_t *cid,
-                                         const YAWT_Q_Context_t *parent);
+YAWT_Q_Context_t *YAWT_q_con_find_by_cid(const YAWT_Q_Cid_t *cid);
 
 /**
  * @internal
@@ -140,33 +141,29 @@ YAWT_Q_Context_t *YAWT_q_con_find_by_cid(const YAWT_Q_Cid_t *cid,
 void YAWT_q_con_free(YAWT_Q_Context_t **con);
 
 /**
- * @internal
- * @ingroup QUIC_Internal
- * @brief Clear the original DCID from a connection (used after handshake).
- * @param con The connection.
- */
-void YAWT_q_con_clear_odcid(YAWT_Q_Context_t *con);
-
-/**
  * @ingroup QUIC_Drive
  * @brief Single ingress for received UDP datagrams.
- * @param data The datagram payload (borrowed for the call).
+ * @param ep Endpoint configuration for the receiving socket (required).
+ *        Determines client vs. server role, supplies server credentials for
+ *        new incoming connections, and tags stateless EVT_TX with user_data.
+ * @param data The datagram payload (borrowed for the call). NULL is legal
+ *        only when @p len is 0.
  * @param len The datagram length.
- * @param cred The crypto credentials.
- * @param peer_addr The peer's address.
+ * @param peer_addr The peer's address, required. `addr` must be non-NULL and
+ *        `len` greater than 0. Borrowed for the call; copied onto a new server
+ *        connection. Retry tokens are bound to these bytes (RFC 9000 §8.1.4),
+ *        and EVT_TX hands the pointer back for sendto. NULL or empty is an
+ *        error: the datagram is dropped.
  * @param now Current time (e.g., from ev_now()).
- * @param parent The endpoint's anchor, required: the client's own con for
- *        client sockets, or a listener from YAWT_q_con_listen for server
- *        sockets. New server connections created here inherit its namespace.
- *        This scopes CID lookup so multiple endpoints (clients and servers)
- *        can coexist in one process. NULL is an error: the datagram is
- *        dropped with a logged error.
+ * @return YAWT_Q_OK if the datagram was accepted, including packets discarded
+ *         by protocol rules. YAWT_Q_ERR_INVALID_PARAM if @p ep, @p peer_addr,
+ *         or @p data is invalid. A packet-parse error if the datagram could
+ *         not be framed.
  * @note Looks up/creates the connection, parses, decrypts in-place, and handles frames.
  *       May synchronously emit EVT_CONNECTED / EVT_STREAM / EVT_DATAGRAM.
  */
-void YAWT_q_con_rx(uint8_t *data, size_t len, YAWT_Q_Crypto_Cred_t *cred,
-                              const YAWT_Q_PeerAddr_t *peer_addr, double now,
-                              const YAWT_Q_Context_t *parent);
+YAWT_Err_t YAWT_q_con_rx(const YAWT_Q_Endpoint_t *ep, uint8_t *data, size_t len,
+                         const YAWT_Q_PeerAddr_t *peer_addr, double now);
 
 /**
  * @ingroup QUIC_Connection
