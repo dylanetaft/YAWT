@@ -279,6 +279,12 @@ static int _fc_auto_adjust_conn_rx(YAWT_Q_Context_t *con, uint64_t current_limit
   return con->local_fc.max_data > before;
 }
 
+// Return the byte count at which `pct` of `limit` is consumed. Division first
+// so a varint-sized limit (up to 2^62-1) cannot overflow the multiply.
+static uint64_t _fc_threshold(uint64_t limit, uint64_t pct) {
+  return (limit / 100) * pct + ((limit % 100) * pct) / 100;
+}
+
 // Courtesy warn + grow, measured from delivered bytes. A gap (lost packet)
 // does not move rx_next_offset, so it does not cross the threshold and does
 // not grow the window. The event fires only when the limit actually went up;
@@ -287,7 +293,7 @@ static void _preemptive_fc_stream_rx_limit_check(YAWT_Q_Context_t *con, YAWT_Q_S
   YAWT_Q_Stream_t *m = SUD_META(sud);
   uint64_t pct = YAWT_q_security_get()->fc_threshold_percent;
   if (m->fc.rx_max_data == 0 || pct == 0 || pct > 100) return;
-  uint64_t threshold = m->fc.rx_max_data * pct / 100;
+  uint64_t threshold = _fc_threshold(m->fc.rx_max_data, pct);
   if (m->rx_next_offset < threshold) return;
 
   uint64_t old_limit = m->fc.rx_max_data;
@@ -310,7 +316,7 @@ static void _preemptive_fc_conn_rx_limit_check(YAWT_Q_Context_t *con) {
   uint64_t pct = YAWT_q_security_get()->fc_threshold_percent;
   if (con->local_fc.max_data == 0 || pct == 0 || pct > 100) return;
   uint64_t delivered = _conn_fc_rx_delivered(con);
-  uint64_t threshold = con->local_fc.max_data * pct / 100;
+  uint64_t threshold = _fc_threshold(con->local_fc.max_data, pct);
   if (delivered < threshold) return;
 
   uint64_t old_limit = con->local_fc.max_data;
@@ -324,6 +330,59 @@ static void _preemptive_fc_conn_rx_limit_check(YAWT_Q_Context_t *con) {
   };
   YAWT_Q_EventParam_t param;
   param.P_EVT_FLOW_CONTROL.info = &info;
+  param.P_EVT_FLOW_CONTROL.stream_ud = NULL;
+  _event_handler(con, YAWT_Q_EVT_FLOW_CONTROL, param);
+}
+
+// Informational TX alerts: our sent high-water reached the configured
+// percentage of the peer's limit. Edge-triggered per advertised limit; the
+// MAX_DATA / MAX_STREAM_DATA handlers re-arm when the window grows enough to
+// put the threshold back above what we have already sent.
+static bool _fc_tx_alert_needs_rearm(uint64_t limit, uint64_t sent) {
+  uint64_t pct = YAWT_q_security_get()->fc_threshold_percent;
+  if (pct == 0 || pct > 100) return false;
+  return _fc_threshold(limit, pct) > sent;
+}
+
+static void _fc_stream_tx_threshold_check(YAWT_Q_Context_t *con,
+                                          YAWT_Q_StreamUserData_t *sud) {
+  YAWT_Q_Stream_t *m = SUD_META(sud);
+  uint64_t pct = YAWT_q_security_get()->fc_threshold_percent;
+  if (m->fc.tx_max_data == 0 || pct == 0 || pct > 100) return;
+  if (m->state & YAWT_Q_STREAM_TX_THRESHOLD_SENT) return;
+  if (m->tx_sent_offset < _fc_threshold(m->fc.tx_max_data, pct)) return;
+
+  m->state |= YAWT_Q_STREAM_TX_THRESHOLD_SENT;
+
+  YAWT_Q_FlowControlInfo_t info = {
+    .type = YAWT_Q_FC_STREAM_TX,
+    .stream_id = m->stream_id,
+    .current_limit = m->fc.tx_max_data,
+    .consumed = m->tx_sent_offset
+  };
+  YAWT_Q_EventParam_t param;
+  param.P_EVT_FLOW_CONTROL.info = &info;
+  param.P_EVT_FLOW_CONTROL.stream_ud = sud;
+  _event_handler(con, YAWT_Q_EVT_FLOW_CONTROL, param);
+}
+
+static void _fc_conn_tx_threshold_check(YAWT_Q_Context_t *con) {
+  uint64_t pct = YAWT_q_security_get()->fc_threshold_percent;
+  if (con->peer_fc.max_data == 0 || pct == 0 || pct > 100) return;
+  if (con->tx_threshold_sent) return;
+  if (con->stats.fc_tx_bytes < _fc_threshold(con->peer_fc.max_data, pct)) return;
+
+  con->tx_threshold_sent = true;
+
+  YAWT_Q_FlowControlInfo_t info = {
+    .type = YAWT_Q_FC_CONN_TX,
+    .stream_id = 0,
+    .current_limit = con->peer_fc.max_data,
+    .consumed = con->stats.fc_tx_bytes
+  };
+  YAWT_Q_EventParam_t param;
+  param.P_EVT_FLOW_CONTROL.info = &info;
+  param.P_EVT_FLOW_CONTROL.stream_ud = NULL;
   _event_handler(con, YAWT_Q_EVT_FLOW_CONTROL, param);
 }
 
@@ -1219,16 +1278,23 @@ static YAWT_Err_t _handle_frames(YAWT_Q_Context_t *con,
         if (frame.max_data.max_data > con->peer_fc.max_data) {
           con->peer_fc.max_data = frame.max_data.max_data;
           con->data_blocked = false;
+          if (_fc_tx_alert_needs_rearm(con->peer_fc.max_data, con->stats.fc_tx_bytes)) {
+            con->tx_threshold_sent = false;
+          }
           YAWT_LOG(YAWT_LOG_INFO, "MAX_DATA updated to %lu", con->peer_fc.max_data);
         }
         break;
       case YAWT_Q_FRAME_MAX_STREAM_DATA: {
         YAWT_Q_StreamUserData_t *sud = _stream_meta_find(con->stream_userdata, frame.max_stream_data.stream_id);
         if (sud && frame.max_stream_data.max_stream_data > SUD_META(sud)->fc.tx_max_data) {
-          SUD_META(sud)->fc.tx_max_data = frame.max_stream_data.max_stream_data;
-          SUD_META(sud)->state &= ~YAWT_Q_STREAM_TX_BLOCKED_SENT;
+          YAWT_Q_Stream_t *m = SUD_META(sud);
+          m->fc.tx_max_data = frame.max_stream_data.max_stream_data;
+          m->state &= ~YAWT_Q_STREAM_TX_BLOCKED_SENT;
+          if (_fc_tx_alert_needs_rearm(m->fc.tx_max_data, m->tx_sent_offset)) {
+            m->state &= ~YAWT_Q_STREAM_TX_THRESHOLD_SENT;
+          }
           YAWT_LOG(YAWT_LOG_INFO, "MAX_STREAM_DATA stream %lu updated to %lu",
-                    frame.max_stream_data.stream_id, SUD_META(sud)->fc.tx_max_data);
+                    frame.max_stream_data.stream_id, m->fc.tx_max_data);
         }
         break;
       }
@@ -2041,14 +2107,16 @@ static int _stream_frame_admit(const YAWT_Q_Context_t *con,
 }
 
 // Advance the per-stream sent high-water and its connection-level cache.
-// Called only after the frame has been copied into the packet.
-static void _stream_commit_sent(YAWT_Q_Context_t *con, const YAWT_Q_WireFrame_t *f,
-                                YAWT_Q_Stream_t *m) {
-  if (!m || f->stream_end <= m->tx_sent_offset) return;
+// Called only after the frame has been copied into the packet. Returns 1 when
+// new credit was consumed (a retransmit or overlap returns 0).
+static int _stream_commit_sent(YAWT_Q_Context_t *con, const YAWT_Q_WireFrame_t *f,
+                               YAWT_Q_Stream_t *m) {
+  if (!m || f->stream_end <= m->tx_sent_offset) return 0;
 
   con->stats.fc_tx_bytes = _saturating_add(con->stats.fc_tx_bytes,
                                            f->stream_end - m->tx_sent_offset);
   m->tx_sent_offset = f->stream_end;
+  return 1;
 }
 
 static void _drain_tx(YAWT_Q_Context_t *con, double now) {
@@ -2109,10 +2177,10 @@ static void _drain_tx(YAWT_Q_Context_t *con, double now) {
         // MAX_DATA / MAX_STREAM_DATA; skipped frames from a blocked stream have
         // larger ends, so `continue` naturally stops that stream without
         // stopping other streams.
+        YAWT_Q_StreamUserData_t *sud = NULL;
         YAWT_Q_Stream_t *m = NULL;
         if (f->type == YAWT_Q_FRAME_STREAM) {
-          YAWT_Q_StreamUserData_t *sud =
-              _stream_meta_find(con->stream_userdata, f->stream_id);
+          sud = _stream_meta_find(con->stream_userdata, f->stream_id);
           m = sud ? SUD_META(sud) : NULL;
 
           int stream_blocked = 0;
@@ -2161,8 +2229,9 @@ static void _drain_tx(YAWT_Q_Context_t *con, double now) {
 
         f->last_sent = now;
         f->packet_num = pn;
-        if (f->type == YAWT_Q_FRAME_STREAM) {
-          _stream_commit_sent(con, f, m);
+        if (f->type == YAWT_Q_FRAME_STREAM && _stream_commit_sent(con, f, m)) {
+          _fc_stream_tx_threshold_check(con, sud);
+          _fc_conn_tx_threshold_check(con);
         }
       }
 

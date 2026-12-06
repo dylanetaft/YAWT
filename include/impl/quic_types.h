@@ -44,6 +44,7 @@ struct YAWT_Q_Context_t {
   YAWT_Q_FlowControl_t local_fc;    // our limits (what we advertise to peer)
   YAWT_Q_FlowControl_t peer_fc;     // peer's limits (what we respect when sending)
   bool data_blocked;              /* edge-trigger: connection-level DATA_BLOCKED sent */
+  bool tx_threshold_sent;         /* edge-trigger: connection-level TX threshold alert sent */
   bool tx_draining;               /* reentrancy guard: _drain_tx is active */
   YAWT_Q_Con_Role_t role;         /* client or server */
   /* RFC 9000 §17.4. Value written on every 1-RTT send. Starts at 0.

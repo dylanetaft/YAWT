@@ -100,6 +100,14 @@ typedef struct {
   int fc_type;
   uint64_t fc_current_limit;
   uint64_t fc_consumed;
+  /* Sender-side alerts (the server connection is the writer in these cases). */
+  int tx_fc_events;
+  int tx_fc_type;                 /* first event */
+  uint64_t tx_fc_current_limit;   /* first event */
+  uint64_t tx_fc_consumed;        /* first event */
+  int tx_fc_last_type;
+  uint64_t tx_fc_last_current_limit;
+  uint64_t tx_fc_last_consumed;
 } Outcome_t;
 
 /* One server endpoint: socket, credentials, and endpoint config. Cases with
@@ -280,17 +288,32 @@ static void _on_event(YAWT_Q_Context_t *con, YAWT_Q_EventType_t evt, YAWT_Q_Even
       p->rx_stream_id = param.P_EVT_STREAM.frame->stream_id;
       break;
 
-    case YAWT_Q_EVT_FLOW_CONTROL:
-      if (!is_client) break;
-      /* Keep the first event: an honest sender that hits the window will also
-       * make us process its DATA_BLOCKED / STREAM_DATA_BLOCKED later, and that
-       * handler fires its own RX event. The first one is the threshold raise. */
-      if (p->out.fc_events++ == 0) {
-        p->out.fc_type = (int)param.P_EVT_FLOW_CONTROL.info->type;
-        p->out.fc_current_limit = param.P_EVT_FLOW_CONTROL.info->current_limit;
-        p->out.fc_consumed = param.P_EVT_FLOW_CONTROL.info->consumed;
+    case YAWT_Q_EVT_FLOW_CONTROL: {
+      const YAWT_Q_FlowControlInfo_t *info = param.P_EVT_FLOW_CONTROL.info;
+      if (is_client) {
+        /* Keep the first RX event: an honest sender that hits the window will
+         * also make us process its DATA_BLOCKED / STREAM_DATA_BLOCKED later,
+         * and that handler fires its own RX event. The first one is the
+         * threshold raise. */
+        if (p->out.fc_events++ == 0) {
+          p->out.fc_type = (int)info->type;
+          p->out.fc_current_limit = info->current_limit;
+          p->out.fc_consumed = info->consumed;
+        }
+      } else {
+        /* The server is the sender: these are the TX threshold alerts. */
+        if (info->type != YAWT_Q_FC_STREAM_TX && info->type != YAWT_Q_FC_CONN_TX) break;
+        if (p->out.tx_fc_events++ == 0) {
+          p->out.tx_fc_type = (int)info->type;
+          p->out.tx_fc_current_limit = info->current_limit;
+          p->out.tx_fc_consumed = info->consumed;
+        }
+        p->out.tx_fc_last_type = (int)info->type;
+        p->out.tx_fc_last_current_limit = info->current_limit;
+        p->out.tx_fc_last_consumed = info->consumed;
       }
       break;
+    }
 
     case YAWT_Q_EVT_CLOSE:
       /* con is being torn down; nothing may dereference it afterwards. */
@@ -482,6 +505,13 @@ static void _snapshot(const Pair_t *p, Outcome_t *out) {
   out->fc_type = p->out.fc_type;
   out->fc_current_limit = p->out.fc_current_limit;
   out->fc_consumed = p->out.fc_consumed;
+  out->tx_fc_events = p->out.tx_fc_events;
+  out->tx_fc_type = p->out.tx_fc_type;
+  out->tx_fc_current_limit = p->out.tx_fc_current_limit;
+  out->tx_fc_consumed = p->out.tx_fc_consumed;
+  out->tx_fc_last_type = p->out.tx_fc_last_type;
+  out->tx_fc_last_current_limit = p->out.tx_fc_last_current_limit;
+  out->tx_fc_last_consumed = p->out.tx_fc_last_consumed;
   if (!p->con) return;
   out->closing = (p->con->state & YAWT_Q_STATE_SELF_CLOSE_CLOSING) != 0;
   out->close_code = p->con->close_code;
@@ -529,6 +559,14 @@ typedef struct {
   int override_limits;
   YAWT_Q_FlowControlType_t expect_fc_type;
   uint64_t expect_fc_consumed;   /* 0 => expect_fc_consumed falls back to peer_send */
+  /* Sender-side TX alerts. 0 events means the sender must stay quiet. */
+  int expect_tx_events;
+  YAWT_Q_FlowControlType_t expect_tx_type;
+  uint64_t expect_tx_first_limit;
+  uint64_t expect_tx_first_consumed;
+  uint64_t expect_tx_last_limit;
+  uint64_t expect_tx_last_consumed;
+  int skip_rx_checks;            /* TX-only case: the RX window may grow more than once */
 } CaseCfg_t;
 
 /* One end-to-end scenario: the client advertises conn_limit and stream_limit, the
@@ -539,7 +577,9 @@ typedef struct {
  * frames to be addressed correctly to be about flow control at all), 0 issues the
  * whole write in one call and lets the library chunk it, which is #38's subject.
  * override_limits=1 makes the sender lie about the peer's window so the receiver's
- * enforcement is what is under test; 0 leaves the honest sender gated by the peer. */
+ * enforcement is what is under test; 0 leaves the honest sender gated by the peer.
+ * expect_tx_* checks the sender-side informational alerts; skip_rx_checks leaves
+ * those out when the receiver's window grows more than once. */
 static void _run_case(const char *label, CaseCfg_t cfg) {
   int failures_before = g_failures;
   _case_begin(label);
@@ -603,37 +643,71 @@ static void _run_case(const char *label, CaseCfg_t cfg) {
             "%d delivered frame(s) did not start where the previous one ended",
             snap.offset_discontiguous);
 
-    if (cfg.expect_fc_event) {
-      uint64_t limit = cfg.expect_fc_type == YAWT_Q_FC_CONN_RX
-                     ? cfg.conn_limit : cfg.stream_limit;
-      uint64_t consumed = cfg.expect_fc_consumed
-                        ? cfg.expect_fc_consumed : cfg.peer_send;
-      _expect(snap.fc_events >= 1, "crossing the 75%% threshold fired no flow-control event");
-      _expect(snap.fc_type == (int)cfg.expect_fc_type,
-              "flow-control event type %d, expected %d", snap.fc_type,
-              (int)cfg.expect_fc_type);
-      _expect(snap.fc_current_limit == limit,
-              "event reported current_limit %llu, expected the pre-raise %llu",
-              (unsigned long long)snap.fc_current_limit, (unsigned long long)limit);
-      _expect(snap.fc_consumed == consumed, "event reported consumed %llu, expected %llu",
-              (unsigned long long)snap.fc_consumed, (unsigned long long)consumed);
-      if (cfg.expect_fc_type == YAWT_Q_FC_CONN_RX) {
-        _expect(snap.conn_limit == cfg.conn_limit * 2,
-                "connection window was not grown for an honest peer: max_data %llu, expected %llu",
-                (unsigned long long)snap.conn_limit,
-                (unsigned long long)(cfg.conn_limit * 2));
+    if (!cfg.skip_rx_checks) {
+      if (cfg.expect_fc_event) {
+        uint64_t limit = cfg.expect_fc_type == YAWT_Q_FC_CONN_RX
+                       ? cfg.conn_limit : cfg.stream_limit;
+        uint64_t consumed = cfg.expect_fc_consumed
+                          ? cfg.expect_fc_consumed : cfg.peer_send;
+        _expect(snap.fc_events >= 1, "crossing the 75%% threshold fired no flow-control event");
+        _expect(snap.fc_type == (int)cfg.expect_fc_type,
+                "flow-control event type %d, expected %d", snap.fc_type,
+                (int)cfg.expect_fc_type);
+        _expect(snap.fc_current_limit == limit,
+                "event reported current_limit %llu, expected the pre-raise %llu",
+                (unsigned long long)snap.fc_current_limit, (unsigned long long)limit);
+        _expect(snap.fc_consumed == consumed, "event reported consumed %llu, expected %llu",
+                (unsigned long long)snap.fc_consumed, (unsigned long long)consumed);
+        if (cfg.expect_fc_type == YAWT_Q_FC_CONN_RX) {
+          _expect(snap.conn_limit == cfg.conn_limit * 2,
+                  "connection window was not grown for an honest peer: max_data %llu, expected %llu",
+                  (unsigned long long)snap.conn_limit,
+                  (unsigned long long)(cfg.conn_limit * 2));
+        } else {
+          _expect(snap.stream_limit == cfg.stream_limit * 2,
+                  "window was not grown for an honest peer: rx_max_data %llu, expected %llu",
+                  (unsigned long long)snap.stream_limit,
+                  (unsigned long long)(cfg.stream_limit * 2));
+        }
       } else {
-        _expect(snap.stream_limit == cfg.stream_limit * 2,
-                "window was not grown for an honest peer: rx_max_data %llu, expected %llu",
-                (unsigned long long)snap.stream_limit,
-                (unsigned long long)(cfg.stream_limit * 2));
+        _expect(snap.stream_limit == cfg.stream_limit,
+                "stream limit moved to %llu without the threshold being crossed",
+                (unsigned long long)snap.stream_limit);
+        _expect(snap.fc_events == 0, "flow-control fired %d event(s) below the threshold",
+                snap.fc_events);
       }
+    }
+
+    if (cfg.expect_tx_events) {
+      _expect(snap.tx_fc_events == cfg.expect_tx_events,
+              "sender fired %d TX flow-control event(s), expected %d",
+              snap.tx_fc_events, cfg.expect_tx_events);
+      _expect(snap.tx_fc_type == (int)cfg.expect_tx_type,
+              "first TX event type %d, expected %d",
+              snap.tx_fc_type, (int)cfg.expect_tx_type);
+      _expect(snap.tx_fc_current_limit == cfg.expect_tx_first_limit,
+              "first TX event limit %llu, expected %llu",
+              (unsigned long long)snap.tx_fc_current_limit,
+              (unsigned long long)cfg.expect_tx_first_limit);
+      _expect(snap.tx_fc_consumed == cfg.expect_tx_first_consumed,
+              "first TX event consumed %llu, expected %llu",
+              (unsigned long long)snap.tx_fc_consumed,
+              (unsigned long long)cfg.expect_tx_first_consumed);
+      _expect(snap.tx_fc_last_type == (int)cfg.expect_tx_type,
+              "last TX event type %d, expected %d",
+              snap.tx_fc_last_type, (int)cfg.expect_tx_type);
+      _expect(snap.tx_fc_last_current_limit == cfg.expect_tx_last_limit,
+              "last TX event limit %llu, expected %llu",
+              (unsigned long long)snap.tx_fc_last_current_limit,
+              (unsigned long long)cfg.expect_tx_last_limit);
+      _expect(snap.tx_fc_last_consumed == cfg.expect_tx_last_consumed,
+              "last TX event consumed %llu, expected %llu",
+              (unsigned long long)snap.tx_fc_last_consumed,
+              (unsigned long long)cfg.expect_tx_last_consumed);
     } else {
-      _expect(snap.stream_limit == cfg.stream_limit,
-              "stream limit moved to %llu without the threshold being crossed",
-              (unsigned long long)snap.stream_limit);
-      _expect(snap.fc_events == 0, "flow-control fired %d event(s) below the threshold",
-              snap.fc_events);
+      _expect(snap.tx_fc_events == 0,
+              "sender fired %d TX flow-control event(s) without a crossing",
+              snap.tx_fc_events);
     }
   }
 
@@ -1024,11 +1098,29 @@ int main(void) {
   _run_case("honest stream window does not stall", (CaseCfg_t){
       .conn_limit = BIG, .stream_limit = OVERWINDOW, .peer_send = MULTIFRAME,
       .expect_fc_event = 1, .split_writes = 0, .override_limits = 0,
-      .expect_fc_type = YAWT_Q_FC_STREAM_RX, .expect_fc_consumed = OVERWINDOW });
+      .expect_fc_type = YAWT_Q_FC_STREAM_RX, .expect_fc_consumed = OVERWINDOW,
+      .expect_tx_events = 1, .expect_tx_type = YAWT_Q_FC_STREAM_TX,
+      .expect_tx_first_limit = OVERWINDOW, .expect_tx_first_consumed = OVERWINDOW,
+      .expect_tx_last_limit = OVERWINDOW, .expect_tx_last_consumed = OVERWINDOW });
   _run_case("honest connection window does not stall", (CaseCfg_t){
       .conn_limit = OVERWINDOW, .stream_limit = BIG, .peer_send = MULTIFRAME,
       .expect_fc_event = 1, .split_writes = 0, .override_limits = 0,
-      .expect_fc_type = YAWT_Q_FC_CONN_RX, .expect_fc_consumed = OVERWINDOW });
+      .expect_fc_type = YAWT_Q_FC_CONN_RX, .expect_fc_consumed = OVERWINDOW,
+      .expect_tx_events = 1, .expect_tx_type = YAWT_Q_FC_CONN_TX,
+      .expect_tx_first_limit = OVERWINDOW, .expect_tx_first_consumed = OVERWINDOW,
+      .expect_tx_last_limit = OVERWINDOW, .expect_tx_last_consumed = OVERWINDOW });
+  _run_case("tx below the threshold stays quiet", (CaseCfg_t){
+      .conn_limit = BIG, .stream_limit = FC_LIMIT, .peer_send = QUIET,
+      .split_writes = 0, .override_limits = 0 });
+  /* The first window fires at 2568. The receiver then advertises 5136, whose
+   * 75% line is 3852: the third frame ends exactly there and fires again; the
+   * fourth frame ends at 5136 and must not fire a third time. */
+  _run_case("tx threshold re-arms after MAX_STREAM_DATA", (CaseCfg_t){
+      .conn_limit = BIG, .stream_limit = OVERWINDOW, .peer_send = 4 * CHUNK,
+      .split_writes = 0, .override_limits = 0, .skip_rx_checks = 1,
+      .expect_tx_events = 2, .expect_tx_type = YAWT_Q_FC_STREAM_TX,
+      .expect_tx_first_limit = OVERWINDOW, .expect_tx_first_consumed = OVERWINDOW,
+      .expect_tx_last_limit = 2 * OVERWINDOW, .expect_tx_last_consumed = 3 * CHUNK });
 
   /* #11: buffered-but-not-delivered data must not grow the window. */
   _run_loss_case();

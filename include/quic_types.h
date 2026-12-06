@@ -387,6 +387,7 @@ typedef enum {
   YAWT_Q_STREAM_RESET_RECEIVED   = 0x10,  // We received RESET_STREAM → RX Reset Recvd state
   YAWT_Q_STREAM_STOPPED_SENT     = 0x20,  // We sent STOP_SENDING → RX terminated by us
   YAWT_Q_STREAM_TX_BLOCKED_SENT  = 0x40,  // edge-trigger: sent STREAM_DATA_BLOCKED for this stream
+  YAWT_Q_STREAM_TX_THRESHOLD_SENT = 0x80, // edge-trigger: sent STREAM_TX alert for the current limit
 } YAWT_Q_StreamState_t;
 
 
@@ -674,10 +675,11 @@ typedef enum {
    *   advertised limit). Both fire STREAM_RX/CONN_RX with our RX counters.
    *   App may call YAWT_q_con_set_stream_rx_limit() or YAWT_q_con_set_conn_rx_limit()
    *   to raise the limit; the library also auto-increases by fc_auto_increase_factor.
-   * - Our TX consumption reaches fc_threshold_percent of the peer's advertised
-   *   limit (STREAM_TX/CONN_TX). Informational: only the peer can raise that
-   *   limit. Not currently emitted: TX credit is accounted at packet assembly,
-   *   and the threshold event will be restored there once that path is settled.
+   * - Our TX sent high-water reaches fc_threshold_percent of the peer's
+   *   advertised limit (STREAM_TX/CONN_TX). Informational: only the peer can
+   *   raise that limit. Fired at most once per advertised limit; a MAX_DATA /
+   *   MAX_STREAM_DATA that moves the threshold above the sent high-water
+   *   re-arms it. Retransmitted bytes consume no new credit and never fire it.
    * Check the type field in YAWT_Q_FlowControlInfo_t to determine the trigger.
    */
   YAWT_Q_EVT_FLOW_CONTROL,
@@ -697,10 +699,11 @@ typedef enum {
  *                  YAWT_q_con_set_conn_rx_limit() or library auto-increases.
  *       - STREAM_TX: Our TX consumption on a stream reached fc_threshold_percent
  *                    of the peer's advertised limit. Informational — only the
- *                    peer can raise it. Currently not emitted.
+ *                    peer can raise it. Once per limit; a limit increase that
+ *                    moves the threshold above tx_sent_offset re-arms it.
  *       - CONN_TX: Our connection-level TX consumption reached
  *                  fc_threshold_percent of the peer's advertised max_data.
- *                  Informational. Currently not emitted.
+ *                  Informational. Once per limit, re-armed by MAX_DATA.
  */
 typedef enum {
   YAWT_Q_FC_UNSET = 0x0,

@@ -21,7 +21,10 @@ STREAM flow control is admitted at packet assembly, not at enqueue. Each queued
 STREAM frame carries its plaintext `stream_end` (offset + data length);
 `tx_next_offset` is only the next append position, while `tx_sent_offset` (per
 stream) and `fc_tx_bytes` (their sum) advance when a frame is placed in a
-packet. Retransmits therefore consume no new credit. A packet-encode failure is
+packet. Retransmits therefore consume no new credit. The same commit point emits
+the informational TX threshold alerts (`EVT_FLOW_CONTROL`), once per advertised
+limit; a `MAX_DATA` / `MAX_STREAM_DATA` that moves the threshold back above the
+sent high-water re-arms the corresponding alert. A packet-encode failure is
 treated as fatal because the frame marks and flow-control meters have already
 advanced.
 
