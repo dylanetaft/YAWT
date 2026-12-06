@@ -10,6 +10,7 @@
 #include "test_spin.h"
 #include "test_retry.h"
 #include "test_crypto_hp.h"
+#include "test_transport_params.h"
 
 void setUp(void) {}
 void tearDown(void) {}
@@ -28,6 +29,7 @@ int main(void) {
     test_spin_register();
     test_retry_register();
     test_crypto_hp_register();
+    test_transport_params_register();
 
     return UNITY_END();
 }

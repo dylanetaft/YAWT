@@ -394,85 +394,279 @@ YAWT_Err_t YAWT_q_crypto_cert_validate(YAWT_Q_Crypto_Cred_t *cred, const char *h
 // QUIC transport parameters extension (RFC 9000 §18, extension type 0x0039)
 #define QUIC_TP_EXT_TYPE 0x0039
 
-// Decode peer's transport parameters into crypto->peer_fc, and validate the
-// connection-ID parameters (§7.3). Those checks are recorded in crypto->tp_error
-// rather than returned, so the connection layer turns them into a
-// CONNECTION_CLOSE(TRANSPORT_PARAMETER_ERROR).
-static int _tp_recv(gnutls_session_t session, const unsigned char *data, size_t len) {
-  YAWT_Q_Crypto_t *crypto = gnutls_session_get_ptr(session);
+// Transport parameter identifiers (RFC 9000 §18.2), plus the reliable-reset
+// extension draft that YAWT advertises but does not otherwise use.
+#define TP_ORIGINAL_DCID               0x00
+#define TP_MAX_IDLE_TIMEOUT            0x01
+#define TP_STATELESS_RESET_TOKEN       0x02
+#define TP_MAX_UDP_PAYLOAD_SIZE        0x03
+#define TP_INITIAL_MAX_DATA            0x04
+#define TP_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL  0x05
+#define TP_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE 0x06
+#define TP_INITIAL_MAX_STREAM_DATA_UNI         0x07
+#define TP_INITIAL_MAX_STREAMS_BIDI    0x08
+#define TP_INITIAL_MAX_STREAMS_UNI     0x09
+#define TP_ACK_DELAY_EXPONENT          0x0a
+#define TP_MAX_ACK_DELAY               0x0b
+#define TP_DISABLE_ACTIVE_MIGRATION    0x0c
+#define TP_PREFERRED_ADDRESS           0x0d
+#define TP_ACTIVE_CONNECTION_ID_LIMIT  0x0e
+#define TP_INITIAL_SCID                0x0f
+#define TP_RETRY_SCID                  0x10
+#define TP_MAX_DATAGRAM_FRAME_SIZE     0x20
+#define TP_RESET_STREAM_AT             0x17f7586d2cb571ULL
+
+// RFC 9000 §18.2: an integer transport parameter's value is exactly one
+// variable-length integer. A trailing byte, or a varint that runs past the
+// declared value length, makes the parameter invalid.
+static bool _tp_varint_value(YAWT_Q_ReadCursor_t *rc, size_t value_end,
+                             uint64_t *value) {
+  if (rc->cursor >= value_end) return false;
+  YAWT_q_varint_decode(rc, value);
+  return rc->err == YAWT_Q_OK && rc->cursor == value_end;
+}
+
+// RFC 9000 §18.2: connection IDs are at most 20 bytes (§5.1).
+static bool _tp_copy_cid(YAWT_Q_Cid_t *dst, bool *got,
+                         const uint8_t *src, uint64_t len) {
+  if (len > YAWT_Q_CID_LEN || (len > 0 && !src)) return false;
+  dst->len = (uint8_t)len;
+  if (len > 0) memcpy(dst->id, src, (size_t)len);
+  *got = true;
+  return true;
+}
+
+YAWT_Err_t YAWT_q_crypto_decode_transport_params(const uint8_t *data, size_t len,
+                                                 const YAWT_Q_TpContext_t *ctx,
+                                                 YAWT_Q_FlowControl_t *out) {
+  if (!ctx || !out) return YAWT_Q_ERR_INVALID_PARAM;
+  if (!data && len > 0) return YAWT_Q_ERR_TRANSPORT_PARAMETER_ERROR;
+  memset(out, 0, sizeof(*out));
+
   YAWT_Q_ReadCursor_t rc;
   memset(&rc, 0, sizeof(rc));
   rc.data = (uint8_t *)data;
   rc.len = len;
 
+  // Every assigned parameter is <= 0x20; reset_stream_at is the only recognized
+  // high ID. Unknown parameters are ignored (§7.4.1), so they need no seen bit.
+  bool seen_low[0x21] = {0};
+  bool seen_reset_at = false;
   bool got_odcid = false, got_iscid = false, got_rscid = false;
   YAWT_Q_Cid_t v_odcid = {{0}, 0}, v_iscid = {{0}, 0}, v_rscid = {{0}, 0};
 
-  while (rc.cursor < rc.len && rc.err == YAWT_Q_OK) {
+  while (rc.cursor < rc.len) {
     uint64_t param_id, param_len;
     YAWT_q_varint_decode(&rc, &param_id);
     YAWT_q_varint_decode(&rc, &param_len);
-    if (rc.err != YAWT_Q_OK) break;
+    if (rc.err != YAWT_Q_OK) {
+      YAWT_LOG(YAWT_LOG_ERROR, "transport parameters: truncated parameter header");
+      return YAWT_Q_ERR_TRANSPORT_PARAMETER_ERROR;
+    }
+    if (param_len > rc.len - rc.cursor) {
+      YAWT_LOG(YAWT_LOG_ERROR, "transport parameters: parameter 0x%lx length %lu exceeds extension",
+               param_id, param_len);
+      return YAWT_Q_ERR_TRANSPORT_PARAMETER_ERROR;
+    }
 
-    size_t param_end = rc.cursor + param_len;
-    if (param_end > rc.len) break;
+    size_t param_start = rc.cursor;
+    size_t param_end = param_start + (size_t)param_len;
 
+    // RFC 9000 §7.4: a parameter MUST NOT appear more than once; a receiver
+    // SHOULD treat duplicates as TRANSPORT_PARAMETER_ERROR.
+    if (param_id <= 0x20) {
+      if (seen_low[param_id]) {
+        YAWT_LOG(YAWT_LOG_ERROR, "transport parameters: duplicate parameter 0x%lx", param_id);
+        return YAWT_Q_ERR_TRANSPORT_PARAMETER_ERROR;
+      }
+      seen_low[param_id] = true;
+    } else if (param_id == TP_RESET_STREAM_AT) {
+      if (seen_reset_at) {
+        YAWT_LOG(YAWT_LOG_ERROR, "transport parameters: duplicate reset_stream_at");
+        return YAWT_Q_ERR_TRANSPORT_PARAMETER_ERROR;
+      }
+      seen_reset_at = true;
+    }
+
+    uint64_t value;
     switch (param_id) {
-      case 0x01: YAWT_q_varint_decode(&rc, &crypto->peer_fc->max_idle_timeout); break;
-      case 0x04: YAWT_q_varint_decode(&rc, &crypto->peer_fc->max_data); break;
-      case 0x05: YAWT_q_varint_decode(&rc, &crypto->peer_fc->max_stream_data_bidi_local); break;
-      case 0x06: YAWT_q_varint_decode(&rc, &crypto->peer_fc->max_stream_data_bidi_remote); break;
-      case 0x07: YAWT_q_varint_decode(&rc, &crypto->peer_fc->max_stream_data_uni); break;
-      case 0x08: YAWT_q_varint_decode(&rc, &crypto->peer_fc->max_streams_bidi); break;
-      case 0x09: YAWT_q_varint_decode(&rc, &crypto->peer_fc->max_streams_uni); break;
-      case 0x20: YAWT_q_varint_decode(&rc, &crypto->peer_fc->max_datagram_frame_size); break;
-      case 0x0c: crypto->peer_fc->disable_active_migration = true; break;
-      case 0x17f7586d2cb571: break; // reset_stream_at — empty TP (draft-ietf-quic-reliable-stream-reset §3)
-      // RFC 9000 §7.3: CID-authenticating parameters. A server never sends 0x10
-      // and a client never sends 0x00, but capture both roles' values and let
-      // the checks below apply only where the role has an expectation.
-      case 0x00:
-        if (param_len <= YAWT_Q_CID_LEN) { memcpy(v_odcid.id, rc.data + rc.cursor, param_len); v_odcid.len = (uint8_t)param_len; got_odcid = true; }
+      case TP_MAX_IDLE_TIMEOUT:
+        if (!_tp_varint_value(&rc, param_end, &value)) goto invalid;
+        out->max_idle_timeout = value;
         break;
-      case 0x0f:
-        if (param_len <= YAWT_Q_CID_LEN) { memcpy(v_iscid.id, rc.data + rc.cursor, param_len); v_iscid.len = (uint8_t)param_len; got_iscid = true; }
+
+      case TP_MAX_UDP_PAYLOAD_SIZE:
+        // RFC 9000 §18.2: values below 1200 are invalid.
+        if (!_tp_varint_value(&rc, param_end, &value) || value < 1200) goto invalid;
         break;
-      case 0x10:
-        if (param_len <= YAWT_Q_CID_LEN) { memcpy(v_rscid.id, rc.data + rc.cursor, param_len); v_rscid.len = (uint8_t)param_len; got_rscid = true; }
+
+      case TP_INITIAL_MAX_DATA:
+        if (!_tp_varint_value(&rc, param_end, &value)) goto invalid;
+        out->max_data = value;
         break;
-      default: break;
+
+      case TP_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL:
+        if (!_tp_varint_value(&rc, param_end, &value)) goto invalid;
+        out->max_stream_data_bidi_local = value;
+        break;
+
+      case TP_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE:
+        if (!_tp_varint_value(&rc, param_end, &value)) goto invalid;
+        out->max_stream_data_bidi_remote = value;
+        break;
+
+      case TP_INITIAL_MAX_STREAM_DATA_UNI:
+        if (!_tp_varint_value(&rc, param_end, &value)) goto invalid;
+        out->max_stream_data_uni = value;
+        break;
+
+      case TP_INITIAL_MAX_STREAMS_BIDI:
+        // RFC 9000 §4.6: a value above 2^60 cannot name a valid stream ID.
+        if (!_tp_varint_value(&rc, param_end, &value) || value > (1ULL << 60)) goto invalid;
+        out->max_streams_bidi = value;
+        break;
+
+      case TP_INITIAL_MAX_STREAMS_UNI:
+        if (!_tp_varint_value(&rc, param_end, &value) || value > (1ULL << 60)) goto invalid;
+        out->max_streams_uni = value;
+        break;
+
+      case TP_ACK_DELAY_EXPONENT:
+        // RFC 9000 §18.2: values above 20 are invalid.
+        if (!_tp_varint_value(&rc, param_end, &value) || value > 20) goto invalid;
+        break;
+
+      case TP_MAX_ACK_DELAY:
+        // RFC 9000 §18.2: values of 2^14 or greater are invalid.
+        if (!_tp_varint_value(&rc, param_end, &value) || value >= (1ULL << 14)) goto invalid;
+        break;
+
+      case TP_DISABLE_ACTIVE_MIGRATION:
+        if (param_len != 0) goto invalid;
+        out->disable_active_migration = true;
+        break;
+
+      case TP_ACTIVE_CONNECTION_ID_LIMIT:
+        // RFC 9000 §18.2: the value MUST be at least 2.
+        if (!_tp_varint_value(&rc, param_end, &value) || value < 2) goto invalid;
+        break;
+
+      case TP_MAX_DATAGRAM_FRAME_SIZE:
+        if (!_tp_varint_value(&rc, param_end, &value)) goto invalid;
+        out->max_datagram_frame_size = value;
+        break;
+
+      // RFC 9000 §18.2: server-only parameters. A server receiving any of these
+      // from a client closes with TRANSPORT_PARAMETER_ERROR.
+      case TP_ORIGINAL_DCID:
+        if (ctx->role == YAWT_Q_ROLE_SERVER ||
+            !_tp_copy_cid(&v_odcid, &got_odcid, data + param_start, param_len))
+          goto invalid;
+        break;
+
+      case TP_STATELESS_RESET_TOKEN:
+        if (ctx->role == YAWT_Q_ROLE_SERVER || param_len != 16) goto invalid;
+        break;
+
+      case TP_PREFERRED_ADDRESS: {
+        if (ctx->role == YAWT_Q_ROLE_SERVER) goto invalid;
+        // RFC 9000 §18.2: a server with a zero-length handshake CID MUST NOT
+        // send a preferred address, and the preferred address CID itself MUST
+        // NOT be zero length.
+        if (ctx->peer_initial_scid.len == 0) goto invalid;
+        // 4+2+16+2 address bytes, then CID length, CID, and a 16-byte token.
+        if (param_len < 41) goto invalid;
+        uint8_t cid_len = data[param_start + 24];
+        if (cid_len == 0 || cid_len > YAWT_Q_CID_LEN ||
+            param_len != (uint64_t)(41 + cid_len))
+          goto invalid;
+        break;
+      }
+
+      case TP_INITIAL_SCID:
+        if (!_tp_copy_cid(&v_iscid, &got_iscid, data + param_start, param_len))
+          goto invalid;
+        break;
+
+      case TP_RETRY_SCID:
+        if (ctx->role == YAWT_Q_ROLE_SERVER ||
+            !_tp_copy_cid(&v_rscid, &got_rscid, data + param_start, param_len))
+          goto invalid;
+        break;
+
+      case TP_RESET_STREAM_AT:
+        // draft-ietf-quic-reliable-stream-reset §3: empty parameter.
+        if (param_len != 0) goto invalid;
+        break;
+
+      default:
+        break;  // RFC 9000 §7.4.1: ignore unknown parameters.
     }
     rc.cursor = param_end;
+    continue;
+
+invalid:
+    YAWT_LOG(YAWT_LOG_ERROR,
+             "transport parameters: invalid value for parameter 0x%lx (len %lu)",
+             param_id, param_len);
+    return YAWT_Q_ERR_TRANSPORT_PARAMETER_ERROR;
   }
 
   /* Only a client validates the server's CIDs (§7.3): the server already proved
    * the address by accepting the Retry token, and a client sends neither 0x00 nor
    * 0x10, so the server's only check here is 0x0f against the SCID it observed. */
-  if (crypto->role == YAWT_Q_ROLE_CLIENT) {
-    if (!got_odcid) crypto->tp_error = YAWT_Q_ERR_TRANSPORT_PARAMETER_ERROR;
-    else if (v_odcid.len != crypto->original_dcid.len ||
-             memcmp(v_odcid.id, crypto->original_dcid.id, v_odcid.len) != 0)
-      crypto->tp_error = YAWT_Q_ERR_TRANSPORT_PARAMETER_ERROR;
-    else if (got_rscid != crypto->used_retry)
-      // 0x10 present iff a Retry was received — a Retry we never got, or a Retry
-      // we did get that the server failed to echo.
-      crypto->tp_error = YAWT_Q_ERR_TRANSPORT_PARAMETER_ERROR;
-    else if (crypto->used_retry &&
-             (v_rscid.len != crypto->retry_scid.len ||
-              memcmp(v_rscid.id, crypto->retry_scid.id, v_rscid.len) != 0))
-      crypto->tp_error = YAWT_Q_ERR_TRANSPORT_PARAMETER_ERROR;
+  if (ctx->role == YAWT_Q_ROLE_CLIENT) {
+    if (!got_odcid || v_odcid.len != ctx->original_dcid.len ||
+        memcmp(v_odcid.id, ctx->original_dcid.id, v_odcid.len) != 0) {
+      YAWT_LOG(YAWT_LOG_ERROR, "transport parameters: original_destination_connection_id mismatch");
+      return YAWT_Q_ERR_TRANSPORT_PARAMETER_ERROR;
+    }
+    // 0x10 is present iff a Retry was received — a Retry we never got, or a
+    // Retry we did get that the server failed to echo.
+    if (got_rscid != ctx->used_retry ||
+        (ctx->used_retry &&
+         (v_rscid.len != ctx->retry_scid.len ||
+          memcmp(v_rscid.id, ctx->retry_scid.id, v_rscid.len) != 0))) {
+      YAWT_LOG(YAWT_LOG_ERROR, "transport parameters: retry_source_connection_id mismatch");
+      return YAWT_Q_ERR_TRANSPORT_PARAMETER_ERROR;
+    }
   }
   /* §7.3: both endpoints MUST send initial_source_connection_id, including a
-   * zero-length value. Absence is not a zero-length CID. An over-long value
-   * never sets got_iscid, so it fails here too. have_peer_initial_scid is our
-   * observation of their first Initial; without it the comparison cannot be
-   * made, so fail closed. */
-  if (crypto->tp_error == 0 &&
-      (!got_iscid || !crypto->have_peer_initial_scid ||
-       v_iscid.len != crypto->peer_initial_scid.len ||
-       memcmp(v_iscid.id, crypto->peer_initial_scid.id, v_iscid.len) != 0))
-    crypto->tp_error = YAWT_Q_ERR_TRANSPORT_PARAMETER_ERROR;
+   * zero-length value. Absence is not a zero-length CID. have_peer_initial_scid
+   * is our observation of their first Initial; without it the comparison cannot
+   * be made, so fail closed. */
+  if (!got_iscid || !ctx->have_peer_initial_scid ||
+      v_iscid.len != ctx->peer_initial_scid.len ||
+      memcmp(v_iscid.id, ctx->peer_initial_scid.id, v_iscid.len) != 0) {
+    YAWT_LOG(YAWT_LOG_ERROR, "transport parameters: initial_source_connection_id mismatch");
+    return YAWT_Q_ERR_TRANSPORT_PARAMETER_ERROR;
+  }
 
+  return YAWT_Q_OK;
+}
+
+// GnuTLS transport-parameters callback. Validation errors are recorded in
+// crypto->tp_error rather than returned so the connection layer turns them into
+// a CONNECTION_CLOSE(TRANSPORT_PARAMETER_ERROR) instead of a bare TLS abort.
+static int _tp_recv(gnutls_session_t session, const unsigned char *data, size_t len) {
+  YAWT_Q_Crypto_t *crypto = gnutls_session_get_ptr(session);
+  YAWT_Q_TpContext_t ctx = {
+    .role = crypto->role,
+    .original_dcid = crypto->original_dcid,
+    .peer_initial_scid = crypto->peer_initial_scid,
+    .retry_scid = crypto->retry_scid,
+    .have_peer_initial_scid = crypto->have_peer_initial_scid,
+    .used_retry = crypto->used_retry,
+  };
+  YAWT_Q_FlowControl_t peer_fc;
+
+  YAWT_Err_t err = YAWT_q_crypto_decode_transport_params(data, len, &ctx, &peer_fc);
+  if (err != YAWT_Q_OK) {
+    crypto->tp_error = (int)err;
+    YAWT_LOG(YAWT_LOG_ERROR, "invalid peer transport parameters: %s", YAWT_err_str(err));
+    return 0;
+  }
+  *crypto->peer_fc = peer_fc;
 
   YAWT_LOG(YAWT_LOG_INFO, "Peer transport params: idle_timeout=%lums, max_data=%lu, bidi_local=%lu, "
            "bidi_remote=%lu, uni=%lu, streams_bidi=%lu, streams_uni=%lu, max_dgram=%lu",
@@ -541,7 +735,13 @@ static int _tp_send(gnutls_session_t session, gnutls_buffer_t extdata) {
   YAWT_Q_FlowControl_t *lfc = crypto->local_fc;
   struct { uint8_t id; uint64_t val; } fc_params[] = {
     { 0x01, lfc->max_idle_timeout },
-    { 0x03, 65527 }, // max_udp_payload_size (RFC 9000 §18.2: default 65527)
+    // Announce the real ingress limit, not the RFC default of 65527: an
+    // out-of-order STREAM/CRYPTO frame is copied into a slot of
+    // YAWT_Q_MAX_PKT_SIZE bytes (quic_types.h). A frame is always smaller than
+    // the datagram carrying it, so this cap keeps every conforming packet inside
+    // that slot. The length checks on the reorder copies still guard peers that
+    // ignore this parameter.
+    { 0x03, YAWT_Q_MAX_PKT_SIZE },
     { 0x04, lfc->max_data },
     { 0x05, lfc->max_stream_data_bidi_local },
     { 0x06, lfc->max_stream_data_bidi_remote },
@@ -841,6 +1041,13 @@ YAWT_Err_t YAWT_q_crypto_feed(YAWT_Q_Crypto_t *crypto,
   }
 
   // Out-of-order: buffer for later, enforcing security cap (RFC 9000 §21.6)
+  size_t slot_cap = sizeof(((YAWT_Q_Frame_BufferedCrypto_t *)0)->data);
+  if (frame->crypto.len > slot_cap) {
+    YAWT_LOG(YAWT_LOG_ERROR,
+             "CRYPTO frame at level %d is %lu bytes, exceeds reorder slot (%zu), closing connection",
+             level, frame->crypto.len, slot_cap);
+    return YAWT_Q_ERR_CRYPTO_BUFFER_EXCEEDED;
+  }
   uint64_t cap = YAWT_q_security_get()->max_crypto_buffer_bytes;
   if (cap > 0 && ANB_slab_size(crypto->rx_crypto_buf) + frame->crypto.len > cap) {
     YAWT_LOG(YAWT_LOG_WARN, "CRYPTO buffer exceeded at level %d: %zu + %lu > %lu",

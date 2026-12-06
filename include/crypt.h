@@ -377,10 +377,45 @@ int YAWT_q_crypto_peer_initial_scid_seen(const YAWT_Q_Crypto_t *crypto);
 /**
  * @internal
  * @ingroup QUIC_Internal
+ * @brief Peer state needed to validate transport parameters (RFC 9000 §7.3).
+ * @note Separated from YAWT_Q_Crypto_t so the decoder is a pure function over
+ *       the extension bytes and can be exercised without a TLS session.
+ */
+typedef struct {
+  YAWT_Q_Con_Role_t role;          /**< Our role; the peer has the other one. */
+  YAWT_Q_Cid_t original_dcid;      /**< Client: expected 0x00 value. */
+  YAWT_Q_Cid_t peer_initial_scid;  /**< Expected 0x0f value. */
+  YAWT_Q_Cid_t retry_scid;         /**< Client: expected 0x10 value after Retry. */
+  bool have_peer_initial_scid;     /**< Whether peer_initial_scid was observed. */
+  bool used_retry;                 /**< Client: a Retry was accepted. */
+} YAWT_Q_TpContext_t;
+
+/**
+ * @internal
+ * @ingroup QUIC_Internal
+ * @brief Decode and validate the peer's QUIC transport parameters (RFC 9000 §18).
+ * @param data Raw transport-parameters extension bytes.
+ * @param len Length of @p data.
+ * @param ctx Peer state used by the §7.3 connection-ID checks.
+ * @param out Receives the peer's flow-control parameters on success.
+ * @return YAWT_Q_OK on success; YAWT_Q_ERR_TRANSPORT_PARAMETER_ERROR if the
+ *         extension is malformed, contains a duplicate or out-of-range value,
+ *         or fails a connection-ID binding check.
+ * @note Unknown parameters are ignored (§7.4.1). The output is zeroed before
+ *       parsing and is only meaningful when the function returns YAWT_Q_OK.
+ */
+YAWT_Err_t YAWT_q_crypto_decode_transport_params(const uint8_t *data, size_t len,
+                                                 const YAWT_Q_TpContext_t *ctx,
+                                                 YAWT_Q_FlowControl_t *out);
+
+/**
+ * @internal
+ * @ingroup QUIC_Internal
  * @brief Get the transport-parameter validation error recorded during the handshake.
  * @param crypto The crypto object.
  * @return A QUIC error code (e.g. TRANSPORT_PARAMETER_ERROR), or 0 if valid.
- * @note Set by the TP receiver when a Retry-bound connection ID does not match.
+ * @note Set by the TP receiver when a parameter is invalid or a Retry-bound
+ *       connection ID does not match.
  */
 int YAWT_q_crypto_tp_error(const YAWT_Q_Crypto_t *crypto);
 

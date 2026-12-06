@@ -1227,6 +1227,18 @@ static YAWT_Err_t _handle_frames(YAWT_Q_Context_t *con,
           // (YAWT_Q_Frame_BufferedStream_t, data[YAWT_Q_MAX_PKT_SIZE]), so the cap
           // is the slab's own byte count, not the payload length. Credit is a
           // different meter: fc_rx_bytes / rx_highest_offset, each offset once.
+          size_t slot_cap = sizeof(((YAWT_Q_Frame_BufferedStream_t *)0)->data);
+          if (frame.stream.data_len > slot_cap) {
+            YAWT_LOG(YAWT_LOG_ERROR,
+                     "Stream %lu: RX reorder frame of %lu bytes exceeds slot (%zu), closing connection",
+                     SUD_META(sud)->stream_id, frame.stream.data_len, slot_cap);
+            _send_connection_close(con, YAWT_Q_ERR_PROTOCOL_VIOLATION, YAWT_Q_FRAME_STREAM);
+            _record_close(con, YAWT_Q_ERR_PROTOCOL_VIOLATION, "stream rx reorder frame too large",
+                          sizeof("stream rx reorder frame too large") - 1,
+                          YAWT_Q_STATE_SELF_CLOSE_CLOSING);
+            return YAWT_Q_ERR_INVALID_PACKET;
+          }
+
           uint64_t cap = YAWT_q_security_get()->max_conn_rx_buffer_bytes;
           size_t buffered = ANB_slab_size(con->stream_rx);
           size_t incoming = sizeof(YAWT_Q_Frame_BufferedStream_t);

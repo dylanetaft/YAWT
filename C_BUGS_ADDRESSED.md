@@ -42,7 +42,7 @@ API/event mistakes or narrow edge cases.
 | 7 | QUIC `_pn_is_acked` | `largest_ack - first_ack_range` can underflow | Medium | Fixed in C | `a1eed7d` |
 | 8 | QUIC `YAWT_q_con_rx` | `YAWT_q_con_create()` result is used before the NULL check | High | Fixed in C | `8685bd6` |
 | 9 | QUIC `YAWT_q_cid_set` | CIDs longer than 20 bytes are truncated instead of rejected | Low | Fixed in C: `cid_set` rejects (`CID_TOO_LONG`) leaving dst untouched; create/update/crypto-init guard; `NEW_CONNECTION_ID` illegal value splits from truncation, closes `PROTOCOL_VIOLATION`; `tests/test_cid.c` + frame-parse cases | `29f9c39` |
-| 10 | QUIC transport params | Peer `initial_source_connection_id` / `original_destination_connection_id` and ranges are not validated (RFC 9000 §7.3) | Medium | Reported only; still in C | Design §6.1 #12 |
+| 10 | QUIC transport params | Peer transport parameters are not validated: CID binding, duplicates, and out-of-range values (RFC 9000 §7.3/§18.2) | Medium | Fixed in C: `YAWT_q_crypto_decode_transport_params()` validates CID binding, duplicates, exact-varint value lengths, and §18.2 ranges; `tests/test_transport_params.c` | Design §6.1 #12 |
 | 11 | QUIC flow control | Receive window grows from `rx_highest`, not delivered `rx_next`, so loss can fill the reorder cap and close an honest peer with `PROTOCOL_VIOLATION` | High | Fixed in C (uncommitted): growth from delivered `rx_next`, reorder cap is absolute `ANB_slab_size` (does not grow), advertised credit clamped to delivered + credit cap (16 MiB conn / 8 MiB stream). Credit stays highest-offset. Not Rust's window state machine | `tests/test_fc_limits.c` loss case; `FLOW_CONTROL.md` |
 | 12 | QUIC flow control | Auto-raise runs before the hard limit check, so an overshoot can be forgiven | Medium | Fixed in C: §4.1 checks now run before any limit growth, covered by `tests/test_fc_limits.c` | `b820d75` |
 | 13 | QUIC events | `DATA_BLOCKED` / `STREAM_DATA_BLOCKED` are reported as the TX side with the send counters | Low | Fixed in C: BLOCKED events are now `*_RX` with our advertised limit and RX counters; preemptive send checks keep `*_TX`. Not an RFC violation; wire behavior was already correct | `d728f71` |
@@ -385,8 +385,8 @@ DCID/SCID length bytes (`quic.c:156/165`, pre-dates this change) — and
 because the frame decrypted under Application keys, so the peer is
 authenticated) from a truncated body (`SHORT_BUFFER`, packet dropped).
 A pre-handshake Initial with an oversized DCID stays a silent discard
-(§9), never a close. Transport-parameter CID validation (`_tp_recv`
-ignores 0x00/0x0f/0x11 entirely) remains item #10's scope.
+(§9), never a close. Transport-parameter CID binding is now validated too
+(see #10).
 
 **How it was found.** Design review §6.1 #13.
 
@@ -396,14 +396,24 @@ ignores 0x00/0x0f/0x11 entirely) remains item #10's scope.
 
 **Symptom.** Peer transport parameters are not checked against the CIDs in
 the packets (RFC 9000 §7.3). Duplicates and out-of-range values are also not
-rejected.
+rejected, and a malformed length can silently truncate the extension.
 
-**Root cause.** Design review §6.1 #12. This write-up did not re-audit every
-decode path in `crypt.c`; the finding stands as reported.
+**Root cause.** Design review §6.1 #12. The CID checks landed with the Retry
+work (`338c2a9`), but the parameter walk still assigned values in place without
+validating duplicates, value lengths, roles, or the §18.2 ranges.
 
-**Fix.** Reported only in C. Rust added some encoding checks later
-(`5b51fb2`, and the unwrap audit around `TransportParams::encode`); full
-§7.3 validation should not be assumed complete.
+**Fix.** `_tp_recv` is now a thin GnuTLS callback over
+`YAWT_q_crypto_decode_transport_params()`. The decoder rejects malformed TLVs
+(truncated headers, lengths past the extension, values with trailing bytes),
+duplicate parameters, invalid ranges (`max_udp_payload_size < 1200`,
+`ack_delay_exponent > 20`, `max_ack_delay >= 2^14`,
+`active_connection_id_limit < 2`, stream limits above 2^60), server-only
+parameters received by a server, malformed `preferred_address`, and the
+existing §7.3 CID mismatches. It parses into a temporary
+`YAWT_Q_FlowControl_t` and only publishes it on success.
+`tests/test_transport_params.c` covers each branch. Rust added some encoding
+checks later (`5b51fb2`, and the unwrap audit around `TransportParams::encode`);
+the C decoder is now stricter on receipt.
 
 **How it was found.** Design review.
 
@@ -1257,9 +1267,9 @@ message.
   on `~/yawt-worklist.md`. **Unverified; not listed in the table.**
 
 - **CID truncation (#9) and TP validation (#10)** were reported in the
-  design review. #9 is fixed (see its entry); #10 is still open — the C
-  headers now reject over-long CIDs, but `_tp_recv` ignores the CID
-  transport parameters entirely.
+  design review. Both are fixed in C (see their entries): the CID API
+  rejects over-long values, and the transport-parameter decoder validates
+  CID binding, duplicates, and §18.2 ranges.
 
 - **`445dfce` (“bug fixes, fuzzers”, 2026-07-03)** mainly adds fuzz
   targets and a few small source guards. The exact bugs, if any, are not
@@ -1295,8 +1305,8 @@ message.
 
 ## What this suggests, if you want a next step
 
-Remaining open items: **#2** (stream state / `MAX_STREAMS`) and **#10**
-(transport-parameter validation, reported only). **#3** is fixed in C:
+Remaining open item: **#2** (stream state / `MAX_STREAMS`). **#10** is fixed
+in C (`tests/test_transport_params.c`). **#3** is fixed in C:
 per-frame admission and TX threshold alerts are covered by
 `tests/test_fc_limits.c`. **#6** is fixed in C as well (RFC 9001 A.2/A.5
 vectors in `tests/test_crypto_hp.c`). **#5** is closed — not applicable:

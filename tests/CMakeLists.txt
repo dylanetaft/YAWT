@@ -15,6 +15,7 @@ add_executable(yawt_tests
     test_spin.c
     test_retry.c
     test_crypto_hp.c
+    test_transport_params.c
 )
 
 target_link_libraries(yawt_tests PRIVATE unity::framework yawt)
