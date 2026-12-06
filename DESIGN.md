@@ -96,5 +96,12 @@ in `YAWT_Q_Level_Keys_t level_keys[4]`.
 - **Handshake/Application keys**: delivered by GnuTLS via callbacks during the
   TLS handshake.
 
+Header protection is separate from packet protection and is a QUIC
+construction, not a TLS record operation. The QUIC stack samples 16 bytes of
+ciphertext and expands them with the HP key: AES-GCM/CCM use AES-ECB, while
+ChaCha20-Poly1305 uses raw ChaCha20 with the sample split into a 32-bit
+little-endian counter and a 96-bit nonce. `YAWT_q_crypto_hp_mask()` centralizes
+that selection for both protect and unprotect.
+
 `YAWT_q_encode_packet()` selects keys internally based on packet type — the
 caller just passes all 4 level keys.

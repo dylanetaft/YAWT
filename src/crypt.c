@@ -23,7 +23,7 @@ typedef struct YAWT_Q_Level_Keys_t {
   // HKDF-Expand-Label builds TLS 1.3 info: { uint16 length, "tls13 " + label, "" }
   uint8_t key_read[32];   // AEAD key for decryption (16 bytes for AES-128-GCM)
   uint8_t iv_read[12];    // AEAD IV — XOR'd with packet number to form nonce
-  uint8_t hp_read[32];    // Header protection key — used with AES-ECB on ciphertext sample
+  uint8_t hp_read[32];    // Header protection key (AES-ECB or ChaCha20, per AEAD)
   uint8_t key_write[32];  // AEAD key for encryption
   uint8_t iv_write[12];
   uint8_t hp_write[32];
@@ -958,20 +958,61 @@ int YAWT_q_crypto_derive_initial_keys(YAWT_Q_Crypto_t *crypto,
   return 0;
 }
 
+// RFC 9001 §5.4: header protection is a QUIC construction, not a TLS record
+// operation, so the QUIC stack selects the mask primitive from the negotiated
+// AEAD. AES-GCM/CCM use AES-ECB; ChaCha20-Poly1305 uses raw ChaCha20.
+static gnutls_cipher_algorithm_t _hp_cipher_for_aead(gnutls_cipher_algorithm_t aead) {
+  switch (aead) {
+    case GNUTLS_CIPHER_AES_128_GCM:
+    case GNUTLS_CIPHER_AES_128_CCM:       return GNUTLS_CIPHER_AES_128_CBC;
+    case GNUTLS_CIPHER_AES_256_GCM:
+    case GNUTLS_CIPHER_AES_256_CCM:       return GNUTLS_CIPHER_AES_256_CBC;
+    case GNUTLS_CIPHER_CHACHA20_POLY1305: return GNUTLS_CIPHER_CHACHA20_32;
+    default:                              return GNUTLS_CIPHER_UNKNOWN;
+  }
+}
+
+// RFC 9001 §5.4.3: mask = AES-ECB(hp_key, sample). GnuTLS has no ECB mode;
+// CBC with a zero IV on one block is equivalent.
+// RFC 9001 §5.4.4: sample[0..3] is the little-endian block counter and
+// sample[4..15] is the nonce. GnuTLS's CHACHA20_32 IV has exactly that 16-byte
+// layout, and encrypting five zero bytes produces the mask.
+int YAWT_q_crypto_hp_mask(gnutls_cipher_algorithm_t aead_cipher,
+                          const uint8_t *hp_key, size_t hp_key_len,
+                          const uint8_t sample[16], uint8_t mask[5]) {
+  if (!hp_key || !sample || !mask) return -1;
+
+  gnutls_cipher_algorithm_t hp_cipher = _hp_cipher_for_aead(aead_cipher);
+  if (hp_cipher == GNUTLS_CIPHER_UNKNOWN) return -1;
+
+  uint8_t iv_buf[16] = {0};
+  uint8_t block[16] = {0};
+  if (hp_cipher == GNUTLS_CIPHER_CHACHA20_32) {
+    memcpy(iv_buf, sample, sizeof(iv_buf));
+  } else {
+    memcpy(block, sample, sizeof(block));
+  }
+
+  gnutls_datum_t key_d = { .data = (void *)hp_key, .size = hp_key_len };
+  gnutls_datum_t iv_d = { .data = iv_buf, .size = sizeof(iv_buf) };
+  gnutls_cipher_hd_t cipher;
+  int ret = gnutls_cipher_init(&cipher, hp_cipher, &key_d, &iv_d);
+  if (ret < 0) return ret;
+
+  ret = gnutls_cipher_encrypt(cipher, block, sizeof(block));
+  gnutls_cipher_deinit(cipher);
+  if (ret < 0) return ret;
+
+  memcpy(mask, block, 5);
+  return 0;
+}
+
 // Remove header protection in-place (RFC 9001 §5.4).
 // 1. Sample 16 bytes of ciphertext starting at pn_offset + 4
-// 2. AES-ECB encrypt the sample with the HP key → 16-byte mask
+// 2. Expand the sample with the HP key → 5-byte mask
 // 3. XOR mask[0] onto byte 0: & 0x0f for long headers, & 0x1f for short
 // 4. Read the now-visible PN length from byte 0
 // 5. XOR mask[1..pn_len] onto the PN bytes at pn_offset
-// RFC 9001 §5.4.3: HP cipher is the block cipher underlying the negotiated AEAD.
-// AES-ECB is emulated via CBC with zero IV on a single block.
-static gnutls_cipher_algorithm_t _hp_cipher_for_aead(int aead_cipher) {
-  switch (aead_cipher) {
-    case GNUTLS_CIPHER_AES_256_GCM: return GNUTLS_CIPHER_AES_256_CBC;
-    default:                         return GNUTLS_CIPHER_AES_128_CBC;
-  }
-}
 
 int YAWT_q_crypto_unprotect_header(YAWT_Q_Packet_t *pkt, YAWT_Q_Crypto_t *crypto) {
   if (!pkt || !crypto) return -1;
@@ -987,19 +1028,9 @@ int YAWT_q_crypto_unprotect_header(YAWT_Q_Packet_t *pkt, YAWT_Q_Crypto_t *crypto
   // Sample 16 bytes starting at pn_offset + 4
   const uint8_t *sample = packet + pn_offset + 4;
 
-  // AES-ECB encrypt the sample to get the mask
-  // CBC with zero IV on a single block is equivalent to ECB
-  gnutls_cipher_hd_t cipher;
-  gnutls_datum_t key_d = { .data = (void *)keys->hp_read, .size = keys->key_len };
-  uint8_t zero_iv[16] = {0};
-  gnutls_datum_t iv_d = { .data = zero_iv, .size = sizeof(zero_iv) };
-  int ret = gnutls_cipher_init(&cipher, _hp_cipher_for_aead(keys->aead_cipher), &key_d, &iv_d);
-  if (ret < 0) return ret;
-
-  uint8_t mask[16];
-  memcpy(mask, sample, 16);
-  ret = gnutls_cipher_encrypt(cipher, mask, 16);
-  gnutls_cipher_deinit(cipher);
+  uint8_t mask[5];
+  int ret = YAWT_q_crypto_hp_mask(keys->aead_cipher, keys->hp_read,
+                                  keys->key_len, sample, mask);
   if (ret < 0) return ret;
 
   // Unmask byte 0
@@ -1167,22 +1198,13 @@ int YAWT_q_crypto_protect_packet(uint8_t *packet, size_t packet_len,
   gnutls_aead_cipher_deinit(cipher);
   if (ret < 0) return ret;
 
-  // Header protection: AES-ECB(hp_key, sample) → mask
-  // Sample = 16 bytes starting at pn_offset + 4
+  // Header protection mask (RFC 9001 §5.4); sample = pn_offset + 4.
   if (pn_offset + 4 + 16 > packet_len) return -1;
   const uint8_t *sample = packet + pn_offset + 4;
 
-  gnutls_cipher_hd_t hp_cipher;
-  gnutls_datum_t hp_key_d = { .data = (void *)keys->hp_write, .size = keys->key_len };
-  uint8_t zero_iv[16] = {0};
-  gnutls_datum_t hp_iv_d = { .data = zero_iv, .size = sizeof(zero_iv) };
-  ret = gnutls_cipher_init(&hp_cipher, _hp_cipher_for_aead(keys->aead_cipher), &hp_key_d, &hp_iv_d);
-  if (ret < 0) return ret;
-
-  uint8_t mask[16];
-  memcpy(mask, sample, 16);
-  ret = gnutls_cipher_encrypt(hp_cipher, mask, 16);
-  gnutls_cipher_deinit(hp_cipher);
+  uint8_t mask[5];
+  ret = YAWT_q_crypto_hp_mask(keys->aead_cipher, keys->hp_write,
+                              keys->key_len, sample, mask);
   if (ret < 0) return ret;
 
   // Mask byte 0

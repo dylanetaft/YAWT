@@ -230,6 +230,23 @@ int YAWT_q_crypto_unprotect_header(YAWT_Q_Packet_t *pkt, YAWT_Q_Crypto_t *crypto
 /**
  * @internal
  * @ingroup QUIC_Internal
+ * @brief Derive the 5-byte header protection mask (RFC 9001 §5.4).
+ * @param aead_cipher Negotiated AEAD cipher.
+ * @param hp_key Header protection key.
+ * @param hp_key_len Key length (16 for AES-128, 32 for AES-256/ChaCha20).
+ * @param sample 16-byte ciphertext sample.
+ * @param mask Output: 5 mask bytes.
+ * @return 0 on success, negative on error.
+ * @note AES-GCM/CCM use AES-ECB; ChaCha20-Poly1305 uses raw ChaCha20 with
+ *       sample[0..3] as the little-endian counter and sample[4..15] as the nonce.
+ */
+int YAWT_q_crypto_hp_mask(gnutls_cipher_algorithm_t aead_cipher,
+                          const uint8_t *hp_key, size_t hp_key_len,
+                          const uint8_t sample[16], uint8_t mask[5]);
+
+/**
+ * @internal
+ * @ingroup QUIC_Internal
  * @brief AEAD decrypt payload in-place (RFC 9001 §5.3).
  * @param pkt The packet whose payload will be decrypted.
  * @param crypto The crypto object with keys for the packet's encryption level.

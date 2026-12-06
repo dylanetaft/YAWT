@@ -9,6 +9,7 @@
 #include "test_cid.h"
 #include "test_spin.h"
 #include "test_retry.h"
+#include "test_crypto_hp.h"
 
 void setUp(void) {}
 void tearDown(void) {}
@@ -26,6 +27,7 @@ int main(void) {
     test_cid_register();
     test_spin_register();
     test_retry_register();
+    test_crypto_hp_register();
 
     return UNITY_END();
 }

@@ -38,7 +38,7 @@ API/event mistakes or narrow edge cases.
 | 3 | QUIC `_drain_tx` | Send gate holds *all* STREAM frames once total queued bytes exceed the window | Medium | Fixed in C: per-frame admission against `tx_sent_offset`; honest over-window cases in `test_fc_limits.c` | Design §6.1 #6; t13s1; `FLOW_CONTROL.md` §4.4 |
 | 4 | QUIC stats | Flow-control and anti-amplification counters shared the same fields, and were zeroed at address validation | Medium | Fixed in C (`6cd7b46`): split into `fc_rx_bytes`/`fc_tx_bytes` (§4.5 stream bodies, never reset); reset deleted at the completion seam; `test_fc_limits.c` counter case. The companion `amp_*` wire meter was later removed by #5 | `6cd7b46` |
 | 5 | QUIC `_drain_tx` | Anti-amplification is log-only ("TEMPORARILY DISABLED") | High | Closed — not applicable: §8.1 enforced structurally by mandatory Retry (server con born `ADDR_VALIDATED`); `amp_*` meters and log-only stub removed | Design §6.1 #8; t13s1 |
-| 6 | TLS `src/crypt.c` | ChaCha20-Poly1305 header protection uses AES-128 | High | Fixed only in Rust (Phase 3, ring/rustls); still in C | Design §3.3 / §6.1 #9; t33s2; `_hp_cipher_for_aead` |
+| 6 | TLS `src/crypt.c` | ChaCha20-Poly1305 header protection uses AES-128 | High | Fixed in C: HP cipher selected from the negotiated AEAD; ChaCha20 uses GnuTLS raw `CHACHA20_32` with the RFC 9001 sample layout; A.2/A.5 vectors in `tests/test_crypto_hp.c` | Design §3.3 / §6.1 #9; t33s2; `_hp_cipher_for_aead` |
 | 7 | QUIC `_pn_is_acked` | `largest_ack - first_ack_range` can underflow | Medium | Fixed in C | `a1eed7d` |
 | 8 | QUIC `YAWT_q_con_rx` | `YAWT_q_con_create()` result is used before the NULL check | High | Fixed in C | `8685bd6` |
 | 9 | QUIC `YAWT_q_cid_set` | CIDs longer than 20 bytes are truncated instead of rejected | Low | Fixed in C: `cid_set` rejects (`CID_TOO_LONG`) leaving dst untouched; create/update/crypto-init guard; `NEW_CONNECTION_ID` illegal value splits from truncation, closes `PROTOCOL_VIOLATION`; `tests/test_cid.c` + frame-parse cases | `29f9c39` |
@@ -316,8 +316,12 @@ AES-256-CBC and **everything else**, including ChaCha20, to AES-128-CBC.
 GnuTLS `NORMAL` priority can still negotiate ChaCha20.
 
 **Fix.** Rust Phase 3 (`aaa21a0`) uses ring for header protection and picks
-AES or ChaCha20 from the negotiated suite. RFC 9001 Appendix A vectors
-pass, including the ChaCha20 short-header case. Not changed in C.
+AES or ChaCha20 from the negotiated suite. C now does the same through
+`YAWT_q_crypto_hp_mask()`: AES-128/256-GCM and AES-128-CCM use AES-ECB (CBC
+with a zero IV on one block), while ChaCha20-Poly1305 uses GnuTLS's raw
+`GNUTLS_CIPHER_CHACHA20_32` with the 16-byte sample as its counter+nonce IV.
+The RFC 9001 A.2 (AES) and A.5 (ChaCha20) vectors pass in
+`tests/test_crypto_hp.c`.
 
 **How it was found.** Design review §3.3 / §6.1 #9, 2026-11-20.
 
@@ -1291,13 +1295,16 @@ message.
 
 ## What this suggests, if you want a next step
 
-Remaining open items, in the agreed order: **#3**, **#6**, **#2**.
-**#5** is closed — not applicable: mandatory Retry makes §8.1 a structural
-guarantee (a server con is born `ADDR_VALIDATED`), so the `amp_*` meters and
-the log-only stub were dead code and have been removed. **#4** and **#11**
-are committed (`6cd7b46`, `3b77e99`). **#9** is fixed (see its entry), and
-**#15** was verified closed by a live `h3_client` fetch of rfc9114.txt
-on 2026-11-30 (3/3 clean).
+Remaining open items: **#2** (stream state / `MAX_STREAMS`) and **#10**
+(transport-parameter validation, reported only). **#3** is fixed in C:
+per-frame admission and TX threshold alerts are covered by
+`tests/test_fc_limits.c`. **#6** is fixed in C as well (RFC 9001 A.2/A.5
+vectors in `tests/test_crypto_hp.c`). **#5** is closed — not applicable:
+mandatory Retry makes §8.1 a structural guarantee (a server con is born
+`ADDR_VALIDATED`), so the `amp_*` meters and the log-only stub were dead code
+and have been removed. **#4** and **#11** are committed (`6cd7b46`,
+`3b77e99`). **#9** is fixed (see its entry), and **#15** was verified closed by
+a live `h3_client` fetch of rfc9114.txt on 2026-11-30 (3/3 clean).
 
 **#38** was found while writing the #12 harness and has since been fixed
 (`31c0b99`); its regression case lives in `tests/test_fc_limits.c`.
