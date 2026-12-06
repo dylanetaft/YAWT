@@ -989,6 +989,7 @@ YAWT_Err_t YAWT_q_enqueue_frame_stream(YAWT_Q_Context_t *con,
   f.type = YAWT_Q_FRAME_STREAM;
   f.level = 3;  // YAWT_Q_LEVEL_APPLICATION — STREAM frames are 1-RTT only
   f.stream_id = f_in->stream_id;
+  f.stream_end = f_in->offset + f_in->data_len;
   f.wire_len = cursor;
 
   ANB_slab_push_item(queue, (const uint8_t *)&f, sizeof(f));

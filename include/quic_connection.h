@@ -174,7 +174,9 @@ YAWT_Err_t YAWT_q_con_rx(const YAWT_Q_Endpoint_t *ep, uint8_t *data, size_t len,
  * @param iov_count Number of elements in iov.
  * @param fin If true, marks the stream finished after the last chunk.
  * @return YAWT_ERR_OK on success, or an error code.
- * @note Ownership: copies all iov[] data (caller keeps its buffers).
+ * @note Ownership: copies all iov[] data (caller keeps its buffers). Data is
+ *       queued and sent as peer flow-control credit permits; fc_tx_bytes is
+ *       updated when frames are placed in a packet, not at enqueue.
  */
 YAWT_Err_t YAWT_q_con_send_stream(YAWT_Q_Context_t *con, uint64_t stream_id,
                                        const YAWT_Q_IoVec_t *iov, int iov_count, int fin);
@@ -202,8 +204,9 @@ uint64_t YAWT_q_con_next_stream_id(YAWT_Q_Context_t *con, bool is_bidi);
  * @param app_error_code Application error code.
  * @return YAWT_ERR_OK on success, or an error code.
  * @note RFC 9000 §3.1: Transitions TX to "Reset Sent" state. Sets RESET_SENT flag, enqueues
- *       RESET_STREAM with final_size=tx_next_offset, and removes pending STREAM frames
- *       from tx_buffer. Returns error if stream doesn't exist or TX already terminated.
+ *       RESET_STREAM with final_size=tx_sent_offset (the highest offset actually sent),
+ *       and removes pending STREAM frames from tx_buffer. Returns error if stream doesn't
+ *       exist or TX already terminated.
  */
 YAWT_Err_t YAWT_q_con_reset_stream(YAWT_Q_Context_t *con, uint64_t stream_id,
                                          uint64_t app_error_code);

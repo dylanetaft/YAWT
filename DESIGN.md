@@ -17,6 +17,14 @@ No frame-specific union or pointers — the wire bytes are the source of truth.
 If a frame needs resending, the same `wire_data` goes into a new packet with a
 new packet number.
 
+STREAM flow control is admitted at packet assembly, not at enqueue. Each queued
+STREAM frame carries its plaintext `stream_end` (offset + data length);
+`tx_next_offset` is only the next append position, while `tx_sent_offset` (per
+stream) and `fc_tx_bytes` (their sum) advance when a frame is placed in a
+packet. Retransmits therefore consume no new credit. A packet-encode failure is
+treated as fatal because the frame marks and flow-control meters have already
+advanced.
+
 **Encode vs Enqueue:**
 - `YAWT_q_encode_frame_*` — writes wire format into a caller-provided buffer.
   Used for frames that are not tracked (e.g. PADDING).

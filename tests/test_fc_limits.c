@@ -23,6 +23,12 @@
  * unreachable — see #5); the surviving fc_ fields have no reset. The counter
  * case checks the unit purity and that the seam is lossless.
  *
+ * C_BUGS_ADDRESSED.md #3: an honest sender writes more than the advertised
+ * window. Frames that fit must go immediately and the remainder must resume
+ * after the receiver raises its limit. The over-window cases put the window on
+ * a frame boundary so they exercise per-frame admission without depending on
+ * partial-frame sends.
+ *
  * Single process over real UDP loopback: each case hosts the client (receiver of
  * the test data, whose §4.1 enforcement is under test) and the server (sender) in
  * one process. Every connection is indexed solely by its own locally minted
@@ -77,6 +83,7 @@
 #define QUIET     1000ULL        /* below both threshold and limit: nothing should happen */
 #define BIG       (1ULL << 20)   /* a limit this test never approaches */
 #define MULTIFRAME (2 * CHUNK + 432)  /* 3000: three frames, so the last one is a partial */
+#define OVERWINDOW (2 * CHUNK)   /* 2568: first two frames end exactly at the window */
 
 #define MAX_PAIRS 2
 
@@ -130,8 +137,10 @@ typedef struct {
   int connected;
   uint64_t expect_bytes;
   int split_writes;               /* sender: one con_send_stream per CHUNK, or one call for all */
+  int override_limits;            /* sender: lie about peer limits to test receiver enforcement */
   int drop_large_tx;              /* server EVT_TX larger than 1000 bytes is not sent, this many times */
   uint64_t rx_stream_id;
+  uint64_t srv_stream_id;         /* stream the server wrote on */
   Outcome_t out;
 
   YAWT_Q_Context_t *srv_con;      /* server con serving this client; captured from events */
@@ -273,10 +282,14 @@ static void _on_event(YAWT_Q_Context_t *con, YAWT_Q_EventType_t evt, YAWT_Q_Even
 
     case YAWT_Q_EVT_FLOW_CONTROL:
       if (!is_client) break;
-      p->out.fc_events++;
-      p->out.fc_type = (int)param.P_EVT_FLOW_CONTROL.info->type;
-      p->out.fc_current_limit = param.P_EVT_FLOW_CONTROL.info->current_limit;
-      p->out.fc_consumed = param.P_EVT_FLOW_CONTROL.info->consumed;
+      /* Keep the first event: an honest sender that hits the window will also
+       * make us process its DATA_BLOCKED / STREAM_DATA_BLOCKED later, and that
+       * handler fires its own RX event. The first one is the threshold raise. */
+      if (p->out.fc_events++ == 0) {
+        p->out.fc_type = (int)param.P_EVT_FLOW_CONTROL.info->type;
+        p->out.fc_current_limit = param.P_EVT_FLOW_CONTROL.info->current_limit;
+        p->out.fc_consumed = param.P_EVT_FLOW_CONTROL.info->consumed;
+      }
       break;
 
     case YAWT_Q_EVT_CLOSE:
@@ -389,6 +402,7 @@ static void _pair_add(Srv_t *srv, uint64_t conn_limit, uint64_t stream_limit,
   p->srv = srv;
   p->expect_bytes = expect_bytes;
   p->split_writes = split_writes;
+  p->override_limits = 1;
 
   p->cli_fd = _open_socket(&p->cli_sa);
   if (p->cli_fd < 0) { _report("could not bind client socket: %s", strerror(errno)); return; }
@@ -424,11 +438,14 @@ static void _pair_add(Srv_t *srv, uint64_t conn_limit, uint64_t stream_limit,
 static void _server_send(Pair_t *p) {
   YAWT_Q_Context_t *srv = p->srv_con;
   if (!srv) { _report("no server connection for this client"); return; }
-  srv->peer_fc.max_data = BIG;
-  srv->peer_fc.max_stream_data_bidi_local = BIG;
-  srv->peer_fc.max_stream_data_bidi_remote = BIG;
+  if (p->override_limits) {
+    srv->peer_fc.max_data = BIG;
+    srv->peer_fc.max_stream_data_bidi_local = BIG;
+    srv->peer_fc.max_stream_data_bidi_remote = BIG;
+  }
 
   uint64_t sid = YAWT_q_con_next_stream_id(srv, true);
+  p->srv_stream_id = sid;
   uint64_t send_bytes = p->expect_bytes;
 
   /* The #12 cases split the write into one sub-chunk per call on purpose: a single
@@ -502,25 +519,38 @@ static void _case_end(void) {
 /* The #12 / #38 cases                                                 */
 /* ------------------------------------------------------------------ */
 
+typedef struct {
+  uint64_t conn_limit;
+  uint64_t stream_limit;
+  uint64_t peer_send;
+  int expect_close;
+  int expect_fc_event;
+  int split_writes;
+  int override_limits;
+  YAWT_Q_FlowControlType_t expect_fc_type;
+  uint64_t expect_fc_consumed;   /* 0 => expect_fc_consumed falls back to peer_send */
+} CaseCfg_t;
+
 /* One end-to-end scenario: the client advertises conn_limit and stream_limit, the
  * server then writes peer_send bytes, and the caller says what the client must do
  * about it. expect_fc_event is the honest-peer half of the same ordering: crossing
  * 75% has to warn and grow even when enforcing comes first. split_writes controls
  * the sender: 1 issues one con_send_stream per CHUNK (the #12 cases, which need the
  * frames to be addressed correctly to be about flow control at all), 0 issues the
- * whole write in one call and lets the library chunk it, which is #38's subject. */
-static void _run_case(const char *label, uint64_t conn_limit, uint64_t stream_limit,
-                      uint64_t peer_send, int expect_close, int expect_fc_event,
-                      int split_writes) {
+ * whole write in one call and lets the library chunk it, which is #38's subject.
+ * override_limits=1 makes the sender lie about the peer's window so the receiver's
+ * enforcement is what is under test; 0 leaves the honest sender gated by the peer. */
+static void _run_case(const char *label, CaseCfg_t cfg) {
   int failures_before = g_failures;
   _case_begin(label);
   Srv_t *srv = _srv_add();
   if (!srv) { _case_end(); return; }
 
   YAWT_q_con_set_event_handler(_on_event);
-  _pair_add(srv, conn_limit, stream_limit, peer_send, split_writes);
+  _pair_add(srv, cfg.conn_limit, cfg.stream_limit, cfg.peer_send, cfg.split_writes);
   Pair_t *p = &g_pairs[0];
   if (!p->con) { _case_end(); return; }
+  p->override_limits = cfg.override_limits;
 
   double t0 = _now();
   _pump(t0 + 5.0, _pred_all_connected);
@@ -535,58 +565,71 @@ static void _run_case(const char *label, uint64_t conn_limit, uint64_t stream_li
   /* Keep the sockets turning so a queued CONNECTION_CLOSE actually reaches the peer. */
   _pump(_now() + 0.5, NULL);
 
-  if (expect_close) {
+  if (cfg.expect_close) {
     _expect(snap.closing,
             "peer wrote %llu bytes past the advertised limit and was forgiven "
             "(stream limit %llu, connection limit %llu, delivered %llu)",
-            (unsigned long long)peer_send, (unsigned long long)snap.stream_limit,
+            (unsigned long long)cfg.peer_send, (unsigned long long)snap.stream_limit,
             (unsigned long long)snap.conn_limit, (unsigned long long)snap.delivered);
     _expect(snap.close_code == YAWT_Q_ERR_FLOW_CONTROL_ERROR,
             "close code is 0x%llx, expected FLOW_CONTROL_ERROR (0x%llx)",
             (unsigned long long)snap.close_code,
             (unsigned long long)YAWT_Q_ERR_FLOW_CONTROL_ERROR);
-    _expect(snap.stream_limit == stream_limit,
+    _expect(snap.stream_limit == cfg.stream_limit,
             "stream limit was raised to %llu instead of being enforced at %llu",
-            (unsigned long long)snap.stream_limit, (unsigned long long)stream_limit);
-    _expect(snap.conn_limit == conn_limit,
+            (unsigned long long)snap.stream_limit, (unsigned long long)cfg.stream_limit);
+    _expect(snap.conn_limit == cfg.conn_limit,
             "connection limit was raised to %llu instead of being enforced at %llu",
-            (unsigned long long)snap.conn_limit, (unsigned long long)conn_limit);
+            (unsigned long long)snap.conn_limit, (unsigned long long)cfg.conn_limit);
     _expect(snap.fc_events == 0,
             "the frame that broke the limit also fired %d flow-control event(s)",
             snap.fc_events);
   } else {
     _expect(!snap.closing, "an honest peer was closed with code 0x%llx",
             (unsigned long long)snap.close_code);
-    _expect(snap.delivered == peer_send, "delivered %llu of %llu bytes",
-            (unsigned long long)snap.delivered, (unsigned long long)peer_send);
+    _expect(snap.delivered == cfg.peer_send, "delivered %llu of %llu bytes",
+            (unsigned long long)snap.delivered, (unsigned long long)cfg.peer_send);
 
     /* Offset integrity, the #38 invariant. Both hold for every honest peer: the
      * highest offset the wire claimed is the size of the write (a doubled offset
      * pushes it past the end and strands the tail as a gap), and nothing was
      * delivered out of order. */
-    _expect(snap.rx_highest == peer_send,
+    _expect(snap.rx_highest == cfg.peer_send,
             "peer frames reached offset %llu for a %llu byte write: offsets doubled on the wire (#38)",
-            (unsigned long long)snap.rx_highest, (unsigned long long)peer_send);
-    _expect(snap.rx_next == peer_send, "reassembly stopped at %llu of %llu bytes",
-            (unsigned long long)snap.rx_next, (unsigned long long)peer_send);
+            (unsigned long long)snap.rx_highest, (unsigned long long)cfg.peer_send);
+    _expect(snap.rx_next == cfg.peer_send, "reassembly stopped at %llu of %llu bytes",
+            (unsigned long long)snap.rx_next, (unsigned long long)cfg.peer_send);
     _expect(snap.offset_discontiguous == 0,
             "%d delivered frame(s) did not start where the previous one ended",
             snap.offset_discontiguous);
 
-    if (expect_fc_event) {
+    if (cfg.expect_fc_event) {
+      uint64_t limit = cfg.expect_fc_type == YAWT_Q_FC_CONN_RX
+                     ? cfg.conn_limit : cfg.stream_limit;
+      uint64_t consumed = cfg.expect_fc_consumed
+                        ? cfg.expect_fc_consumed : cfg.peer_send;
       _expect(snap.fc_events >= 1, "crossing the 75%% threshold fired no flow-control event");
-      _expect(snap.fc_type == YAWT_Q_FC_STREAM_RX,
-              "flow-control event type %d, expected STREAM_RX", snap.fc_type);
-      _expect(snap.fc_current_limit == stream_limit,
+      _expect(snap.fc_type == (int)cfg.expect_fc_type,
+              "flow-control event type %d, expected %d", snap.fc_type,
+              (int)cfg.expect_fc_type);
+      _expect(snap.fc_current_limit == limit,
               "event reported current_limit %llu, expected the pre-raise %llu",
-              (unsigned long long)snap.fc_current_limit, (unsigned long long)stream_limit);
-      _expect(snap.fc_consumed == peer_send, "event reported consumed %llu, expected %llu",
-              (unsigned long long)snap.fc_consumed, (unsigned long long)peer_send);
-      _expect(snap.stream_limit == stream_limit * 2,
-              "window was not grown for an honest peer: rx_max_data %llu, expected %llu",
-              (unsigned long long)snap.stream_limit, (unsigned long long)(stream_limit * 2));
+              (unsigned long long)snap.fc_current_limit, (unsigned long long)limit);
+      _expect(snap.fc_consumed == consumed, "event reported consumed %llu, expected %llu",
+              (unsigned long long)snap.fc_consumed, (unsigned long long)consumed);
+      if (cfg.expect_fc_type == YAWT_Q_FC_CONN_RX) {
+        _expect(snap.conn_limit == cfg.conn_limit * 2,
+                "connection window was not grown for an honest peer: max_data %llu, expected %llu",
+                (unsigned long long)snap.conn_limit,
+                (unsigned long long)(cfg.conn_limit * 2));
+      } else {
+        _expect(snap.stream_limit == cfg.stream_limit * 2,
+                "window was not grown for an honest peer: rx_max_data %llu, expected %llu",
+                (unsigned long long)snap.stream_limit,
+                (unsigned long long)(cfg.stream_limit * 2));
+      }
     } else {
-      _expect(snap.stream_limit == stream_limit,
+      _expect(snap.stream_limit == cfg.stream_limit,
               "stream limit moved to %llu without the threshold being crossed",
               (unsigned long long)snap.stream_limit);
       _expect(snap.fc_events == 0, "flow-control fired %d event(s) below the threshold",
@@ -843,11 +886,30 @@ static void _run_counter_case(void) {
           (unsigned long long)p->cli_at_conn.fc_tx);
 
   _server_send(p);
+
+  /* Accounting belongs to drain, not enqueue: the write has assigned offsets
+   * but must not consume flow-control credit until a packet carries it. */
+  YAWT_Q_StreamUserData_t *ssud =
+      YAWT_q_con_get_stream_userdata(p->srv_con, p->srv_stream_id);
+  YAWT_Q_Stream_t *sm = ssud
+      ? (YAWT_Q_Stream_t *)ssud->user_data[YAWT_UD_QUIC] : NULL;
+  _expect(sm && sm->tx_next_offset == MULTIFRAME,
+          "server tx_next_offset is %llu after queueing %llu bytes",
+          (unsigned long long)(sm ? sm->tx_next_offset : 0),
+          (unsigned long long)MULTIFRAME);
+  _expect(sm && sm->tx_sent_offset == 0,
+          "server tx_sent_offset is %llu before drain, expected 0",
+          (unsigned long long)(sm ? sm->tx_sent_offset : 0));
+  _expect(p->srv_con->stats.fc_tx_bytes == 0,
+          "server fc_tx_bytes is %llu immediately after send_stream, expected 0: "
+          "accounting is still at enqueue",
+          (unsigned long long)p->srv_con->stats.fc_tx_bytes);
+
   _pump(t0 + 5.0, _pred_decided);
 
   /* Steady state: fc is stream body bytes exactly, on both sides of the
-   * metering (rx by largest offset, tx by queued payload), and includes the
-   * pre-seam stand-in. delivered == fc_rx - POKED ties it to the wire. */
+   * metering (rx by largest offset, tx by sent offset), and includes
+   * the pre-seam stand-in. delivered == fc_rx - POKED ties it to the wire. */
   _expect(p->out.delivered == MULTIFRAME, "delivered %llu of %llu bytes",
           (unsigned long long)p->out.delivered, (unsigned long long)MULTIFRAME);
   _expect(p->con->stats.fc_rx_bytes == POKED + MULTIFRAME,
@@ -855,8 +917,12 @@ static void _run_counter_case(void) {
           (unsigned long long)p->con->stats.fc_rx_bytes,
           (unsigned long long)(POKED + MULTIFRAME));
   _expect(p->srv_con->stats.fc_tx_bytes == MULTIFRAME,
-          "server fc_tx_bytes is %llu, expected %llu (queued payload, not wire size)",
+          "server fc_tx_bytes is %llu, expected %llu (sent payload, not wire size)",
           (unsigned long long)p->srv_con->stats.fc_tx_bytes,
+          (unsigned long long)MULTIFRAME);
+  _expect(sm && sm->tx_sent_offset == MULTIFRAME,
+          "server tx_sent_offset is %llu after drain, expected %llu",
+          (unsigned long long)(sm ? sm->tx_sent_offset : 0),
           (unsigned long long)MULTIFRAME);
   _expect(p->con->stats.fc_tx_bytes == 0,
           "client fc_tx_bytes is %llu, expected 0: the client queued no stream data",
@@ -931,20 +997,47 @@ int main(void) {
 
   /* #12: a frame that breaks the limit has to be caught before the auto-raise
    * can forgive it, at both levels of §4.1. */
-  _run_case("stream limit overshoot", BIG, FC_LIMIT, OVERSHOOT, 1, 0, 1);
-  _run_case("connection limit overshoot", FC_LIMIT, BIG, OVERSHOOT, 1, 0, 1);
+  _run_case("stream limit overshoot", (CaseCfg_t){
+      .conn_limit = BIG, .stream_limit = FC_LIMIT, .peer_send = OVERSHOOT,
+      .expect_close = 1, .split_writes = 1, .override_limits = 1 });
+  _run_case("connection limit overshoot", (CaseCfg_t){
+      .conn_limit = FC_LIMIT, .stream_limit = BIG, .peer_send = OVERSHOOT,
+      .expect_close = 1, .split_writes = 1, .override_limits = 1 });
 
   /* And enforcing first must cost an honest peer nothing. */
-  _run_case("threshold warns and grows", BIG, FC_LIMIT, NEAR, 0, 1, 1);
-  _run_case("exactly at the limit is legal", BIG, FC_LIMIT, EXACT, 0, 1, 1);
-  _run_case("below the threshold stays quiet", BIG, FC_LIMIT, QUIET, 0, 0, 1);
+  _run_case("threshold warns and grows", (CaseCfg_t){
+      .conn_limit = BIG, .stream_limit = FC_LIMIT, .peer_send = NEAR,
+      .expect_fc_event = 1, .split_writes = 1, .override_limits = 1,
+      .expect_fc_type = YAWT_Q_FC_STREAM_RX });
+  _run_case("exactly at the limit is legal", (CaseCfg_t){
+      .conn_limit = BIG, .stream_limit = FC_LIMIT, .peer_send = EXACT,
+      .expect_fc_event = 1, .split_writes = 1, .override_limits = 1,
+      .expect_fc_type = YAWT_Q_FC_STREAM_RX });
+  _run_case("below the threshold stays quiet", (CaseCfg_t){
+      .conn_limit = BIG, .stream_limit = FC_LIMIT, .peer_send = QUIET,
+      .split_writes = 1, .override_limits = 1 });
+
+  /* C_BUGS_ADDRESSED.md #3: an honest sender must send everything that fits and
+   * then resume when the receiver's threshold raise arrives. The first two frames
+   * end exactly at OVERWINDOW, so this exercises the per-frame gate without
+   * depending on partial-frame sends. */
+  _run_case("honest stream window does not stall", (CaseCfg_t){
+      .conn_limit = BIG, .stream_limit = OVERWINDOW, .peer_send = MULTIFRAME,
+      .expect_fc_event = 1, .split_writes = 0, .override_limits = 0,
+      .expect_fc_type = YAWT_Q_FC_STREAM_RX, .expect_fc_consumed = OVERWINDOW });
+  _run_case("honest connection window does not stall", (CaseCfg_t){
+      .conn_limit = OVERWINDOW, .stream_limit = BIG, .peer_send = MULTIFRAME,
+      .expect_fc_event = 1, .split_writes = 0, .override_limits = 0,
+      .expect_fc_type = YAWT_Q_FC_CONN_RX, .expect_fc_consumed = OVERWINDOW });
 
   /* #11: buffered-but-not-delivered data must not grow the window. */
   _run_loss_case();
 
   /* #38: the library's own chunking has to address those chunks correctly. Limits
    * are wide open here so this can only fail on offsets, never on flow control. */
-  _run_case("one write, several frames", BIG, BIG, MULTIFRAME, 0, 0, 0);
+  _run_case("one write, several frames", (CaseCfg_t){
+      .conn_limit = BIG, .stream_limit = BIG, .peer_send = MULTIFRAME,
+      .split_writes = 0, .override_limits = 1 });
 
   /* Generation-namespaced CID lookup: endpoints coexisting in one process. */
   _run_two_clients_case();

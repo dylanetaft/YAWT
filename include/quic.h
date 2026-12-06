@@ -107,8 +107,10 @@ typedef struct {
   YAWT_Q_Frame_Type_t type;
   uint8_t level;  // YAWT_Q_Encryption_Level_t — which packet type to send in
 
-  // STREAM-only: stream ID for per-stream flow control in _flush_connection
+  // STREAM-only: stream ID and plaintext end offset (offset + data_len) for
+  // per-frame flow-control admission in _drain_tx. Not wire bytes.
   uint64_t stream_id;
+  uint64_t stream_end;
 
   // Send tracking (maintained by con_maintain's retransmit pass)
   uint64_t packet_num;              // PN this was sent in (0 if unsent)
@@ -133,10 +135,11 @@ typedef struct {
   // STREAM frame counts whenever it is processed, including 1-RTT data that
   // overtakes the local handshake-completion signal (§19.9 "remembered
   // limits in Early Data" makes the validation seam irrelevant).
-  // fc_tx_bytes counts payload at enqueue time, not wire size; the
-  // enqueue-vs-send stall is C_BUGS_ADDRESSED.md #3, separate from this.
+  // fc_tx_bytes is the sum of per-stream sent high-water offsets
+  // (tx_sent_offset). It advances when a STREAM frame is placed in a packet, so
+  // retransmits add nothing and queued-but-unsent bytes do not consume credit.
   uint64_t fc_rx_bytes;  // stream body bytes consumed, largest-offset metering
-  uint64_t fc_tx_bytes;  // stream body bytes queued for send
+  uint64_t fc_tx_bytes;  // sum of per-stream highest offsets placed in packets
   // RFC 9000 Section 12.3 - Counters for each space, indexed by YAWT_Q_Encryption_Level_t
   uint64_t next_pkt_num_tx[4];   // per encryption level: next TX packet number to send
   uint64_t next_pkt_num_rx[4];   // per encryption level: high-water RX PN + 1 (drives PN reconstruction, RFC 9000 App. A); monotonic

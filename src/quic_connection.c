@@ -327,42 +327,24 @@ static void _preemptive_fc_conn_rx_limit_check(YAWT_Q_Context_t *con) {
   _event_handler(con, YAWT_Q_EVT_FLOW_CONTROL, param);
 }
 
-static void _preemptive_fc_conn_tx_limit_check(YAWT_Q_Context_t *con)
-{
-  uint64_t pct = YAWT_q_security_get()->fc_threshold_percent;
-  if (con->peer_fc.max_data > 0 && pct > 0 && pct <= 100) {
-    uint64_t conn_threshold = con->peer_fc.max_data * pct / 100;
-    if (con->stats.fc_tx_bytes >= conn_threshold) {
-      YAWT_Q_FlowControlInfo_t conn_info = {
-        .type = YAWT_Q_FC_CONN_TX,
-        .stream_id = 0,
-        .current_limit = con->peer_fc.max_data,
-        .consumed = con->stats.fc_tx_bytes
-      };
-      YAWT_Q_EventParam_t conn_param;
-      conn_param.P_EVT_FLOW_CONTROL.info = &conn_info;
-      _event_handler(con, YAWT_Q_EVT_FLOW_CONTROL, conn_param);
-    }
+// Edge-triggered protocol signals from the TX admission path in _drain_tx.
+// The corresponding MAX_DATA / MAX_STREAM_DATA handlers clear these flags.
+static void _conn_fc_block(YAWT_Q_Context_t *con) {
+  if (con->data_blocked) return;
+  con->data_blocked = true;
+  if (YAWT_q_enqueue_frame_data_blocked(con, con->peer_fc.max_data) != YAWT_Q_OK) {
+    YAWT_LOG(YAWT_LOG_ERROR, "failed to enqueue DATA_BLOCKED");
   }
 }
 
-static void _preemptive_fc_stream_tx_limit_check(YAWT_Q_Context_t *con, YAWT_Q_StreamUserData_t *sud)
-{
-  uint64_t pct = YAWT_q_security_get()->fc_threshold_percent;
-  if (SUD_META(sud)->fc.tx_max_data > 0 && pct > 0 && pct <= 100) {
-    uint64_t threshold = SUD_META(sud)->fc.tx_max_data * pct / 100;
-    if (SUD_META(sud)->tx_next_offset >= threshold) {
-      YAWT_Q_FlowControlInfo_t info = {
-        .type = YAWT_Q_FC_STREAM_TX,
-        .stream_id = SUD_META(sud)->stream_id,
-        .current_limit = SUD_META(sud)->fc.tx_max_data,
-        .consumed = SUD_META(sud)->tx_next_offset
-      };
-      YAWT_Q_EventParam_t param;
-      param.P_EVT_FLOW_CONTROL.info = &info;
-      param.P_EVT_FLOW_CONTROL.stream_ud = sud;
-      _event_handler(con, YAWT_Q_EVT_FLOW_CONTROL, param);
-    }
+static void _stream_fc_block(YAWT_Q_Context_t *con, uint64_t stream_id,
+                             YAWT_Q_Stream_t *m) {
+  if (!m || !_stream_state_allows_tx(m)) return;
+  if (m->state & YAWT_Q_STREAM_TX_BLOCKED_SENT) return;
+
+  m->state |= YAWT_Q_STREAM_TX_BLOCKED_SENT;
+  if (YAWT_q_enqueue_frame_stream_data_blocked(con, stream_id, m->fc.tx_max_data) != YAWT_Q_OK) {
+    YAWT_LOG(YAWT_LOG_ERROR, "failed to enqueue STREAM_DATA_BLOCKED for stream %lu", stream_id);
   }
 }
 
@@ -2025,8 +2007,55 @@ static uint64_t _next_pn(YAWT_Q_Context_t *con, uint8_t level) {
   return con->stats.next_pkt_num_tx[level]++;
 }
 
+// RFC 9000 §4.1: admit a queued STREAM frame under the peer's limits.
+// A retransmit (stream_end at or below tx_sent_offset) consumes no new credit
+// and is always admitted. The sent meters advance when the frame is copied
+// into the packet, so later frames in the same packet see the cumulative
+// effect.
+static int _stream_frame_admit(const YAWT_Q_Context_t *con,
+                               const YAWT_Q_WireFrame_t *f,
+                               const YAWT_Q_Stream_t *m,
+                               int *stream_blocked, int *conn_blocked) {
+  *stream_blocked = 0;
+  *conn_blocked = 0;
+
+  if (!m) return 1;  // invariant: send_stream creates metadata before enqueue
+
+  // Nothing beyond the sent high-water needs new credit.
+  if (f->stream_end <= m->tx_sent_offset) return 1;
+
+  uint64_t new_bytes = f->stream_end - m->tx_sent_offset;
+  if (f->stream_end > m->fc.tx_max_data) {
+    *stream_blocked = 1;
+    return 0;
+  }
+
+  uint64_t room = con->peer_fc.max_data > con->stats.fc_tx_bytes
+                ? con->peer_fc.max_data - con->stats.fc_tx_bytes
+                : 0;
+  if (new_bytes > room) {
+    *conn_blocked = 1;
+    return 0;
+  }
+  return 1;
+}
+
+// Advance the per-stream sent high-water and its connection-level cache.
+// Called only after the frame has been copied into the packet.
+static void _stream_commit_sent(YAWT_Q_Context_t *con, const YAWT_Q_WireFrame_t *f,
+                                YAWT_Q_Stream_t *m) {
+  if (!m || f->stream_end <= m->tx_sent_offset) return;
+
+  con->stats.fc_tx_bytes = _saturating_add(con->stats.fc_tx_bytes,
+                                           f->stream_end - m->tx_sent_offset);
+  m->tx_sent_offset = f->stream_end;
+}
+
 static void _drain_tx(YAWT_Q_Context_t *con, double now) {
-  if (ANB_slab_item_count(con->tx_buffer) == 0) return;
+  if (con->tx_draining) return;
+  con->tx_draining = true;
+
+  if (ANB_slab_item_count(con->tx_buffer) == 0) goto out;
 
   for (int lvl = 0; lvl < 4; lvl++) {
     // Send all queued packets for this level
@@ -2057,6 +2086,8 @@ static void _drain_tx(YAWT_Q_Context_t *con, double now) {
       uint8_t payload[YAWT_Q_MAX_PKT_SIZE];
       size_t payload_len = 0;
       int found = 0;
+      uint64_t pn = 0;
+      int have_pn = 0;
 
       ANB_SlabIter_t iter = {0};
       size_t item_size;
@@ -2073,53 +2104,71 @@ static void _drain_tx(YAWT_Q_Context_t *con, double now) {
         //see process_ack - this removes frames from tx_buffer
         if (f->level != lvl || f->last_sent != 0) continue;
 
-        // RFC 9000 §4.1: flow control — hold STREAM frames until within limits.
-        // Bytes are counted optimistically at enqueue time (in send_stream);
-        // frames stay buffered here until MAX_DATA / MAX_STREAM_DATA raises limits
+        // RFC 9000 §4.1: gate each STREAM frame on its own end offset. A frame
+        // that straddles the remaining window waits whole for the next
+        // MAX_DATA / MAX_STREAM_DATA; skipped frames from a blocked stream have
+        // larger ends, so `continue` naturally stops that stream without
+        // stopping other streams.
+        YAWT_Q_Stream_t *m = NULL;
         if (f->type == YAWT_Q_FRAME_STREAM) {
-          if (con->stats.fc_tx_bytes > con->peer_fc.max_data) {
-            if (!con->data_blocked) {
-              con->data_blocked = true;
-              YAWT_q_enqueue_frame_data_blocked(con, con->peer_fc.max_data);
-            }
-            continue;
-          }
-          YAWT_Q_StreamUserData_t *sud = _stream_meta_find(con->stream_userdata, f->stream_id);
-          if (sud && SUD_META(sud)->tx_next_offset > SUD_META(sud)->fc.tx_max_data) {
-            if (_stream_state_allows_tx(SUD_META(sud)) && !(SUD_META(sud)->state & YAWT_Q_STREAM_TX_BLOCKED_SENT)) {
-              SUD_META(sud)->state |= YAWT_Q_STREAM_TX_BLOCKED_SENT;
-              YAWT_q_enqueue_frame_stream_data_blocked(con, f->stream_id, SUD_META(sud)->fc.tx_max_data);
-            }
+          YAWT_Q_StreamUserData_t *sud =
+              _stream_meta_find(con->stream_userdata, f->stream_id);
+          m = sud ? SUD_META(sud) : NULL;
+
+          int stream_blocked = 0;
+          int conn_blocked = 0;
+          if (!_stream_frame_admit(con, f, m, &stream_blocked, &conn_blocked)) {
+            if (conn_blocked) _conn_fc_block(con);
+            if (stream_blocked) _stream_fc_block(con, f->stream_id, m);
             continue;
           }
         }
 
         if (payload_len + f->wire_len > max_payload) break;
 
+        // Allocate the packet number only once a frame is actually going in.
+        if (!have_pn) {
+          if (!YAWT_q_crypto_key_level_available(con->crypto, lvl)) {
+            printf("  no write keys for level %d, skipping send\n", lvl);
+            break;
+          }
+
+          // RFC 9000 §12.3: If sending packet number reaches 2^62-1, sender MUST
+          // close without CONNECTION_CLOSE or further packets.
+          if (con->stats.next_pkt_num_tx[lvl] >= (1ULL << 62)) {
+            YAWT_LOG(YAWT_LOG_ERROR,
+                     "packet number overflow: level %d reached 2^62-1, closing connection", lvl);
+            _record_close(con, YAWT_Q_ERR_AEAD_LIMIT_REACHED, "packet number space exhausted",
+                          sizeof("packet number space exhausted") - 1,
+                          YAWT_Q_STATE_SELF_CLOSE_CLOSING);
+            goto out;
+          }
+
+          pn = _next_pn(con, lvl);
+          have_pn = 1;
+        }
+
         memcpy(payload + payload_len, f->wire_data, f->wire_len);
         payload_len += f->wire_len;
         found = 1;
+
+        // ACK frames are one-shot: RFC 9000 §13.2.1 says ACK info is regenerated
+        // from current rx state, never retransmitted.
+        if (f->type == YAWT_Q_FRAME_ACK) {
+          ANB_slab_pop_item(con->tx_buffer, &iter);
+          continue;
+        }
+
+        f->last_sent = now;
+        f->packet_num = pn;
+        if (f->type == YAWT_Q_FRAME_STREAM) {
+          _stream_commit_sent(con, f, m);
+        }
       }
 
       if (!found) break;
 
-      if (!YAWT_q_crypto_key_level_available(con->crypto, lvl)) {
-        printf("  no write keys for level %d, skipping send\n", lvl);
-        break;
-      }
-
-      // RFC 9000 §12.3: If sending packet number reaches 2^62-1, sender MUST close
-      // connection without CONNECTION_CLOSE or further packets.
-      if (con->stats.next_pkt_num_tx[lvl] >= (1ULL << 62)) {
-        YAWT_LOG(YAWT_LOG_ERROR, "packet number overflow: level %d reached 2^62-1, closing connection", lvl);
-        _record_close(con, YAWT_Q_ERR_AEAD_LIMIT_REACHED, "packet number space exhausted",
-                      sizeof("packet number space exhausted") - 1,
-                      YAWT_Q_STATE_SELF_CLOSE_CLOSING);
-        return;
-      }
-
       YAWT_Q_Packet_Type_t pkt_type = _level_to_pkt_type(lvl);
-      uint64_t pn = _next_pn(con, lvl);
 
       YAWT_Q_Packet_t pkt;
       memset(&pkt, 0, sizeof(pkt));
@@ -2152,8 +2201,13 @@ static void _drain_tx(YAWT_Q_Context_t *con, double now) {
       const uint8_t *wire_data;
       int wire_len = YAWT_q_encode_packet(&pkt, con->crypto, &wire_data);
       if (wire_len < 0) {
-        printf("  error: encode packet failed: %d\n", wire_len);
-        break;
+        // Frames are already marked sent and accounted; there is no clean
+        // rollback. Treat an encode failure as fatal for this connection.
+        YAWT_LOG(YAWT_LOG_ERROR, "packet encode failed: %d", wire_len);
+        _record_close(con, YAWT_Q_ERR_INTERNAL_ERROR, "packet encode failed",
+                      sizeof("packet encode failed") - 1,
+                      YAWT_Q_STATE_SELF_CLOSE_CLOSING);
+        goto out;
       }
 
       size_t send_size = (size_t)wire_len;
@@ -2165,37 +2219,11 @@ static void _drain_tx(YAWT_Q_Context_t *con, double now) {
       param.P_EVT_TX.endpoint_user_data = con->endpoint_user_data;
       _event_handler(con, YAWT_Q_EVT_TX, param);
       con->stats.last_tx = now;
-
-      // Mark frames as sent. Only mark frames that were actually included in this packet.
-      // We iterate again and mark frames until we've accounted for payload_len bytes.
-      // ACK frames are one-shot — RFC 9000 §13.2.1 says ACK info is regenerated from
-      // current rx state, never retransmitted — so pop them now.
-      size_t accounted = 0;
-      ANB_SlabIter_t iter2 = {0};
-      while ((item = ANB_slab_peek_item_iter(con->tx_buffer, &iter2, &item_size)) != NULL) {
-        if (item_size < sizeof(YAWT_Q_WireFrame_t)) continue;
-        YAWT_Q_WireFrame_t *f = (YAWT_Q_WireFrame_t *)item;
-        if (f->level != lvl || f->last_sent != 0) continue;
-
-        // Skip flow-controlled STREAM frames (they weren't included)
-        if (f->type == YAWT_Q_FRAME_STREAM) {
-          if (con->stats.fc_tx_bytes > con->peer_fc.max_data) continue;
-          YAWT_Q_StreamUserData_t *sud = _stream_meta_find(con->stream_userdata, f->stream_id);
-          if (sud && SUD_META(sud)->tx_next_offset > SUD_META(sud)->fc.tx_max_data) continue;
-        }
-
-        // Check if this frame fits in the remaining payload
-        if (accounted + f->wire_len > payload_len) break;
-
-        accounted += f->wire_len;
-        f->last_sent = now;
-        f->packet_num = pn;
-        if (f->type == YAWT_Q_FRAME_ACK) {
-          ANB_slab_pop_item(con->tx_buffer, &iter2);
-        }
-      }
     }
   }
+
+out:
+  con->tx_draining = false;
 }
 
 
@@ -2258,9 +2286,6 @@ YAWT_Err_t YAWT_q_con_send_stream(YAWT_Q_Context_t *con, uint64_t stream_id,
 
     size_t chunk = new_iov_pos - iov_pos;
     SUD_META(sud)->tx_next_offset += chunk;
-    con->stats.fc_tx_bytes += chunk;
-    _preemptive_fc_stream_tx_limit_check(con, sud);
-    _preemptive_fc_conn_tx_limit_check(con);
     iov_pos = new_iov_pos;
 
     if (total_len == 0 && fin) break;
@@ -2293,7 +2318,9 @@ YAWT_Err_t YAWT_q_con_reset_stream(YAWT_Q_Context_t *con, uint64_t stream_id,
   if (!_stream_state_allows_tx(SUD_META(sud))) return YAWT_Q_ERR_INVALID_PARAM;
 
   SUD_META(sud)->state |= YAWT_Q_STREAM_RESET_SENT;
-  YAWT_Err_t err = YAWT_q_enqueue_frame_reset_stream(con, stream_id, app_error_code, SUD_META(sud)->tx_next_offset);
+  // RFC 9000 §4.5: final size is one higher than the largest offset actually
+  // sent, not the offset of queued-but-unsent data.
+  YAWT_Err_t err = YAWT_q_enqueue_frame_reset_stream(con, stream_id, app_error_code, SUD_META(sud)->tx_sent_offset);
   if (err != YAWT_Q_OK) return err;
 
   _reset_stream_unbuffer(con, stream_id);

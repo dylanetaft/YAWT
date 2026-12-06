@@ -35,7 +35,7 @@ API/event mistakes or narrow edge cases.
 |---|-------------|-----|----------|--------|---------------------|
 | 1 | QUIC `src/quic.c` | `YAWT_q_parse_frame` has no cases for ACK_ECN, NEW_TOKEN, STREAMS_BLOCKED, or RETIRE_CONNECTION_ID | High | Fixed in C: all four parse and dispatch; ACK_ECN's ACK is processed, its ECN counts ignored | `89bf383` |
 | 2 | QUIC `src/quic_connection.c` | Stream metadata is never freed; `MAX_STREAMS` is never sent; no RX `STREAM_LIMIT_ERROR` | High | Fixed only in Rust (Phase 2); still in C | Design §6.1 #5; t13s1 |
-| 3 | QUIC `_drain_tx` | Send gate holds *all* STREAM frames once total queued bytes exceed the window | Medium | Fixed only in Rust (Phase 2); still in C | Design §6.1 #6; t13s1; `FLOW_CONTROL.md` §4.4 |
+| 3 | QUIC `_drain_tx` | Send gate holds *all* STREAM frames once total queued bytes exceed the window | Medium | Fixed in C: per-frame admission against `tx_sent_offset`; honest over-window cases in `test_fc_limits.c` | Design §6.1 #6; t13s1; `FLOW_CONTROL.md` §4.4 |
 | 4 | QUIC stats | Flow-control and anti-amplification counters shared the same fields, and were zeroed at address validation | Medium | Fixed in C (`6cd7b46`): split into `fc_rx_bytes`/`fc_tx_bytes` (§4.5 stream bodies, never reset); reset deleted at the completion seam; `test_fc_limits.c` counter case. The companion `amp_*` wire meter was later removed by #5 | `6cd7b46` |
 | 5 | QUIC `_drain_tx` | Anti-amplification is log-only ("TEMPORARILY DISABLED") | High | Closed — not applicable: §8.1 enforced structurally by mandatory Retry (server con born `ADDR_VALIDATED`); `amp_*` meters and log-only stub removed | Design §6.1 #8; t13s1 |
 | 6 | TLS `src/crypt.c` | ChaCha20-Poly1305 header protection uses AES-128 | High | Fixed only in Rust (Phase 3, ring/rustls); still in C | Design §3.3 / §6.1 #9; t33s2; `_hp_cipher_for_aead` |
@@ -200,8 +200,14 @@ all) go out until the peer happens to raise the limit.
 (`tx_next_offset` / `fc_tx_bytes`, named `tx_count_bytes` before the #4 split) rather than on each frame's end
 offset. Frames that would fit inside the window are held back with the rest.
 
-**Fix.** Rust checks each frame against `tx_max` and `fc_tx_sent` when
-building a packet (Phase 2). Not changed in C.
+**Fix.** C now keeps `tx_next_offset` as the append position and adds
+`tx_sent_offset` as the per-stream meter. `fc_tx_bytes` is the sum of those
+sent high-waters and advances when the frame is copied into a packet. `_drain_tx` admits each
+STREAM frame against its own `stream_end`, so frames inside the window go
+immediately and only frames beyond a limit wait; retransmits have a zero
+delta and are never flow-control-blocked. Whole frames still wait if they
+straddle the remaining window. `test_fc_limits.c` adds honest stream- and
+connection-limited over-window cases.
 
 **How it was found.** Design review §6.1 #6; later confirmed in
 `FLOW_CONTROL.md` §4.4.
@@ -235,7 +241,7 @@ inflating the 3× denominator at the §8.1 check. Design §6.1 #7;
 
 **Fix.** `YAWT_Q_Stats_t` now carries single-purpose fields.
 `fc_rx_bytes` / `fc_tx_bytes` count stream body bytes only (§4.5/§19.9:
-largest-offset extension on receive, queued payload on send — not
+largest-offset extension on receive, sent high-water on send — not
 frame headers, not wire size), are written un-gated, and are never
 reset; the zeroing in the completion block is deleted. Common-path
 numbers are unchanged — post-validation the old code already metered
@@ -251,7 +257,7 @@ had no enforcement point.)
 **Tests.** New `tests/test_fc_limits.c` counter case: `fc_rx_bytes` poked
 before completion must survive EVT_CONNECTED (the deleted reset is what the
 case regresses against); server `fc_rx` stays 0 across a CRYPTO-carrying
-handshake; server `fc_tx` equals the exact queued payload; `fc_*` never
+handshake; server `fc_tx` equals the exact sent payload; `fc_*` never
 decreases.
 
 **How it was found.** Design review §6.1 #7; reclassified from
@@ -620,9 +626,10 @@ chunks, so `iov_offset` is added to a base that already contains it: chunk *k*
 lands at `2 · k · 1284` instead of `k · 1284`.
 
 **Fix.** Fixed in C (`31c0b99`): hoist the base above the loop and pass that.
-The meter itself is untouched and still advances per chunk, because the TX
-flow-control gates and `reset_stream`'s final size all read `tx_next_offset`
-and were correct.
+`tx_next_offset` still advances per queued chunk as the append position. After
+the #3 fix, the TX flow-control gates read `stream_end`/`tx_sent_offset`, and
+`reset_stream`'s final size reads `tx_sent_offset` (the highest offset actually
+sent), not the append position.
 
 **How it was found.** Writing `tests/test_fc_limits.c` for #12. That harness
 needed a 2568-byte stream to cross the flow-control limit mid-write, and the
@@ -956,10 +963,11 @@ limits from stream type and role, with a comment citing RFC 9000 §18.2
 or send counters could move as if new bytes had been sent.
 
 **Root cause / fix.** `71572dc` (2026-07-05) and `b78690e` (2026-07-06)
-switched metering to highest offset (`rx_highest_offset` / `tx_next_offset`)
-so each offset is counted once, matching RFC 9000 §4.1 / §4.5. Commit
-message: “FC is based off offset maxes not redelivery of bytes if an ACK
-is missed.”
+switched metering to highest offset so each offset is counted once, matching
+RFC 9000 §4.1 / §4.5. Commit message: “FC is based off offset maxes not
+redelivery of bytes if an ACK is missed.” RX uses `rx_highest_offset`; TX now
+uses `tx_sent_offset` (`tx_next_offset` is only the append position since the
+#3 fix above).
 
 This is the *correct* RFC metering. It is separate from bug #11, which is
 about growing the *advertised window* from that highest offset instead of

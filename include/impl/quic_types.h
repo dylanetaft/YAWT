@@ -44,6 +44,7 @@ struct YAWT_Q_Context_t {
   YAWT_Q_FlowControl_t local_fc;    // our limits (what we advertise to peer)
   YAWT_Q_FlowControl_t peer_fc;     // peer's limits (what we respect when sending)
   bool data_blocked;              /* edge-trigger: connection-level DATA_BLOCKED sent */
+  bool tx_draining;               /* reentrancy guard: _drain_tx is active */
   YAWT_Q_Con_Role_t role;         /* client or server */
   /* RFC 9000 §17.4. Value written on every 1-RTT send. Starts at 0.
    * A 1-RTT packet that raises the high-water PN updates it: the server
@@ -91,7 +92,8 @@ typedef struct {
   uint64_t stream_id;
   uint64_t rx_next_offset;
   uint64_t rx_highest_offset;  // RFC 9000 §4.5: highest offset received — the RX flow-control meter (counts each offset once; retransmits/overlaps consume no new credit)
-  uint64_t tx_next_offset;     // RFC 9000 §4.5: highest offset sent (== next to write; TX has no gaps) — the TX flow-control meter
+  uint64_t tx_next_offset;     // next stream offset to append to the TX queue; may run ahead of what is sent (not the flow-control meter)
+  uint64_t tx_sent_offset;     // RFC 9000 §4.5: highest offset + length placed in a packet — the TX flow-control meter
   uint64_t rx_final_size;  // RFC 9000 §4.5: final size once known (FIN or RESET_STREAM)
   YAWT_Q_StreamFC_t fc;
   uint8_t state;  // bitwise OR of YAWT_Q_StreamState_t flags
