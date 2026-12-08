@@ -279,9 +279,12 @@ static int _fc_auto_adjust_stream_rx(YAWT_Q_Context_t *con, uint64_t stream_id, 
   uint64_t before = SUD_META(sud)->fc.rx_max_data;
   uint64_t new_limit = _raised_rx_limit(current_limit, SUD_META(sud)->rx_next_offset, _stream_fc_rx_cap());
   if (new_limit <= before) return 0;
-  YAWT_LOG(YAWT_LOG_INFO, "Stream %lu: auto-increased RX FC limit -> %lu", stream_id, new_limit);
   YAWT_q_con_set_stream_rx_limit(con, stream_id, new_limit);
-  return SUD_META(sud)->fc.rx_max_data > before;
+  // Log only an actual raise: the setter clamps and refuses send-only streams.
+  if (SUD_META(sud)->fc.rx_max_data <= before) return 0;
+  YAWT_LOG(YAWT_LOG_INFO, "Stream %lu: auto-increased RX FC limit -> %lu", stream_id,
+           SUD_META(sud)->fc.rx_max_data);
+  return 1;
 }
 
 static int _fc_auto_adjust_conn_rx(YAWT_Q_Context_t *con, uint64_t current_limit) {
@@ -2576,6 +2579,10 @@ void YAWT_q_con_set_stream_rx_limit(YAWT_Q_Context_t *con, uint64_t stream_id, u
   if (!sud) return;
   YAWT_Q_Stream_t *m = SUD_META(sud);
   if (!m || m->close_time >= 0.0) return;
+  // A locally initiated uni stream is send-only: it has no RX half to grow.
+  // _stream_should_rx cannot catch it (no RX state bit is ever set), and
+  // MAX_STREAM_DATA on a send-only stream is a §19.10 violation.
+  if ((stream_id & 0x02) != 0 && !_stream_peer_opened(con, stream_id)) return;
   if (!_stream_should_rx(m)) return;
   // Never advertise more than delivered + the stream cap, and never lower.
   uint64_t ceiling = _saturating_add(m->rx_next_offset, _stream_fc_rx_cap());

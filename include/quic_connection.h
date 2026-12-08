@@ -240,6 +240,8 @@ YAWT_Err_t YAWT_q_con_stop_sending(YAWT_Q_Context_t *con, uint64_t stream_id,
  * @note Called from within EVT_FLOW_CONTROL handler to communicate the app's decision.
  *       If new_limit <= current limit, no action is taken. A limit above
  *       bytes delivered + the per-stream credit cap is clamped to that.
+ *       No action is taken for a stream with no receive half (a locally
+ *       initiated unidirectional stream).
  */
 void YAWT_q_con_set_stream_rx_limit(YAWT_Q_Context_t *con, uint64_t stream_id, uint64_t new_limit);
 
