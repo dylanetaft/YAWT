@@ -177,6 +177,9 @@ YAWT_Err_t YAWT_q_con_rx(const YAWT_Q_Endpoint_t *ep, uint8_t *data, size_t len,
  * @note Ownership: copies all iov[] data (caller keeps its buffers). Data is
  *       queued and sent as peer flow-control credit permits; fc_tx_bytes is
  *       updated when frames are placed in a packet, not at enqueue.
+ *       Metadata is allocated lazily on first use, only for this ID; flow
+ *       control is initialized then. A stream that has already closed is
+ *       rejected; it is not reopened.
  */
 YAWT_Err_t YAWT_q_con_send_stream(YAWT_Q_Context_t *con, uint64_t stream_id,
                                        const YAWT_Q_IoVec_t *iov, int iov_count, int fin);
@@ -190,9 +193,9 @@ YAWT_Err_t YAWT_q_con_send_stream(YAWT_Q_Context_t *con, uint64_t stream_id,
  *         if @p con is NULL.
  * @note The role half of the stream type (RFC 9000 §2.1) is taken from
  *       con->role, so the caller only picks the direction. Advances an internal
- *       monotonic counter; the ID becomes live once sent on via
- *       YAWT_q_con_send_stream(). Hardcoded local opens (e.g. H3 control/QPACK)
- *       also advance the counter via stream metadata creation.
+ *       counter; no metadata is allocated here. The stream is created on the
+ *       first YAWT_q_con_send_stream(), YAWT_q_con_reset_stream(), or the
+ *       first received frame naming it.
  */
 uint64_t YAWT_q_con_next_stream_id(YAWT_Q_Context_t *con, bool is_bidi);
 
@@ -203,10 +206,14 @@ uint64_t YAWT_q_con_next_stream_id(YAWT_Q_Context_t *con, bool is_bidi);
  * @param stream_id The stream to reset.
  * @param app_error_code Application error code.
  * @return YAWT_ERR_OK on success, or an error code.
- * @note RFC 9000 §3.1: Transitions TX to "Reset Sent" state. Sets RESET_SENT flag, enqueues
- *       RESET_STREAM with final_size=tx_sent_offset (the highest offset actually sent),
- *       and removes pending STREAM frames from tx_buffer. Returns error if stream doesn't
- *       exist or TX already terminated.
+ * @note RFC 9000 §3.1: Transitions TX to "Reset Sent" state. Metadata is
+ *       allocated lazily for this ID on first use, like
+ *       YAWT_q_con_send_stream(); a stream that has sent nothing uses
+ *       final_size=0. Otherwise final_size is tx_sent_offset, the highest
+ *       offset actually sent. Sets RESET_SENT, enqueues RESET_STREAM, and
+ *       removes pending STREAM/STREAM_DATA_BLOCKED frames from tx_buffer.
+ *       Returns error if the ID is a peer-initiated uni stream, is beyond the
+ *       peer's MAX_STREAMS for a local stream, or TX is already terminated.
  */
 YAWT_Err_t YAWT_q_con_reset_stream(YAWT_Q_Context_t *con, uint64_t stream_id,
                                          uint64_t app_error_code);
@@ -284,27 +291,24 @@ void *YAWT_q_con_get_user_data(YAWT_Q_Context_t *con, YAWT_Q_UserDataSlot_t slot
  * @brief Get per-stream user data container for a given stream_id.
  * @param con The QUIC connection.
  * @param stream_id The stream to look up.
- * @return Pointer to the stream's user data container, or NULL if stream not found.
+ * @return Pointer to the stream's user data container, or NULL if the stream
+ *         was never created or has been reaped.
  * @note Upper layers access their slot via sud->user_data[YAWT_UD_H3], etc.
  *       The QUIC layer's own metadata is at sud->user_data[YAWT_UD_QUIC].
  *       Full struct definition in impl/quic_types.h.
+ *       A closed stream remains in the table as a QUIC-only tombstone for a
+ *       short grace period, so this may return a container whose upper-layer
+ *       slots are NULL and whose close_time is set.
  */
 YAWT_Q_StreamUserData_t *YAWT_q_con_get_stream_userdata(YAWT_Q_Context_t *con, uint64_t stream_id);
 
 /**
  * @ingroup QUIC_Connection
- * @brief Get the stream user data slab for iteration.
- * @param con The QUIC connection.
- * @return Pointer to the ANB_Slab_t containing YAWT_Q_StreamUserData_t items, or NULL if con is NULL.
- * @note Use ANB_slab_peek_item_iter() to iterate. Upper layers use this to clean up
- *       their per-stream data on connection close.
- */
-ANB_Slab_t *YAWT_q_con_get_stream_userdata_slab(YAWT_Q_Context_t *con);
-
-/**
- * @ingroup QUIC_Connection
  * @brief Install the process-wide event handler.
  * @param handler The event handler function. Passing NULL restores the built-in no-op default.
+ * @note The handler must forward YAWT_Q_EVT_STREAM_CLOSE to every downstream
+ *       layer in YAWT_UD order (e.g. YAWT_h3_on_event, YAWT_wt_on_event) so
+ *       they can free their per-stream slots when QUIC closes the stream.
  */
 void YAWT_q_con_set_event_handler(YAWT_Q_EventHandler_t handler);
 

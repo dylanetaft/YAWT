@@ -383,11 +383,14 @@ typedef enum {
   YAWT_Q_STREAM_FIN_SENT         = 0x01,  // We sent FIN → TX Data Sent state
   YAWT_Q_STREAM_RESET_SENT       = 0x02,  // We sent RESET_STREAM → TX Reset Sent state
   YAWT_Q_STREAM_STOPPED_RECEIVED = 0x04,  // We received STOP_SENDING → TX terminated by peer
-  YAWT_Q_STREAM_FIN_RECEIVED     = 0x08,  // We received FIN → RX Size Known state
+  YAWT_Q_STREAM_FIN_RECEIVED     = 0x08,  // FIN delivered in order → RX Data Recvd state
   YAWT_Q_STREAM_RESET_RECEIVED   = 0x10,  // We received RESET_STREAM → RX Reset Recvd state
   YAWT_Q_STREAM_STOPPED_SENT     = 0x20,  // We sent STOP_SENDING → RX terminated by us
   YAWT_Q_STREAM_TX_BLOCKED_SENT  = 0x40,  // edge-trigger: sent STREAM_DATA_BLOCKED for this stream
   YAWT_Q_STREAM_TX_THRESHOLD_SENT = 0x80, // edge-trigger: sent STREAM_TX alert for the current limit
+  /* RFC 9000 §3.2 RX Size Known: a FIN or RESET_STREAM has fixed rx_final_size.
+   * A FIN can arrive ahead of a gap, so this is set before FIN_RECEIVED. */
+  YAWT_Q_STREAM_RX_SIZE_KNOWN    = 0x100,
 } YAWT_Q_StreamState_t;
 
 
@@ -683,6 +686,18 @@ typedef enum {
    * Check the type field in YAWT_Q_FlowControlInfo_t to determine the trigger.
    */
   YAWT_Q_EVT_FLOW_CONTROL,
+
+  /**
+   * @brief A stream reached its terminal state, or the connection is closing.
+   * Fired when both directions are finished (our FIN/RESET_STREAM has been
+   * acknowledged), and for every still-live (open or reserved) stream at
+   * connection teardown (before EVT_CLOSE). Upper layers must free their
+   * per-stream slot and set it to NULL. The
+   * YAWT_Q_StreamUserData_t container then remains internally as a QUIC-only
+   * tombstone for a short grace period, to absorb late frames; it is freed at
+   * reap. Do not retain stream_ud.
+   */
+  YAWT_Q_EVT_STREAM_CLOSE,
 } YAWT_Q_EventType_t;
 
 /**
@@ -761,17 +776,22 @@ typedef union {
     uint64_t stream_id;
     uint64_t app_error_code;
     uint64_t final_size;
-    YAWT_Q_StreamUserData_t *stream_ud;   // NULL if stream already freed
+    YAWT_Q_StreamUserData_t *stream_ud;   // valid during the event; do not retain
   } P_EVT_STREAM_RESET;
 
   struct {
     uint64_t stream_id;
     uint64_t app_error_code;
-    YAWT_Q_StreamUserData_t *stream_ud;
+    YAWT_Q_StreamUserData_t *stream_ud;   // valid during the event; do not retain
   } P_EVT_STREAM_STOP_SENDING;
 
   struct {
     const YAWT_Q_FlowControlInfo_t *info;
     YAWT_Q_StreamUserData_t *stream_ud;   // NULL for connection-level FC events
   } P_EVT_FLOW_CONTROL;
+
+  struct {
+    uint64_t stream_id;
+    YAWT_Q_StreamUserData_t *stream_ud;   // tombstone after return; clear slots, do not retain
+  } P_EVT_STREAM_CLOSE;
 } YAWT_Q_EventParam_t;

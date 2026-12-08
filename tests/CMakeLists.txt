@@ -49,6 +49,18 @@ add_dependencies(fc_limits yawt)
 add_test(NAME fc_flow_control_integration COMMAND fc_limits)
 set_tests_properties(fc_flow_control_integration PROPERTIES SKIP_RETURN_CODE 77)
 
+# Stream lifecycle: peer auto-creation, close-time MAX_STREAMS, final-size
+# credit, and reaping, over a real handshake. Same socket + openssl needs as
+# fc_limits, so it is its own ctest too.
+add_executable(stream_lifecycle test_stream_lifecycle.c)
+target_link_libraries(stream_lifecycle PRIVATE yawt)
+target_include_directories(stream_lifecycle PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src
+)
+add_dependencies(stream_lifecycle yawt)
+add_test(NAME stream_lifecycle_integration COMMAND stream_lifecycle)
+set_tests_properties(stream_lifecycle_integration PROPERTIES SKIP_RETURN_CODE 77)
+
 if(BUILD_EXAMPLES)
   find_program(PYTHON3 python3 REQUIRED)
   # Integration tests default YAWT_BUILD_DIR to ../../build relative to the

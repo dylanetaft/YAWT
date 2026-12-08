@@ -150,17 +150,14 @@ static void _h3_conn_destroy(YAWT_H3_Context_t *h3) {
   if (con) {
         
   YAWT_LOG(YAWT_LOG_INFO, "CID:%s h3: destroying context", YAWT_q_cid_to_hex(YAWT_q_con_get_cid(con)));
-    ANB_Slab_t *slab = YAWT_q_con_get_stream_userdata_slab(con);
-    if (slab) {
-      ANB_SlabIter_t iter = {0};
-      size_t item_size;
-      uint8_t *item;
-      while ((item = ANB_slab_peek_item_iter(slab, &iter, &item_size)) != NULL) {
-        YAWT_Q_StreamUserData_t *sud = (YAWT_Q_StreamUserData_t *)item;
-        if (sud->user_data[YAWT_UD_H3]) {
-          _h3_stream_destroy(sud->user_data[YAWT_UD_H3]);
-          sud->user_data[YAWT_UD_H3] = NULL;
-        }
+    // Per-stream H3 state is normally freed on EVT_STREAM_CLOSE, which QUIC
+    // sends for every stream before EVT_CLOSE. Sweep any slot the app failed
+    // to forward so teardown cannot be blocked by a leaked downstream slot.
+    YAWT_Q_StreamUserData_t *sud, *tmp;
+    HASH_ITER(hh, con->stream_userdata, sud, tmp) {
+      if (sud->user_data[YAWT_UD_H3]) {
+        _h3_stream_destroy(sud->user_data[YAWT_UD_H3]);
+        sud->user_data[YAWT_UD_H3] = NULL;
       }
     }
     YAWT_q_con_set_user_data(con, YAWT_UD_H3, NULL);
@@ -892,6 +889,17 @@ YAWT_H3_Error_t YAWT_h3_on_event(YAWT_Q_Context_t *con, YAWT_Q_EventType_t event
     YAWT_q_con_set_user_data(con, YAWT_UD_H3, h3);
     YAWT_h3_send_settings(h3);
     YAWT_h3_open_qpack_streams(h3);
+    return YAWT_H3_OK;
+  }
+
+  // A stream reached its terminal state (or the connection is being torn
+  // down): drop our per-stream state. The QUIC container remains as a
+  // tombstone for a grace period, so do not keep the pointer. Needs no H3
+  // context or app handler, so it also works during teardown.
+  if (event == YAWT_Q_EVT_STREAM_CLOSE) {
+    YAWT_Q_StreamUserData_t *sud = param.P_EVT_STREAM_CLOSE.stream_ud;
+    _h3_stream_destroy(sud->user_data[YAWT_UD_H3]);
+    sud->user_data[YAWT_UD_H3] = NULL;
     return YAWT_H3_OK;
   }
 

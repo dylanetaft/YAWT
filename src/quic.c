@@ -1226,6 +1226,30 @@ YAWT_Err_t YAWT_q_enqueue_frame_max_data(YAWT_Q_Context_t *con, uint64_t max_dat
   return YAWT_Q_OK;
 }
 
+YAWT_Err_t YAWT_q_enqueue_frame_max_streams(YAWT_Q_Context_t *con, int bidi, uint64_t max_streams) {
+  ANB_Slab_t *queue = con->tx_buffer;
+  YAWT_Q_WireFrame_t f;
+  memset(&f, 0, sizeof(f));
+
+  size_t cursor = 0;
+  uint64_t n;
+  YAWT_Err_t err;
+
+  if (cursor + 1 > YAWT_Q_MAX_PKT_SIZE) return YAWT_Q_ERR_SHORT_BUFFER;
+  f.wire_data[cursor++] = bidi ? 0x12 : 0x13;  // MAX_STREAMS (bidi / uni)
+
+  err = YAWT_q_varint_encode(max_streams, f.wire_data + cursor, YAWT_Q_MAX_PKT_SIZE - cursor, &n);
+  if (err != YAWT_Q_OK) return err;
+  cursor += n;
+
+  f.type = bidi ? YAWT_Q_FRAME_MAX_STREAMS_BIDI : YAWT_Q_FRAME_MAX_STREAMS_UNI;
+  f.level = YAWT_Q_LEVEL_APPLICATION;
+  f.wire_len = cursor;
+
+  ANB_slab_push_item(queue, (const uint8_t *)&f, sizeof(f));
+  return YAWT_Q_OK;
+}
+
 YAWT_Err_t YAWT_q_enqueue_frame_stream_data_blocked(YAWT_Q_Context_t *con,
                                                            uint64_t stream_id,
                                                            uint64_t max_stream_data) {

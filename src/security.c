@@ -8,6 +8,7 @@ static YAWT_Q_SecurityPolicy_t _policy = {
   .max_stream_fc_rx_credit_bytes = 8 * 1024 * 1024,
   .fc_threshold_percent = 75,
   .fc_auto_increase_factor = 2,
+  .stream_close_grace_ms = 10000,
 };
 
 static YAWT_Q_FlowControl_t _default_local_fc = {

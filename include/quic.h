@@ -127,7 +127,7 @@ typedef struct {
  * @brief Connection-level counters and packet number tracking.
  */
 typedef struct {
-  // Connection flow-control meter (RFC 9000 §4.5/§19.9): stream body bytes
+  // Connection flow-control meter (RFC 9000 §4.5/§19.9): stream body credit
   // ONLY — the MAX_DATA/initial_max_data limit is defined on the sum of
   // stream final sizes. CRYPTO bytes, packet headers, and padding never
   // enter these fields; §4 names the crypto layer's own buffering regime
@@ -135,10 +135,12 @@ typedef struct {
   // STREAM frame counts whenever it is processed, including 1-RTT data that
   // overtakes the local handshake-completion signal (§19.9 "remembered
   // limits in Early Data" makes the validation seam irrelevant).
+  // fc_rx_bytes counts the largest offset received per stream, plus the gap
+  // between that high-water and the final size carried by RESET_STREAM.
   // fc_tx_bytes is the sum of per-stream sent high-water offsets
   // (tx_sent_offset). It advances when a STREAM frame is placed in a packet, so
   // retransmits add nothing and queued-but-unsent bytes do not consume credit.
-  uint64_t fc_rx_bytes;  // stream body bytes consumed, largest-offset metering
+  uint64_t fc_rx_bytes;  // stream body credit consumed: largest offset received plus RESET_STREAM final-size gaps
   uint64_t fc_tx_bytes;  // sum of per-stream highest offsets placed in packets
   // RFC 9000 Section 12.3 - Counters for each space, indexed by YAWT_Q_Encryption_Level_t
   uint64_t next_pkt_num_tx[4];   // per encryption level: next TX packet number to send
@@ -361,6 +363,18 @@ YAWT_Err_t YAWT_q_enqueue_frame_stream_data_blocked(YAWT_Q_Context_t *con,
 YAWT_Err_t YAWT_q_enqueue_frame_max_stream_data(YAWT_Q_Context_t *con,
                                                        uint64_t stream_id,
                                                        uint64_t max_stream_data);
+
+/**
+ * @internal
+ * @ingroup QUIC_Internal
+ * @brief Encode a MAX_STREAMS frame and push to tx_buffer.
+ * @param con The QUIC connection.
+ * @param bidi Non-zero for MAX_STREAMS (bidi, 0x12), zero for uni (0x13).
+ * @param max_streams The new cumulative limit on streams the peer may open.
+ * @return YAWT_ERR_OK on success, or an error code.
+ * @note Level: APPLICATION only. RFC 9000 §19.11.
+ */
+YAWT_Err_t YAWT_q_enqueue_frame_max_streams(YAWT_Q_Context_t *con, int bidi, uint64_t max_streams);
 
 struct YAWT_Q_Crypto;
 typedef struct YAWT_Q_Crypto_t YAWT_Q_Crypto_t;

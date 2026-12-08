@@ -44,6 +44,7 @@ typedef struct {
   uint64_t max_stream_fc_rx_credit_bytes; /**< Max per-stream flow-control credit beyond delivered bytes; advertised MAX_STREAM_DATA is never more than delivered + this (0 = unlimited). Independent of max_conn_fc_rx_credit_bytes: the sender obeys both limits */
   uint64_t fc_threshold_percent;     /**< 0-100: fire EVT_FLOW_CONTROL at this % of an RX or TX limit consumed (default 75); 0 or >100 disables */
   uint64_t fc_auto_increase_factor;  /**< Multiplier for auto-increase when callback returns 0 (default 2) */
+  uint64_t stream_close_grace_ms;    /**< Tombstone lifetime before reaping a closed stream (ms); 0 = default 10000. Actual retention is at least 2 * smoothed_rtt so late duplicates cannot resurrect the stream */
 } YAWT_Q_SecurityPolicy_t;
 
 /**

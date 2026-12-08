@@ -34,7 +34,7 @@ API/event mistakes or narrow edge cases.
 | # | Area / file | Bug | Severity | Status | Commit or reference |
 |---|-------------|-----|----------|--------|---------------------|
 | 1 | QUIC `src/quic.c` | `YAWT_q_parse_frame` has no cases for ACK_ECN, NEW_TOKEN, STREAMS_BLOCKED, or RETIRE_CONNECTION_ID | High | Fixed in C: all four parse and dispatch; ACK_ECN's ACK is processed, its ECN counts ignored | `89bf383` |
-| 2 | QUIC `src/quic_connection.c` | Stream metadata is never freed; `MAX_STREAMS` is never sent; no RX `STREAM_LIMIT_ERROR` | High | Fixed only in Rust (Phase 2); still in C | Design §6.1 #5; t13s1 |
+| 2 | QUIC `src/quic_connection.c` | Stream metadata is never freed; `MAX_STREAMS` is never sent; no RX `STREAM_LIMIT_ERROR` | High | Fixed in C (uncommitted): lazy metadata, close-time `MAX_STREAMS`, final-size credit, configurable tombstone/reap (default 10s, at least 2×srtt). RX stream-limit/direction enforcement intentionally omitted | `tests/test_stream_lifecycle.c`; Design §6.1 #5; t13s1 |
 | 3 | QUIC `_drain_tx` | Send gate holds *all* STREAM frames once total queued bytes exceed the window | Medium | Fixed in C: per-frame admission against `tx_sent_offset`; honest over-window cases in `test_fc_limits.c` | Design §6.1 #6; t13s1; `FLOW_CONTROL.md` §4.4 |
 | 4 | QUIC stats | Flow-control and anti-amplification counters shared the same fields, and were zeroed at address validation | Medium | Fixed in C (`6cd7b46`): split into `fc_rx_bytes`/`fc_tx_bytes` (§4.5 stream bodies, never reset); reset deleted at the completion seam; `test_fc_limits.c` counter case. The companion `amp_*` wire meter was later removed by #5 | `6cd7b46` |
 | 5 | QUIC `_drain_tx` | Anti-amplification is log-only ("TEMPORARILY DISABLED") | High | Closed — not applicable: §8.1 enforced structurally by mandatory Retry (server con born `ADDR_VALIDATED`); `amp_*` meters and log-only stub removed | Design §6.1 #8; t13s1 |
@@ -183,8 +183,50 @@ connection is freed. There is no enqueue of `MAX_STREAMS`.
 send path; the receive path does not raise `STREAM_LIMIT_ERROR`.
 
 **Fix.** Rust frees finished streams, sends `MAX_STREAMS`, and rejects
-peer-opened streams past the limit. Each case has a test (Phase 2, t13s1).
-Not changed in C.
+peer-opened streams past the limit. C takes the simpler path:
+
+- Stream metadata is allocated lazily, on the first send or the first received
+  frame naming the stream. `YAWT_q_con_next_stream_id()` only advances a
+  counter; it does not allocate metadata or reserve a stream.
+- `YAWT_q_con_send_stream()` allocates only the ID actually sent on. Lower IDs
+  are not pre-created. A hardcoded send advances the ID counter past the ID it
+  used, so `next_stream_id()` does not hand it out again.
+- Receive does not police remote stream compliance. Any stream frame allocates
+  metadata for the named ID if absent; there is no `STREAM_STATE_ERROR`,
+  `STREAM_LIMIT_ERROR`, direction matrix, or lower-ID creation. A frame for a
+  stream that is still a tombstone is ignored. Once the tombstone is reaped, a
+  later frame allocates fresh metadata for that ID; the RTT floor in the reap
+  timer makes that unlikely for a well-behaved peer.
+- When every direction is terminal and no STREAM/RESET_STREAM frame is left
+  in `tx_buffer`, `close_time` is set. That is the close point: `MAX_STREAMS`
+  is granted for peer-initiated streams, the stream's final size moves into
+  the connection's closed-stream credit meter (RFC 9000 §4.5), and
+  `EVT_STREAM_CLOSE` fires so H3/WT/APP free their slots.
+- The entry remains as a QUIC-only tombstone for the
+  `stream_close_grace_ms` security-policy setting (default 10s), extended to
+  at least two smoothed RTTs so a duplicate or retransmit from a slow peer
+  still hits the ignore path. `_maint_retire_streams()` then frees it. Reaping
+  is memory reclamation only: no protocol state changes, so advertised credit
+  does not move when the entry disappears. A packet delayed beyond that window
+  can still resurrect the ID; that is accepted as an incorrect or nefarious
+  endpoint case.
+- `RESET_STREAM` records the received Final Size, rejects a conflicting one
+  with `FINAL_SIZE_ERROR`, and charges the gap above the received high-water to
+  the connection hard meter (`stats.fc_rx_bytes`). The stream's
+  `rx_highest_offset` becomes the final size, while `rx_next_offset` remains
+  the delivered-byte cursor. Both stream and connection flow-control limits
+  are enforced. Those are resource-accounting checks, not remote compliance.
+- `RESET_RECEIVED` freezes only the RX half. Data after `STOP_SENDING` still
+  counts toward flow control until a final size is known; after FIN/RESET the
+  final size already covers every valid offset. `MAX_STREAM_DATA` and
+  `STOP_SENDING` remain valid for the TX half of a bidirectional stream.
+- `YAWT_q_con_reset_stream()` allocates metadata lazily like `send_stream()`,
+  so `RESET_STREAM` can be the first frame that mentions a stream; a newly
+  allocated stream sends final size 0.
+
+Half-open caps are deferred to a later safety-guard phase. Until then,
+peer-created stream state is bounded by the tombstone/reap path and connection
+teardown, not by `MAX_STREAMS` enforcement.
 
 **How it was found.** Design review §6.1 #5, 2026-11-20.
 
@@ -1305,7 +1347,11 @@ message.
 
 ## What this suggests, if you want a next step
 
-Remaining open item: **#2** (stream state / `MAX_STREAMS`). **#10** is fixed
+Remaining open item: none of the original C bugs. **#2** (stream state /
+`MAX_STREAMS`) is fixed in C (uncommitted): lazy metadata, close-time
+`MAX_STREAMS`, final-size credit, and a configurable tombstone before reap
+(default 10s, at least 2×srtt). Remote stream-limit/direction enforcement is
+intentionally omitted. The half-open caps are a later safety-guard phase. **#10** is fixed
 in C (`tests/test_transport_params.c`). **#3** is fixed in C:
 per-frame admission and TX threshold alerts are covered by
 `tests/test_fc_limits.c`. **#6** is fixed in C as well (RFC 9001 A.2/A.5

@@ -74,18 +74,15 @@ static void _wt_conn_destroy(YAWT_WT_Context_t *ctx) {
   YAWT_Q_Context_t *con = ctx->qcon;
   if (con) {
     YAWT_LOG(YAWT_LOG_INFO, "CID:%s wt: destroying context", YAWT_q_cid_to_hex(YAWT_q_con_get_cid(con)));
-    ANB_Slab_t *slab = YAWT_q_con_get_stream_userdata_slab(con);
-    if (slab) {
-      ANB_SlabIter_t iter = {0};
-      size_t item_size;
-      uint8_t *item;
-      while ((item = ANB_slab_peek_item_iter(slab, &iter, &item_size)) != NULL) {
-        YAWT_Q_StreamUserData_t *sud = (YAWT_Q_StreamUserData_t *)item;
-        if (_wt_stream_defined(sud)) { //free WT stream metadata we are responsible for
-          free(sud->user_data[YAWT_UD_WT]);
-        }
-        sud->user_data[YAWT_UD_WT] = NULL; //null out any set to sentinal
+    // Per-stream WT state is normally freed on EVT_STREAM_CLOSE, which QUIC
+    // sends for every stream before EVT_CLOSE. Sweep any slot the app failed
+    // to forward so teardown cannot be blocked by a leaked downstream slot.
+    YAWT_Q_StreamUserData_t *sud, *tmp;
+    HASH_ITER(hh, con->stream_userdata, sud, tmp) {
+      if (_wt_stream_defined(sud)) {
+        _wt_sud_destroy(sud);
       }
+      sud->user_data[YAWT_UD_WT] = NULL;
     }
   }
   for (uint64_t i = 0; i < ctx->nsessions; i++) {
@@ -327,6 +324,16 @@ YAWT_WT_Error_t YAWT_wt_on_event(YAWT_Q_Context_t *con,
     return YAWT_WT_OK;
   }
 
+  // A stream reached its terminal state (or the connection is being torn
+  // down): free our slot and clear it (sentinel too). The QUIC container
+  // remains as a tombstone, so do not keep the pointer.
+  if (event == YAWT_Q_EVT_STREAM_CLOSE) {
+    YAWT_Q_StreamUserData_t *sud = param.P_EVT_STREAM_CLOSE.stream_ud;
+    _wt_sud_destroy(sud);
+    sud->user_data[YAWT_UD_WT] = NULL;
+    return YAWT_WT_OK;
+  }
+
   YAWT_WT_Context_t *ctx = YAWT_q_con_get_user_data(con, YAWT_UD_WT);
 
   if (event == YAWT_Q_EVT_CLOSE) {
@@ -560,8 +567,8 @@ YAWT_WT_Error_t YAWT_wt_open_stream(YAWT_WT_Context_t *ctx,
   if (YAWT_q_varint_encode(wire, hdr, wire_sz, &written) != YAWT_Q_OK) return YAWT_WT_ERR_SHORT_BUFFER;
   if (YAWT_q_varint_encode(sid, hdr + wire_sz, sid_sz, &written) != YAWT_Q_OK) return YAWT_WT_ERR_SHORT_BUFFER;
 
-  // send_stream runs the QUIC MAX_STREAMS check before creating the stream, so a
-  // limit failure leaves no partial state. (WT-level WT_MAX_STREAMS is not enforced.)
+  // send_stream runs the QUIC MAX_STREAMS check. On failure the ID stays used
+  // (next_stream_id already made its entry). (WT-level WT_MAX_STREAMS is not enforced.)
   YAWT_Q_IoVec_t iov = { .buf = hdr, .len = wire_sz + sid_sz };
   if (YAWT_q_con_send_stream(ctx->qcon, stream_id, &iov, 1, 0) != YAWT_Q_OK) {
     YAWT_LOG(YAWT_LOG_WARN, "wt: open_stream: send_stream failed for stream %lu (max_streams?)", stream_id);

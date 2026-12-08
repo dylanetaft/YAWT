@@ -40,7 +40,7 @@ struct YAWT_Q_Context_t {
   void *endpoint_user_data;         // opaque app pointer copied from YAWT_Q_Endpoint_t.user_data
   YAWT_Q_Crypto_t *crypto;
   ANB_Slab_t *stream_rx;            // out-of-order RX: YAWT_Q_Frame_BufferedStream_t items
-  ANB_Slab_t *stream_userdata;      // YAWT_Q_StreamUserData_t per open stream
+  YAWT_Q_StreamUserData_t *stream_userdata; // uthash head: one entry per created stream (open or recently closed tombstone), keyed on stream_id
   YAWT_Q_FlowControl_t local_fc;    // our limits (what we advertise to peer)
   YAWT_Q_FlowControl_t peer_fc;     // peer's limits (what we respect when sending)
   bool data_blocked;              /* edge-trigger: connection-level DATA_BLOCKED sent */
@@ -67,10 +67,16 @@ struct YAWT_Q_Context_t {
   YAWT_Q_ConnState_t state;         // RFC 9000 §10.2: OPEN, SELF_CLOSE_CLOSING, or PEER_CLOSE_DRAINING
   uint32_t closing_rx_count;        // RFC 9000 §10.2.1: packet counter for closing-state rate limiting
   /* RFC 9000 §2.1: next locally-initiated stream ID per direction (steps by 4).
-   * Seeded in con_create from role; advanced by next_stream_id and by local
-   * _stream_meta_add (covers H3 hardcoded control/QPACK IDs). */
+   * Seeded in con_create from role. Advanced by next_stream_id and by a
+   * hardcoded local send, so it never hands out an ID already used. Metadata
+   * is allocated lazily on first send or first received frame. */
   uint64_t next_local_stream_id_bidi;
   uint64_t next_local_stream_id_uni;
+  /* Running sum of the final sizes of streams that have closed. RFC 9000 §4.5
+   * keeps a closed stream's final size charged to connection flow control for
+   * the life of the connection; each stream moves its credit here at close so
+   * reaping the tombstone cannot hand that credit back to the peer. */
+  uint64_t rx_closed_final_size_sum;
 
   /* Client Retry echo (RFC 9000 §8.1.2): the token from an accepted Retry packet,
    * copied out of the transient datagram buffer so every subsequent Initial can
@@ -83,33 +89,39 @@ struct YAWT_Q_Context_t {
 /**
  * @internal
  * @ingroup QUIC_Internal
- * @brief Stream metadata — one per open stream, stored in the con->stream_userdata slab.
+ * @brief Stream metadata — one per live stream (open or recently closed tombstone), hung off its con->stream_userdata entry.
  * @note Tracks reassembly + flow-control position so EVT_STREAM can be delivered gap-free.
  *       RFC 9000 §3.1/3.2: TX and RX are independent state machines.
- *       If the metadata exists, both directions are active by default.
  *       The state field tracks termination reasons (FIN, RESET, STOP_SENDING).
  */
 typedef struct {
   uint64_t stream_id;
   uint64_t rx_next_offset;
-  uint64_t rx_highest_offset;  // RFC 9000 §4.5: highest offset received — the RX flow-control meter (counts each offset once; retransmits/overlaps consume no new credit)
+  uint64_t rx_highest_offset;  // RFC 9000 §4.5: RX flow-control meter — highest offset received, raised to the final size when FIN/RESET_STREAM fixes it (counts each offset once; retransmits/overlaps consume no new credit)
   uint64_t tx_next_offset;     // next stream offset to append to the TX queue; may run ahead of what is sent (not the flow-control meter)
   uint64_t tx_sent_offset;     // RFC 9000 §4.5: highest offset + length placed in a packet — the TX flow-control meter
-  uint64_t rx_final_size;  // RFC 9000 §4.5: final size once known (FIN or RESET_STREAM)
+  uint64_t rx_final_size;  // RFC 9000 §4.5: valid when state has RX_SIZE_KNOWN
   YAWT_Q_StreamFC_t fc;
-  uint8_t state;  // bitwise OR of YAWT_Q_StreamState_t flags
+  uint16_t state;  // bitwise OR of YAWT_Q_StreamState_t flags
+  /* Reaping mark. close_time is set once both directions are terminal and all
+   * TX is ACKed. The entry then stays as a small tombstone for a grace period
+   * to absorb late/reordered frames, and is reaped afterwards (memory only). */
+  double close_time;
 } YAWT_Q_Stream_t;
 
 /**
  * @internal
  * @ingroup QUIC_Internal
- * @brief Per-stream user data container — one per open stream, stored in the con->stream_userdata slab.
+ * @brief Per-stream user data container — one per created stream, in the con->stream_userdata hash.
  * @note Each protocol layer (QUIC, H3, WT, APP) mallocs its per-stream metadata and stores it in user_data[slot].
  *       The QUIC layer mallocs YAWT_Q_Stream_t and stores it in user_data[YAWT_UD_QUIC].
  *       Upper layers malloc their own structs and store in their respective slots.
+ *       After EVT_STREAM_CLOSE the container remains as a QUIC-only tombstone
+ *       until reaped; upper-layer slots must be cleared by that event.
  */
 struct YAWT_Q_StreamUserData_t {
   uint64_t stream_id;
   void *user_data[YAWT_UD_COUNT];
+  UT_hash_handle hh;  // con->stream_userdata, keyed on stream_id
 };
 
