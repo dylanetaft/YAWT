@@ -77,9 +77,9 @@ static uint64_t _stream_rx_credit(const YAWT_Q_Stream_t *m) {
 // reaping it later cannot change the advertised MAX_DATA. Not fc_rx_bytes,
 // which counts gaps.
 static uint64_t _conn_fc_rx_delivered(const YAWT_Q_Context_t *con) {
-  uint64_t sum = con->rx_closed_final_size_sum;
+  uint64_t sum = con->streams.rx_closed_final_size_sum;
   YAWT_Q_StreamUserData_t *sud, *tmp;
-  HASH_ITER(hh, con->stream_userdata, sud, tmp) {
+  HASH_ITER(hh, con->streams.userdata, sud, tmp) {
     YAWT_Q_Stream_t *m = SUD_META(sud);
     if (m && m->close_time < 0.0) sum = _saturating_add(sum, _stream_rx_credit(m));
   }
@@ -273,7 +273,7 @@ static inline bool _stream_should_rx(const YAWT_Q_Stream_t *m) {
 // Returns 1 if the limit went up.
 static int _fc_auto_adjust_stream_rx(YAWT_Q_Context_t *con, uint64_t stream_id, uint64_t current_limit) {
   if (!con || current_limit == 0) return 0;
-  YAWT_Q_StreamUserData_t *sud = _stream_meta_find(con->stream_userdata, stream_id);
+  YAWT_Q_StreamUserData_t *sud = _stream_meta_find(con->streams.userdata, stream_id);
   if (!sud) return 0;
   if (!_stream_should_rx(SUD_META(sud))) return 0;
   uint64_t before = SUD_META(sud)->fc.rx_max_data;
@@ -488,11 +488,11 @@ YAWT_Q_Context_t *YAWT_q_con_create(YAWT_Q_Con_Create_Info_t *info, double now) 
   con->role = info->is_server ? YAWT_Q_ROLE_SERVER : YAWT_Q_ROLE_CLIENT;
   /* RFC 9000 §2.1: first local stream ID equals the type's low-2-bit value */
   if (con->role == YAWT_Q_ROLE_SERVER) {
-    con->next_local_stream_id_bidi = YAWT_Q_S_BIDI;
-    con->next_local_stream_id_uni  = YAWT_Q_S_UNI;
+    con->streams.next_local_stream_id_bidi = YAWT_Q_S_BIDI;
+    con->streams.next_local_stream_id_uni  = YAWT_Q_S_UNI;
   } else {
-    con->next_local_stream_id_bidi = YAWT_Q_C_BIDI;
-    con->next_local_stream_id_uni  = YAWT_Q_C_UNI;
+    con->streams.next_local_stream_id_bidi = YAWT_Q_C_BIDI;
+    con->streams.next_local_stream_id_uni  = YAWT_Q_C_UNI;
   }
   if (!info->is_server && info->hostname) {
     YAWT_q_crypto_set_hostname(con->crypto, info->hostname);
@@ -570,7 +570,7 @@ void YAWT_q_con_free(YAWT_Q_Context_t **con) {
   // Streams already closed at runtime were announced then; do not fire a
   // second EVT_STREAM_CLOSE for their tombstones.
   YAWT_Q_StreamUserData_t *sud, *tmp;
-  HASH_ITER(hh, c->stream_userdata, sud, tmp) {
+  HASH_ITER(hh, c->streams.userdata, sud, tmp) {
     YAWT_Q_Stream_t *m = SUD_META(sud);
     if (m && m->close_time >= 0.0) continue;
     _stream_close_event(c, sud);
@@ -593,7 +593,7 @@ void YAWT_q_con_free(YAWT_Q_Context_t **con) {
   }
 
   // Check stream-level slots
-  HASH_ITER(hh, c->stream_userdata, sud, tmp) {
+  HASH_ITER(hh, c->streams.userdata, sud, tmp) {
     for (int slot = YAWT_UD_H3; slot <= YAWT_UD_WT; slot++) {
       if (sud->user_data[slot] != NULL) {
         YAWT_LOG(YAWT_LOG_ERROR,
@@ -620,7 +620,7 @@ void YAWT_q_con_free(YAWT_Q_Context_t **con) {
   ANB_slab_destroy(c->stream_rx);
   
   // Free every stream entry: QUIC and app slots, then the entry
-  HASH_ITER(hh, c->stream_userdata, sud, tmp) {
+  HASH_ITER(hh, c->streams.userdata, sud, tmp) {
     _stream_free(c, sud);
   }
   free(c->peer_addr.addr);
@@ -746,11 +746,11 @@ static void _stream_fc_init(const YAWT_Q_Context_t *con, YAWT_Q_Stream_t *m) {
   }
 }
 
-// Create a new stream entry and add it to the con->stream_userdata hash.
-// Called on first use: the first send or the first received frame naming the
-// stream. Flow control is initialized here, from the current transport
-// parameters, so lazy allocation cannot freeze pre-handshake limits.
-static YAWT_Q_StreamUserData_t *_stream_meta_add(YAWT_Q_Context_t *con, uint64_t stream_id) {
+// Create one stream entry and add it to the con->streams.userdata hash.
+// Flow control is initialized here, from the current transport parameters, so
+// lazy allocation cannot freeze pre-handshake limits. Pure allocation: no
+// limit, watermark, or event logic.
+static YAWT_Q_StreamUserData_t *_stream_alloc(YAWT_Q_Context_t *con, uint64_t stream_id) {
   YAWT_Q_StreamUserData_t *sud = calloc(1, sizeof(*sud));
   if (!sud) return NULL;
   sud->stream_id = stream_id;
@@ -767,38 +767,125 @@ static YAWT_Q_StreamUserData_t *_stream_meta_add(YAWT_Q_Context_t *con, uint64_t
   _stream_fc_init(con, meta);
   sud->user_data[YAWT_UD_QUIC] = meta;
 
-  HASH_ADD(hh, con->stream_userdata, stream_id, sizeof(sud->stream_id), sud);
+  HASH_ADD(hh, con->streams.userdata, stream_id, sizeof(sud->stream_id), sud);
   return sud;
 }
 
-// Find the stream a received frame names, creating its metadata on first use.
-// Closed streams stay as tombstones for the grace period and are ignored; once
-// reaped, a frame for that ID simply allocates a fresh entry. Remote stream
-// compliance is not policed here: resources are reclaimed as streams close,
-// and the normal connection timeout reaps a dead peer.
-static YAWT_Q_StreamUserData_t *_stream_rx_get(YAWT_Q_Context_t *con, uint64_t stream_id) {
-  YAWT_Q_StreamUserData_t *sud = _stream_meta_find(con->stream_userdata, stream_id);
-  if (sud) {
+// Open or find the stream named by a received frame.
+//
+// Peer-initiated IDs are materialized as a range: RFC 9000 §2.1 says using a
+// higher ID opens every lower ID of that type. streams.peer_opened_* counts
+// peer streams ever opened (the watermark + 1), so an absent entry below it is
+// a reaped stream and the frame is ignored. A frame at or above the watermark
+// must fit local_fc.max_streams_*, or it is STREAM_LIMIT_ERROR.
+//
+// Locally initiated IDs stay lazy: the app opens them, so a frame that names
+// one only allocates that ID. Held: §19.5/§19.10 STREAM_STATE_ERROR for a
+// locally initiated ID at/above next_local_stream_id; direction/state policing
+// is a later phase.
+//
+// Returns YAWT_Q_OK with *out set (live stream), YAWT_Q_OK with *out NULL
+// (tombstone, reaped, or local allocation failure: ignore the frame), or an
+// error after queueing CONNECTION_CLOSE.
+static YAWT_Err_t _stream_rx_open(YAWT_Q_Context_t *con, uint64_t stream_id,
+                                  YAWT_Q_Frame_Type_t frame_type,
+                                  YAWT_Q_StreamUserData_t **out) {
+  *out = NULL;
+  if (_is_closing(con)) return YAWT_Q_OK;
+  uint64_t index = stream_id >> 2;
+
+  if (!_stream_peer_opened(con, stream_id)) {
+    // Locally initiated: the app controls the watermark. Keep lazy allocation.
+    YAWT_Q_StreamUserData_t *sud = _stream_meta_find(con->streams.userdata, stream_id);
+    if (sud) {
+      YAWT_Q_Stream_t *m = SUD_META(sud);
+      if (!m || m->close_time >= 0.0) {
+        YAWT_LOG(YAWT_LOG_DEBUG, "RX: Stream %lu is closed, ignoring frame", stream_id);
+        return YAWT_Q_OK;
+      }
+      *out = sud;
+      return YAWT_Q_OK;
+    }
+    sud = _stream_alloc(con, stream_id);
+    if (!sud) {
+      YAWT_LOG(YAWT_LOG_ERROR, "RX: Failed to allocate stream metadata for stream %lu", stream_id);
+      return YAWT_Q_OK;
+    }
+    YAWT_LOG(YAWT_LOG_INFO, "RX: Stream %lu: new local-side metadata allocated", stream_id);
+    *out = sud;
+    return YAWT_Q_OK;
+  }
+
+  bool bidi = (stream_id & 0x02) == 0;
+  uint64_t opened = bidi ? con->streams.peer_opened_bidi
+                         : con->streams.peer_opened_uni;
+  uint64_t limit = bidi ? con->local_fc.max_streams_bidi
+                        : con->local_fc.max_streams_uni;
+
+  if (index < opened) {
+    // Already opened. No entry means it closed and was reaped: ignore the
+    // late frame rather than resurrecting metadata.
+    YAWT_Q_StreamUserData_t *sud = _stream_meta_find(con->streams.userdata, stream_id);
+    if (!sud) return YAWT_Q_OK;
     YAWT_Q_Stream_t *m = SUD_META(sud);
     if (!m || m->close_time >= 0.0) {
       YAWT_LOG(YAWT_LOG_DEBUG, "RX: Stream %lu is closed, ignoring frame", stream_id);
-      return NULL;
+      return YAWT_Q_OK;
     }
-    return sud;
+    *out = sud;
+    return YAWT_Q_OK;
   }
 
-  sud = _stream_meta_add(con, stream_id);
-  if (!sud) {
-    YAWT_LOG(YAWT_LOG_ERROR, "RX: Failed to allocate stream metadata for stream %lu", stream_id);
-    return NULL;
+  // RFC 9000 §4.6: the peer may not open index >= the cumulative limit.
+  if (index >= limit) {
+    YAWT_LOG(YAWT_LOG_ERROR, "STREAM_LIMIT_ERROR: stream %lu index %lu >= limit %lu",
+             stream_id, index, limit);
+    _send_connection_close(con, YAWT_Q_ERR_STREAM_LIMIT_ERROR, frame_type);
+    _record_close(con, YAWT_Q_ERR_STREAM_LIMIT_ERROR, "stream limit exceeded",
+                  sizeof("stream limit exceeded") - 1,
+                  YAWT_Q_STATE_SELF_CLOSE_CLOSING);
+    return YAWT_Q_ERR_STREAM_LIMIT_ERROR;
   }
-  YAWT_LOG(YAWT_LOG_INFO, "RX: Stream %lu: new stream metadata allocated", stream_id);
-  return sud;
+
+  // Materialize the implicit gap [opened, index]. On allocation failure the
+  // packet cannot be stored; close rather than ACK data that was dropped.
+  uint64_t first = opened;
+  for (uint64_t i = first; i <= index; i++) {
+    uint64_t id = (i << 2) | (stream_id & 0x03);
+    if (_stream_meta_find(con->streams.userdata, id)) continue;
+    if (!_stream_alloc(con, id)) {
+      YAWT_LOG(YAWT_LOG_ERROR, "RX: Failed to allocate stream metadata for stream %lu", id);
+      _send_connection_close(con, YAWT_Q_ERR_INTERNAL_ERROR, frame_type);
+      _record_close(con, YAWT_Q_ERR_INTERNAL_ERROR, "stream metadata allocation failed",
+                    sizeof("stream metadata allocation failed") - 1,
+                    YAWT_Q_STATE_SELF_CLOSE_CLOSING);
+      return YAWT_Q_ERR_ALLOC;
+    }
+  }
+  if (bidi) con->streams.peer_opened_bidi = index + 1;
+  else      con->streams.peer_opened_uni  = index + 1;
+
+  if (first == index) {
+    YAWT_LOG(YAWT_LOG_INFO, "RX: Stream %lu: new peer metadata allocated", stream_id);
+  } else {
+    uint64_t first_id = (first << 2) | (stream_id & 0x03);
+    YAWT_LOG(YAWT_LOG_INFO, "RX: Streams %lu..%lu: new peer metadata allocated",
+             first_id, stream_id);
+  }
+  *out = _stream_meta_find(con->streams.userdata, stream_id);
+  if (*out) {
+    YAWT_Q_Stream_t *m = SUD_META(*out);
+    if (!m || m->close_time >= 0.0) {
+      YAWT_LOG(YAWT_LOG_DEBUG, "RX: Stream %lu is closed, ignoring frame", stream_id);
+      *out = NULL;
+    }
+  }
+  return YAWT_Q_OK;
 }
 
 YAWT_Q_StreamUserData_t *YAWT_q_con_get_stream_userdata(YAWT_Q_Context_t *con, uint64_t stream_id) {
   if (!con) return NULL;
-  return _stream_meta_find(con->stream_userdata, stream_id);
+  return _stream_meta_find(con->streams.userdata, stream_id);
 }
 
 // Tell the upper layers a stream is going away, so they free and clear their
@@ -818,7 +905,7 @@ static void _stream_free(YAWT_Q_Context_t *con, YAWT_Q_StreamUserData_t *sud) {
   YAWT_Q_Stream_t *m = SUD_META(sud);
   free(m);
   free(sud->user_data[YAWT_UD_APP]);
-  HASH_DEL(con->stream_userdata, sud);
+  HASH_DEL(con->streams.userdata, sud);
   free(sud);
 }
 
@@ -826,8 +913,8 @@ uint64_t YAWT_q_con_next_stream_id(YAWT_Q_Context_t *con, bool is_bidi) {
   if (!con) return 0;
   // RFC 9000 §2.1: per-role, per-direction IDs step by 4. Counters are seeded
   // in con_create.
-  uint64_t *next = is_bidi ? &con->next_local_stream_id_bidi
-                           : &con->next_local_stream_id_uni;
+  uint64_t *next = is_bidi ? &con->streams.next_local_stream_id_bidi
+                           : &con->streams.next_local_stream_id_uni;
   uint64_t id = *next;
   *next = id + 4;
   return id;
@@ -1161,8 +1248,10 @@ static YAWT_Err_t _handle_frames(YAWT_Q_Context_t *con,
       }
 
       case YAWT_Q_FRAME_STREAM: {
-        // NULL: the stream is closed (tombstone), so ignore the frame.
-        YAWT_Q_StreamUserData_t *sud = _stream_rx_get(con, frame.stream.stream_id);
+        // NULL: tombstone, reaped, or allocation failure, so ignore the frame.
+        YAWT_Q_StreamUserData_t *sud = NULL;
+        if (_stream_rx_open(con, frame.stream.stream_id, YAWT_Q_FRAME_STREAM, &sud) != YAWT_Q_OK)
+          break;  // CONNECTION_CLOSE already queued
         if (!sud) break;
         uint64_t end = frame.stream.offset + frame.stream.data_len;
 
@@ -1334,8 +1423,12 @@ static YAWT_Err_t _handle_frames(YAWT_Q_Context_t *con,
         }
         break;
       case YAWT_Q_FRAME_MAX_STREAM_DATA: {
-        YAWT_Q_StreamUserData_t *sud = _stream_rx_get(con, frame.max_stream_data.stream_id);
-        if (sud && _stream_state_allows_tx(SUD_META(sud)) &&
+        YAWT_Q_StreamUserData_t *sud = NULL;
+        if (_stream_rx_open(con, frame.max_stream_data.stream_id,
+                            YAWT_Q_FRAME_MAX_STREAM_DATA, &sud) != YAWT_Q_OK)
+          break;  // CONNECTION_CLOSE already queued
+        if (!sud) break;
+        if (_stream_state_allows_tx(SUD_META(sud)) &&
             frame.max_stream_data.max_stream_data > SUD_META(sud)->fc.tx_max_data) {
           YAWT_Q_Stream_t *m = SUD_META(sud);
           m->fc.tx_max_data = frame.max_stream_data.max_stream_data;
@@ -1393,8 +1486,11 @@ static YAWT_Err_t _handle_frames(YAWT_Q_Context_t *con,
         YAWT_LOG(YAWT_LOG_INFO, "RESET_STREAM received: stream=%lu, error=%lu, final_size=%lu",
                  frame.reset_stream.stream_id, frame.reset_stream.app_error_code,
                  frame.reset_stream.final_size);
-        YAWT_Q_StreamUserData_t *sud = _stream_rx_get(con, frame.reset_stream.stream_id);
-        if (!sud) break;  // closed stream: nothing to reset
+        YAWT_Q_StreamUserData_t *sud = NULL;
+        if (_stream_rx_open(con, frame.reset_stream.stream_id,
+                            YAWT_Q_FRAME_RESET_STREAM, &sud) != YAWT_Q_OK)
+          break;  // CONNECTION_CLOSE already queued
+        if (!sud) break;  // tombstone, reaped, or allocation failure
         // RFC 9000 §4.5: the Final Size field fixes the stream's final size.
         // It cannot change once known (a FIN already seen, even if its frame
         // is still buffered behind a gap, counts). A duplicate RESET_STREAM is
@@ -1480,8 +1576,11 @@ static YAWT_Err_t _handle_frames(YAWT_Q_Context_t *con,
       case YAWT_Q_FRAME_STOP_SENDING: {
         YAWT_LOG(YAWT_LOG_INFO, "STOP_SENDING received: stream=%lu, error=%lu",
                  frame.stop_sending.stream_id, frame.stop_sending.app_error_code);
-        YAWT_Q_StreamUserData_t *sud = _stream_rx_get(con, frame.stop_sending.stream_id);
-        if (!sud) break;  // closed stream: nothing left to stop
+        YAWT_Q_StreamUserData_t *sud = NULL;
+        if (_stream_rx_open(con, frame.stop_sending.stream_id,
+                            YAWT_Q_FRAME_STOP_SENDING, &sud) != YAWT_Q_OK)
+          break;  // CONNECTION_CLOSE already queued
+        if (!sud) break;  // tombstone, reaped, or allocation failure
         // TX is already reset or stopped; a late STOP_SENDING is a no-op.
         if (SUD_META(sud)->state & (YAWT_Q_STREAM_RESET_SENT | YAWT_Q_STREAM_STOPPED_RECEIVED))
           break;
@@ -1529,14 +1628,17 @@ static YAWT_Err_t _handle_frames(YAWT_Q_Context_t *con,
                  frame.stream_data_blocked.stream_id, frame.stream_data_blocked.max_stream_data);
         // RX event: the peer is stopped by OUR advertised per-stream limit,
         // so report our limit and this stream's RX meter, not TX counters.
-        YAWT_Q_StreamUserData_t *sud = _stream_rx_get(con, frame.stream_data_blocked.stream_id);
-        if (!sud) break;  // closed stream: the peer is not blocked on anything
+        YAWT_Q_StreamUserData_t *sud = NULL;
+        if (_stream_rx_open(con, frame.stream_data_blocked.stream_id,
+                            YAWT_Q_FRAME_STREAM_DATA_BLOCKED, &sud) != YAWT_Q_OK)
+          break;  // CONNECTION_CLOSE already queued
+        if (!sud) break;  // tombstone, reaped, or allocation failure
         if (!_stream_should_rx(SUD_META(sud))) break;  // RX half already terminal
-        uint64_t consumed = sud ? SUD_META(sud)->rx_highest_offset : 0;
+        uint64_t consumed = SUD_META(sud)->rx_highest_offset;
         YAWT_Q_FlowControlInfo_t info = {
           .type = YAWT_Q_FC_STREAM_RX,
           .stream_id = frame.stream_data_blocked.stream_id,
-          .current_limit = sud ? SUD_META(sud)->fc.rx_max_data : 0,
+          .current_limit = SUD_META(sud)->fc.rx_max_data,
           .consumed = consumed
         };
         YAWT_Q_EventParam_t param;
@@ -2287,7 +2389,7 @@ static void _drain_tx(YAWT_Q_Context_t *con, double now) {
         YAWT_Q_StreamUserData_t *sud = NULL;
         YAWT_Q_Stream_t *m = NULL;
         if (f->type == YAWT_Q_FRAME_STREAM) {
-          sud = _stream_meta_find(con->stream_userdata, f->stream_id);
+          sud = _stream_meta_find(con->streams.userdata, f->stream_id);
           m = sud ? SUD_META(sud) : NULL;
 
           int stream_blocked = 0;
@@ -2430,7 +2532,7 @@ static YAWT_Err_t _stream_tx_prepare(YAWT_Q_Context_t *con, uint64_t stream_id,
     }
   }
 
-  YAWT_Q_StreamUserData_t *sud = _stream_meta_find(con->stream_userdata, stream_id);
+  YAWT_Q_StreamUserData_t *sud = _stream_meta_find(con->streams.userdata, stream_id);
   if (sud) {
     YAWT_Q_Stream_t *m = SUD_META(sud);
     if (!m || m->close_time >= 0.0) {
@@ -2438,8 +2540,12 @@ static YAWT_Err_t _stream_tx_prepare(YAWT_Q_Context_t *con, uint64_t stream_id,
       return YAWT_Q_ERR_INVALID_PARAM;
     }
   } else {
-    // Allocate metadata for this ID on first use. No lower IDs are created.
-    sud = _stream_meta_add(con, stream_id);
+    // Allocate metadata for this ID on first use. No lower IDs are created:
+    // the local watermark is ours, not the peer's. A peer-initiated bidi ID
+    // can reach here before the peer opens it (a §3.1 state violation we do
+    // not police yet); the RX path advances peer_opened_* when the peer
+    // actually opens the range.
+    sud = _stream_alloc(con, stream_id);
     if (!sud) {
       YAWT_LOG(YAWT_LOG_ERROR, "TX: Failed to allocate stream metadata for stream %lu", stream_id);
       return YAWT_Q_ERR_ALLOC;
@@ -2453,8 +2559,8 @@ static YAWT_Err_t _stream_tx_prepare(YAWT_Q_Context_t *con, uint64_t stream_id,
   }
   // Keep next_stream_id ahead of a hardcoded local send.
   if (!peer) {
-    uint64_t *nextp = is_bidi ? &con->next_local_stream_id_bidi
-                              : &con->next_local_stream_id_uni;
+    uint64_t *nextp = is_bidi ? &con->streams.next_local_stream_id_bidi
+                              : &con->streams.next_local_stream_id_uni;
     if (stream_id >= *nextp) *nextp = stream_id + 4;
   }
 
@@ -2555,7 +2661,7 @@ YAWT_Err_t YAWT_q_con_stop_sending(YAWT_Q_Context_t *con, uint64_t stream_id,
                                           uint64_t app_error_code) {
   if (!con) return YAWT_Q_ERR_INVALID_PARAM;
 
-  YAWT_Q_StreamUserData_t *sud = _stream_meta_find(con->stream_userdata, stream_id);
+  YAWT_Q_StreamUserData_t *sud = _stream_meta_find(con->streams.userdata, stream_id);
   if (!sud) return YAWT_Q_ERR_INVALID_PARAM;
   YAWT_Q_Stream_t *m = SUD_META(sud);
   if (!m || m->close_time >= 0.0) return YAWT_Q_ERR_INVALID_PARAM;
@@ -2575,7 +2681,7 @@ YAWT_Err_t YAWT_q_con_stop_sending(YAWT_Q_Context_t *con, uint64_t stream_id,
 
 void YAWT_q_con_set_stream_rx_limit(YAWT_Q_Context_t *con, uint64_t stream_id, uint64_t new_limit) {
   if (!con) return;
-  YAWT_Q_StreamUserData_t *sud = _stream_meta_find(con->stream_userdata, stream_id);
+  YAWT_Q_StreamUserData_t *sud = _stream_meta_find(con->streams.userdata, stream_id);
   if (!sud) return;
   YAWT_Q_Stream_t *m = SUD_META(sud);
   if (!m || m->close_time >= 0.0) return;
@@ -2759,7 +2865,7 @@ static void _maint_retire_streams(YAWT_Q_Context_t *con, double now) {
   uint64_t granted_uni = 0;
   bool credit_moved = false;
   YAWT_Q_StreamUserData_t *sud, *tmp;
-  HASH_ITER(hh, con->stream_userdata, sud, tmp) {
+  HASH_ITER(hh, con->streams.userdata, sud, tmp) {
     YAWT_Q_Stream_t *m = SUD_META(sud);
     if (!m) continue;
 
@@ -2794,7 +2900,7 @@ static void _maint_retire_streams(YAWT_Q_Context_t *con, double now) {
     YAWT_LOG(YAWT_LOG_INFO, "Stream %lu: both directions done, closing", stream_id);
     _drop_stream_buffered(con, stream_id);
     m->close_time = now;
-    con->rx_closed_final_size_sum = _saturating_add(con->rx_closed_final_size_sum, _stream_rx_credit(m));
+    con->streams.rx_closed_final_size_sum = _saturating_add(con->streams.rx_closed_final_size_sum, _stream_rx_credit(m));
     credit_moved = true;
 
     // Only peer-initiated streams consume the limit we advertised.

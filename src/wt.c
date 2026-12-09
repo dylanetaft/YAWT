@@ -78,7 +78,7 @@ static void _wt_conn_destroy(YAWT_WT_Context_t *ctx) {
     // sends for every stream before EVT_CLOSE. Sweep any slot the app failed
     // to forward so teardown cannot be blocked by a leaked downstream slot.
     YAWT_Q_StreamUserData_t *sud, *tmp;
-    HASH_ITER(hh, con->stream_userdata, sud, tmp) {
+    HASH_ITER(hh, con->streams.userdata, sud, tmp) {
       if (_wt_stream_defined(sud)) {
         _wt_sud_destroy(sud);
       }

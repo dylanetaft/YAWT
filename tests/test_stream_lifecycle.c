@@ -4,13 +4,14 @@
  * Streams must be reclaimed, MAX_STREAMS must be granted, and frames for
  * not-yet-open or already-closed streams must follow one simple model:
  *
- *   - Stream metadata is allocated lazily on first use: the first send, the
- *     first reset, or the first received frame naming the stream.
- *     next_stream_id only advances a counter; no metadata and no lower IDs are
- *     pre-created.
- *   - Remote stream compliance is not policed: a frame for any stream ID
- *     allocates that stream if absent. Closed streams are ignored only while
- *     their tombstone exists.
+ *   - Locally initiated streams allocate metadata lazily on first send or
+ *     reset; next_stream_id only advances a counter. Peer-initiated streams
+ *     materialize the whole lower range when a frame names a higher ID
+ *     (RFC 9000 §2.1), and the stream limit is enforced: an ID past the
+ *     advertised MAX_STREAMS closes with STREAM_LIMIT_ERROR.
+ *   - Direction and frame-state compliance is not policed. A reaped peer
+ *     stream below the watermark is ignored, so a late frame cannot resurrect
+ *     it; a tombstone is ignored until the grace expires.
  *   - When both directions are terminal and TX is ACKed, the stream closes:
  *     MAX_STREAMS is granted, final-size credit moves to the connection meter,
  *     and EVT_STREAM_CLOSE fires. The entry stays as a small tombstone for the
@@ -381,8 +382,8 @@ static void _run_peer_close_case(void) {
   _expect(YAWT_q_con_get_stream_userdata(srv, reserved) == NULL,
           "next_stream_id preallocated stream %lu", (unsigned long long)reserved);
 
-  /* Use a later ID of the same type. Metadata is allocated lazily, only for
-   * the stream actually used on each side. */
+  /* Use a later ID of the same type. The sender allocates only the ID it
+   * actually sends on; the receiver materializes every lower peer stream. */
   uint64_t sid = YAWT_Q_S_BIDI + 3 * 4;   /* 13 */
   g_want_stream = sid;
   const uint8_t payload[] = "x";
@@ -399,9 +400,9 @@ static void _run_peer_close_case(void) {
   _expect(YAWT_q_con_get_stream_userdata(srv, YAWT_Q_S_BIDI + 8) == NULL,
           "server pre-created skipped lower stream %lu",
           (unsigned long long)(YAWT_Q_S_BIDI + 8));
-  _expect(srv->next_local_stream_id_bidi == YAWT_Q_S_BIDI + 4 * 4,
+  _expect(srv->streams.next_local_stream_id_bidi == YAWT_Q_S_BIDI + 4 * 4,
           "server stream counter is %lu, expected %lu",
-          (unsigned long long)srv->next_local_stream_id_bidi,
+          (unsigned long long)srv->streams.next_local_stream_id_bidi,
           (unsigned long long)(YAWT_Q_S_BIDI + 4 * 4));
 
   _pump(5.0, _pred_stream_fin);
@@ -415,10 +416,24 @@ static void _run_peer_close_case(void) {
     _expect(m->rx_final_size == 1, "stream %lu final size %lu, expected 1",
             (unsigned long long)sid, (unsigned long long)m->rx_final_size);
   }
-  /* Only the named peer stream is created; lower IDs get metadata on first use. */
+  /* RFC 9000 §2.1: naming stream 13 opens the lower server-bidi streams too.
+   * The receiver materializes the whole range, so the watermark is exact. */
+  _expect(cli->streams.peer_opened_bidi == 4,
+          "client peer watermark is %lu, expected 4",
+          (unsigned long long)cli->streams.peer_opened_bidi);
   for (uint64_t lower = YAWT_Q_S_BIDI; lower < sid; lower += 4) {
-    _expect(YAWT_q_con_get_stream_userdata(cli, lower) == NULL,
-            "client eagerly created lower stream %lu", (unsigned long long)lower);
+    YAWT_Q_Stream_t *lower_m = _stream(cli, lower);
+    _expect(lower_m != NULL, "client did not materialize lower stream %lu",
+            (unsigned long long)lower);
+    if (lower_m) {
+      _expect(lower_m->rx_next_offset == 0 && lower_m->rx_highest_offset == 0,
+              "implicit stream %lu has data (next=%lu highest=%lu)",
+              (unsigned long long)lower,
+              (unsigned long long)lower_m->rx_next_offset,
+              (unsigned long long)lower_m->rx_highest_offset);
+      _expect(lower_m->close_time < 0.0, "implicit stream %lu is already closed",
+              (unsigned long long)lower);
+    }
   }
 
   /* Finish our send half. */
@@ -436,9 +451,9 @@ static void _run_peer_close_case(void) {
           "local MAX_STREAMS(bidi) is %lu, expected %lu",
           (unsigned long long)cli->local_fc.max_streams_bidi,
           (unsigned long long)(max_before + 1));
-  _expect(cli->rx_closed_final_size_sum == 1,
+  _expect(cli->streams.rx_closed_final_size_sum == 1,
           "closed-stream credit is %lu, expected final size 1",
-          (unsigned long long)cli->rx_closed_final_size_sum);
+          (unsigned long long)cli->streams.rx_closed_final_size_sum);
 
   /* The MAX_STREAMS frame must reach the peer at close, not at reap. */
   _pump(2.0, NULL);
@@ -464,9 +479,12 @@ static void _run_peer_close_case(void) {
     YAWT_q_con_maintain(_now());
     _expect(YAWT_q_con_get_stream_userdata(cli, sid) == NULL,
             "stream %lu was not reaped after the grace period", (unsigned long long)sid);
-    _expect(cli->rx_closed_final_size_sum == 1,
+    _expect(cli->streams.rx_closed_final_size_sum == 1,
             "reaping changed closed-stream credit to %lu",
-            (unsigned long long)cli->rx_closed_final_size_sum);
+            (unsigned long long)cli->streams.rx_closed_final_size_sum);
+    _expect(cli->streams.peer_opened_bidi == 4,
+            "reaping changed the peer watermark to %lu",
+            (unsigned long long)cli->streams.peer_opened_bidi);
   }
 
   _case_end();
@@ -547,18 +565,17 @@ static void _run_reset_credit_case(void) {
             "highest received offset %lu, expected the buffered tail to reach %lu",
             (unsigned long long)m->rx_highest_offset, (unsigned long long)g_reset_bytes);
   }
-  _expect(cli->rx_closed_final_size_sum == g_reset_bytes,
+  _expect(cli->streams.rx_closed_final_size_sum == g_reset_bytes,
           "closed-stream credit %lu, expected final size %lu",
-          (unsigned long long)cli->rx_closed_final_size_sum,
+          (unsigned long long)cli->streams.rx_closed_final_size_sum,
           (unsigned long long)g_reset_bytes);
 
   _case_end();
 }
 
 /* ------------------------------------------------------------------ */
-/* Case 3: a peer stream past our advertised limit is accepted, not    */
-/* policed. Remote stream-limit compliance is not enforced; state is   */
-/* reaped when streams close.                                          */
+/* Case 3: a peer stream past our advertised limit is rejected with    */
+/* STREAM_LIMIT_ERROR; no metadata is allocated for it.                */
 /* ------------------------------------------------------------------ */
 
 static int _pred_client_closing(void) {
@@ -567,33 +584,39 @@ static int _pred_client_closing(void) {
 }
 
 static void _run_limit_case(void) {
-  _start("peer stream past MAX_STREAMS is accepted (no RX limit enforcement)");
+  _start("peer stream past MAX_STREAMS closes with STREAM_LIMIT_ERROR");
   if (!_pred_all_connected()) { _case_end(); return; }
 
   YAWT_Q_Context_t *cli = g_pair.con;
   YAWT_Q_Context_t *srv = g_pair.srv_con;
-  /* The client advertised 16 at handshake; lower its live limit. A remote
-   * compliance check would close here; the simplified model accepts. */
+  /* Simulate a peer that ignores the advertised limit: lower the client's
+   * live limit so server-bidi index 3 is out of budget. */
   cli->local_fc.max_streams_bidi = 1;
 
   const uint8_t payload[] = "x";
   YAWT_Q_IoVec_t iov = { .buf = payload, .len = 1 };
   /* Server-initiated bidi stream index 3: (13 >> 2) = 3 >= 1. */
   uint64_t sid = YAWT_Q_S_BIDI + 3 * 4;
+  g_want_stream = sid;
   YAWT_Err_t err = YAWT_q_con_send_stream(srv, sid, &iov, 1, 1);
   _expect(err == YAWT_Q_OK, "server send_stream failed: %s", YAWT_err_str(err));
 
-  g_want_stream = sid;
-  _pump(5.0, _pred_stream_fin);
-  _expect(_pred_stream_fin(), "client did not accept an over-limit stream");
-  _expect(g_pair.con && !_pred_client_closing(),
-          "client closed with 0x%llx on an over-limit peer stream",
-          g_pair.con ? (unsigned long long)g_pair.con->close_code : 0);
-  _expect(g_pair.con && YAWT_q_con_get_stream_userdata(g_pair.con, sid) != NULL,
-          "client did not create over-limit stream %lu", (unsigned long long)sid);
-  _expect(g_pair.con && g_pair.con->local_fc.max_streams_bidi == 1,
-          "client changed its advertised limit to %lu",
-          g_pair.con ? (unsigned long long)g_pair.con->local_fc.max_streams_bidi : 0);
+  _pump(2.0, _pred_client_closing);
+  _expect(_pred_client_closing(), "client did not close on an over-limit peer stream");
+  if (g_pair.con) {
+    _expect(g_pair.con->close_code == YAWT_Q_ERR_STREAM_LIMIT_ERROR,
+            "close code 0x%llx, expected STREAM_LIMIT_ERROR (0x%llx)",
+            (unsigned long long)g_pair.con->close_code,
+            (unsigned long long)YAWT_Q_ERR_STREAM_LIMIT_ERROR);
+    _expect(YAWT_q_con_get_stream_userdata(g_pair.con, sid) == NULL,
+            "client allocated over-limit stream %lu", (unsigned long long)sid);
+    _expect(g_pair.con->streams.peer_opened_bidi == 0,
+            "client advanced the peer watermark to %lu",
+            (unsigned long long)g_pair.con->streams.peer_opened_bidi);
+    _expect(g_pair.con->local_fc.max_streams_bidi == 1,
+            "client changed its advertised limit to %lu",
+            (unsigned long long)g_pair.con->local_fc.max_streams_bidi);
+  }
 
   _case_end();
 }

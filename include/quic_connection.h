@@ -178,8 +178,10 @@ YAWT_Err_t YAWT_q_con_rx(const YAWT_Q_Endpoint_t *ep, uint8_t *data, size_t len,
  *       queued and sent as peer flow-control credit permits; fc_tx_bytes is
  *       updated when frames are placed in a packet, not at enqueue.
  *       Metadata is allocated lazily on first use, only for this ID; flow
- *       control is initialized then. A stream that has already closed is
- *       rejected; it is not reopened.
+ *       control is initialized then. A hardcoded high ID opens every lower ID
+ *       of that type at the peer (RFC 9000 §2.1); next_stream_id advances past
+ *       it, but those skipped IDs are not closed automatically. A stream that
+ *       has already closed is rejected; it is not reopened.
  */
 YAWT_Err_t YAWT_q_con_send_stream(YAWT_Q_Context_t *con, uint64_t stream_id,
                                        const YAWT_Q_IoVec_t *iov, int iov_count, int fin);
@@ -298,6 +300,9 @@ void *YAWT_q_con_get_user_data(YAWT_Q_Context_t *con, YAWT_Q_UserDataSlot_t slot
  * @note Upper layers access their slot via sud->user_data[YAWT_UD_H3], etc.
  *       The QUIC layer's own metadata is at sud->user_data[YAWT_UD_QUIC].
  *       Full struct definition in impl/quic_types.h.
+ *       A peer-initiated stream below the connection's peer watermark has a
+ *       container even if no frame carried data on it: it was opened
+ *       implicitly by a higher stream ID (RFC 9000 §2.1).
  *       A closed stream remains in the table as a QUIC-only tombstone for a
  *       short grace period, so this may return a container whose upper-layer
  *       slots are NULL and whose close_time is set.

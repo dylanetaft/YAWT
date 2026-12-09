@@ -154,7 +154,7 @@ static void _h3_conn_destroy(YAWT_H3_Context_t *h3) {
     // sends for every stream before EVT_CLOSE. Sweep any slot the app failed
     // to forward so teardown cannot be blocked by a leaked downstream slot.
     YAWT_Q_StreamUserData_t *sud, *tmp;
-    HASH_ITER(hh, con->stream_userdata, sud, tmp) {
+    HASH_ITER(hh, con->streams.userdata, sud, tmp) {
       if (sud->user_data[YAWT_UD_H3]) {
         _h3_stream_destroy(sud->user_data[YAWT_UD_H3]);
         sud->user_data[YAWT_UD_H3] = NULL;
