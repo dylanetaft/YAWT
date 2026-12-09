@@ -2164,10 +2164,7 @@ YAWT_Err_t YAWT_q_con_rx(const YAWT_Q_Endpoint_t *ep, uint8_t *data, size_t len,
     uint64_t largest_pn = con->stats.next_pkt_num_rx[level] > 0 ? con->stats.next_pkt_num_rx[level] - 1 : 0;
 
     int ret = YAWT_q_crypto_unprotect_packet(&pkt, con->crypto, largest_pn);
-    if (ret < 0) {
-      printf("  error: unprotect/decrypt failed: %d\n", ret);
-      continue;
-    }
+    if (ret < 0) continue;
 
     // RFC 9000 §17.2 / §17.3.1 specifies closing with PROTOCOL_VIOLATION if
     // the unmasked reserved bits are non-zero. Deliberately not enforced here:
@@ -2405,10 +2402,7 @@ static void _drain_tx(YAWT_Q_Context_t *con, double now) {
 
         // Allocate the packet number only once a frame is actually going in.
         if (!have_pn) {
-          if (!YAWT_q_crypto_key_level_available(con->crypto, lvl)) {
-            printf("  no write keys for level %d, skipping send\n", lvl);
-            break;
-          }
+          if (!YAWT_q_crypto_key_level_available(con->crypto, lvl)) break;
 
           // RFC 9000 §12.3: If sending packet number reaches 2^62-1, sender MUST
           // close without CONNECTION_CLOSE or further packets.
