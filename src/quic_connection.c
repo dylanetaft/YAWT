@@ -242,11 +242,23 @@ static inline bool _stream_state_allows_tx(const YAWT_Q_Stream_t *m) {
   return !(m->state & (YAWT_Q_STREAM_FIN_SENT | YAWT_Q_STREAM_RESET_SENT | YAWT_Q_STREAM_STOPPED_RECEIVED));
 }
 
-// True once STREAM frames for this stream must never be sent again
-// (RFC 9000 §3.1). Deliberately excludes FIN_SENT: data queued before the FIN
-// still has to drain and can still be flow-control blocked.
+// True once further TX-side signals for this stream are pointless: RESET_SENT
+// forbids STREAM frames (RFC 9000 §3.3), and either state makes
+// STREAM_DATA_BLOCKED meaningless. Deliberately excludes FIN_SENT: data queued
+// before the FIN still has to drain and can still be flow-control blocked.
 static inline bool _stream_tx_must_not_send(const YAWT_Q_Stream_t *m) {
   return (m->state & (YAWT_Q_STREAM_RESET_SENT | YAWT_Q_STREAM_STOPPED_RECEIVED)) != 0;
+}
+
+// True when a queued TX frame can never be sent again. STREAM frames die only
+// on RESET_SENT; a STOP_SENDING without a reset still has to deliver the queued
+// tail and its FIN. STREAM_DATA_BLOCKED is moot after either.
+static inline bool _tx_frame_dead(const YAWT_Q_WireFrame_t *f,
+                                  const YAWT_Q_Stream_t *m) {
+  if (!m || m->close_time >= 0.0) return true;
+  if (f->type == YAWT_Q_FRAME_STREAM)
+    return (m->state & YAWT_Q_STREAM_RESET_SENT) != 0;
+  return _stream_tx_must_not_send(m);
 }
 
 /**
@@ -2378,17 +2390,29 @@ static void _drain_tx(YAWT_Q_Context_t *con, double now) {
         //see process_ack - this removes frames from tx_buffer
         if (f->level != lvl || f->last_sent != 0) continue;
 
+        // RFC 9000 §3.3: no STREAM or STREAM_DATA_BLOCKED frame may follow
+        // RESET_STREAM. reset_stream() no longer purges the queue, so enforce
+        // the invariant here, where frames are actually admitted to a packet.
+        // A handler can reset mid-drain, so this check cannot be a one-time
+        // sweep at the top of the loop.
+        YAWT_Q_StreamUserData_t *sud = NULL;
+        YAWT_Q_Stream_t *m = NULL;
+        if (f->type == YAWT_Q_FRAME_STREAM ||
+            f->type == YAWT_Q_FRAME_STREAM_DATA_BLOCKED) {
+          sud = _stream_meta_find(con->streams.userdata, f->stream_id);
+          m = sud ? SUD_META(sud) : NULL;
+          if (_tx_frame_dead(f, m)) {
+            ANB_slab_pop_item(con->tx_buffer, &iter);
+            continue;
+          }
+        }
+
         // RFC 9000 §4.1: gate each STREAM frame on its own end offset. A frame
         // that straddles the remaining window waits whole for the next
         // MAX_DATA / MAX_STREAM_DATA; skipped frames from a blocked stream have
         // larger ends, so `continue` naturally stops that stream without
         // stopping other streams.
-        YAWT_Q_StreamUserData_t *sud = NULL;
-        YAWT_Q_Stream_t *m = NULL;
         if (f->type == YAWT_Q_FRAME_STREAM) {
-          sud = _stream_meta_find(con->streams.userdata, f->stream_id);
-          m = sud ? SUD_META(sud) : NULL;
-
           int stream_blocked = 0;
           int conn_blocked = 0;
           if (!_stream_frame_admit(con, f, m, &stream_blocked, &conn_blocked)) {
@@ -2608,22 +2632,6 @@ YAWT_Err_t YAWT_q_con_send_stream(YAWT_Q_Context_t *con, uint64_t stream_id,
   return YAWT_Q_OK;
 }
 
-static void _reset_stream_unbuffer(YAWT_Q_Context_t *con, uint64_t stream_id) {
-  ANB_SlabIter_t iter = {0};
-  size_t item_size;
-  uint8_t *item;
-
-  while ((item = ANB_slab_peek_item_iter(con->tx_buffer, &iter, &item_size)) != NULL) {
-    if (item_size < sizeof(YAWT_Q_WireFrame_t)) continue;
-    YAWT_Q_WireFrame_t *f = (YAWT_Q_WireFrame_t *)item;
-    if ((f->type == YAWT_Q_FRAME_STREAM ||
-         f->type == YAWT_Q_FRAME_STREAM_DATA_BLOCKED) &&
-        f->stream_id == stream_id) {
-      ANB_slab_pop_item(con->tx_buffer, &iter);
-    }
-  }
-}
-
 YAWT_Err_t YAWT_q_con_reset_stream(YAWT_Q_Context_t *con, uint64_t stream_id,
                                          uint64_t app_error_code) {
   if (!con) return YAWT_Q_ERR_INVALID_PARAM;
@@ -2647,7 +2655,6 @@ YAWT_Err_t YAWT_q_con_reset_stream(YAWT_Q_Context_t *con, uint64_t stream_id,
   }
 
   SUD_META(sud)->state |= YAWT_Q_STREAM_RESET_SENT;
-  _reset_stream_unbuffer(con, stream_id);
   return YAWT_Q_OK;
 }
 
@@ -2852,6 +2859,27 @@ static void _maint_drop_dead_rx(YAWT_Q_Context_t *con) {
   }
 }
 
+// Drop queued TX frames that can never be sent again. Complements the pack-time
+// gate in _drain_tx: that gate covers frames the drain reaches, this covers
+// frames already sent (waiting for a retransmit timeout) or sitting at a level
+// the drain did not visit. Runs before the _stream_tx_pending() close check so
+// stale STREAM frames do not delay EVT_STREAM_CLOSE.
+static void _maint_drop_dead_tx(YAWT_Q_Context_t *con) {
+  ANB_SlabIter_t iter = {0};
+  size_t item_size;
+  uint8_t *item;
+  while ((item = ANB_slab_peek_item_iter(con->tx_buffer, &iter, &item_size)) != NULL) {
+    if (item_size != sizeof(YAWT_Q_WireFrame_t)) continue;
+    YAWT_Q_WireFrame_t *f = (YAWT_Q_WireFrame_t *)item;
+    if (f->type != YAWT_Q_FRAME_STREAM &&
+        f->type != YAWT_Q_FRAME_STREAM_DATA_BLOCKED) continue;
+    YAWT_Q_StreamUserData_t *sud =
+        _stream_meta_find(con->streams.userdata, f->stream_id);
+    YAWT_Q_Stream_t *m = sud ? SUD_META(sud) : NULL;
+    if (_tx_frame_dead(f, m)) ANB_slab_pop_item(con->tx_buffer, &iter);
+  }
+}
+
 // RFC 9000 §3: a stream is closed once every direction it has is finished.
 // RX is done on FIN or RESET_STREAM received. TX is done on FIN or RESET_STREAM
 // sent, once nothing for the stream is left in tx_buffer (all acked).
@@ -2869,6 +2897,8 @@ static void _maint_retire_streams(YAWT_Q_Context_t *con, double now) {
 
   // Reclaim reorder-buffer slots for streams whose RX half is terminal.
   _maint_drop_dead_rx(con);
+  // Reclaim queued TX frames that can never be sent (reset, stopped, closed).
+  _maint_drop_dead_tx(con);
 
   // Tombstone lifetime: the policy grace (default 10s) is a floor. Keep it
   // for at least two RTTs as well, so a duplicate or retransmit from a slow
