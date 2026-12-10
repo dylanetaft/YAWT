@@ -1,79 +1,25 @@
 /*
- * tests/test_fc_limits.c — flow control and counter accounting over a real handshake.
+ * Flow-control and counter accounting over a real UDP handshake.
  *
- * Three things, all of which need a wire to be seen:
- *
- * C_BUGS_ADDRESSED.md #12: the RFC 9000 §4.1 hard-limit checks ran *after*
- * _preemptive_fc_*_rx_limit_check, which may double the very limit it is about to
- * compare against. A peer that writes past the advertised limit therefore gets
- * forgiven — and rewarded with a larger MAX_DATA — instead of closed. Check order
- * is the whole difference between the two behaviors, so this drives an actual
- * handshake and an actual overshoot on the wire.
- *
- * C_BUGS_ADDRESSED.md #38: a write larger than YAWT_Q_STREAM_CHUNK_MAX is split
- * into several STREAM frames by YAWT_q_con_send_stream, and every frame after the
- * first used twice its intended offset. Nothing on the sending side notices; the
- * receiver delivers the first chunk and then waits forever on a gap. The last case
- * here makes exactly one send_stream call for MULTIFRAME bytes, so the library has
- * to do the chunking itself, and then checks what arrived.
- *
- * C_BUGS_ADDRESSED.md #4: tx_count_bytes/rx_count_bytes double-counted as the
- * §8.1 wire meter and the §4.5/§19.9 stream meter, and were zeroed at address
- * validation. The §8.1 wire meter was later removed (mandatory Retry makes it
- * unreachable — see #5); the surviving fc_ fields have no reset. The counter
- * case checks the unit purity and that the seam is lossless.
- *
- * C_BUGS_ADDRESSED.md #3: an honest sender writes more than the advertised
- * window. Frames that fit must go immediately and the remainder must resume
- * after the receiver raises its limit. The over-window cases put the window on
- * a frame boundary so they exercise per-frame admission without depending on
- * partial-frame sends.
- *
- * Single process over real UDP loopback: each case hosts the client (receiver of
- * the test data, whose §4.1 enforcement is under test) and the server (sender) in
- * one process. Every connection is indexed solely by its own locally minted
- * 20-byte CID (no odcid hash table), and con_rx matches connections against the
- * receiving endpoint's role (YAWT_Q_Endpoint_t). The final cases pin that
- * coexistence directly: two clients against one server, and two servers, all in
- * one process.
- *
- * Frame sizing is what makes the ordering observable. The #12 sender splits its
- * stream data into YAWT_Q_STREAM_CHUNK_MAX (1284) byte frames, so a 2568-byte write
- * arrives as one frame ending at 1284 and one ending at 2568. Against a
- * 2000-byte advertised limit with fc_threshold_percent at 75% (1500), the first
- * frame clears both checks and the second crosses both at once. Enforcing first
- * closes with FLOW_CONTROL_ERROR; growing first doubles the limit to 4000 and
- * lets 2568 through.
- *
- * C_BUGS_ADDRESSED.md #11: growth is measured from bytes delivered, not from
- * the highest offset seen. The loss case drops the first data packet on the
- * wire. The tail arrives and sits in the reorder buffer; the limit must not
- * move until the retransmission is delivered.
- *
- * Its own ctest rather than part of yawt_tests: it binds sockets and shells out
- * to openssl, the way the tests/integration python scripts do.
+ * Covers limit enforcement, threshold growth, loss/reorder behavior, counter
+ * purity, and multi-connection coexistence. Its own ctest because it speaks
+ * real QUIC over UDP loopback and shells out to openssl for a short-lived
+ * certificate.
  */
 
-#include <arpa/inet.h>
-#include <errno.h>
-#include <netinet/in.h>
-#include <poll.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <sys/types.h>
-#include <time.h>
-#include <unistd.h>
 #include <gnutls/gnutls.h>
 
 #include "quic.h"
 #include "err.h"
-#include "crypt.h"
 #include "quic_connection.h"
-#include "impl/quic_types.h"
+#include "quic_view.h"
+#include "net_util.h"
 #include "security.h"
+#include "udp_harness.h"
 
 #define CHUNK     1284ULL        /* YAWT_Q_STREAM_CHUNK_MAX, src/quic_connection.c */
 #define FC_LIMIT  2000ULL        /* 75% threshold lands at 1500, between the two frames */
@@ -110,59 +56,35 @@ typedef struct {
   uint64_t tx_fc_last_consumed;
 } Outcome_t;
 
-/* One server endpoint: socket, credentials, and endpoint config. Cases with
- * one server share it across pairs; the two-servers case gives each pair its
- * own. */
-typedef struct {
-  int fd;
-  struct sockaddr_in sa;
-  YAWT_Q_Crypto_Cred_t *cred;
-  YAWT_Q_Endpoint_t ep;
-} Srv_t;
-
-/* Snapshot of the two §4.5 flow-control counters (C_BUGS_ADDRESSED.md #4), taken
- * at EVT_CONNECTED. fc_* must be intact here and must never be reset. */
+/* §4.5 flow-control counters sampled at EVT_CONNECTED. */
 typedef struct {
   uint64_t fc_rx, fc_tx;
 } Counters_t;
 
 static Counters_t _counters(const YAWT_Q_Context_t *con) {
+  TestConView view;
+  test_con_view(con, &view);
   Counters_t c;
-  c.fc_rx = con->stats.fc_rx_bytes;
-  c.fc_tx = con->stats.fc_tx_bytes;
+  c.fc_rx = view.fc_rx_bytes;
+  c.fc_tx = view.fc_tx_bytes;
   return c;
 }
 
-/* One client (receiver) and the server connection paired with it (sender).
- * A server con belongs to the pair whose client address it talks to. */
+/* One client (receiver) and the server connection paired with it (sender). */
 typedef struct {
-  int cli_fd;
-  struct sockaddr_in cli_sa;
-  YAWT_Q_Crypto_Cred_t *cred;
-  YAWT_Q_Endpoint_t ep;
-  Srv_t *srv;                     /* server endpoint this client talks to */
-  YAWT_Q_Context_t *con;          /* client con; captured from events, NULL once closed/freed */
-  int connected;
+  TestUdpPair *udp;
   uint64_t expect_bytes;
   int split_writes;               /* sender: one con_send_stream per CHUNK, or one call for all */
   int override_limits;            /* sender: lie about peer limits to test receiver enforcement */
-  int drop_large_tx;              /* server EVT_TX larger than 1000 bytes is not sent, this many times */
   uint64_t rx_stream_id;
   uint64_t srv_stream_id;         /* stream the server wrote on */
   Outcome_t out;
-
-  YAWT_Q_Context_t *srv_con;      /* server con serving this client; captured from events */
-  int srv_connected;
   Counters_t cli_at_conn;         /* counter snapshots at the validation seam */
   Counters_t srv_at_conn;
 } Pair_t;
 
-static char g_tmpdir[64];
-static char g_cert[128];
-static char g_key[128];
-
-static Srv_t g_srvs[MAX_PAIRS];
-static int g_nsrv;
+static TestCert g_cert;
+static TestUdp g_udp;
 
 static Pair_t g_pairs[MAX_PAIRS];
 static int g_npairs;
@@ -171,14 +93,6 @@ static uint8_t g_payload[4096];
 static int g_failures;
 static int g_cases;
 static const char *g_case = "?";
-
-static int _open_socket(struct sockaddr_in *sa);
-
-static double _now(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
-}
 
 static void _report(const char *fmt, ...) {
   va_list ap;
@@ -205,85 +119,25 @@ static void _expect(int cond, const char *fmt, ...) {
 /* One event handler for every connection in the process               */
 /* ------------------------------------------------------------------ */
 
-/* Map a con to its pair. Client cons are captured from their initial EVT_TX
- * via endpoint_user_data. A server con is identified by the address it talks
- * to — each client owns a distinct loopback socket. */
-static Pair_t *_pair_for(YAWT_Q_Context_t *con) {
-  if (!con) return NULL;
-  for (int i = 0; i < g_npairs; i++) {
-    if (g_pairs[i].con == con || g_pairs[i].srv_con == con) return &g_pairs[i];
-  }
-  if (con->peer_addr.addr && con->peer_addr.len == sizeof(struct sockaddr_in)) {
-    const struct sockaddr_in *pa = (const struct sockaddr_in *)con->peer_addr.addr;
-    for (int i = 0; i < g_npairs; i++) {
-      if (pa->sin_port == g_pairs[i].cli_sa.sin_port &&
-          pa->sin_addr.s_addr == g_pairs[i].cli_sa.sin_addr.s_addr) {
-        return &g_pairs[i];
-      }
-    }
-  }
-  return NULL;
-}
-
-static void _on_event(YAWT_Q_Context_t *con, YAWT_Q_EventType_t evt, YAWT_Q_EventParam_t param) {
-  /* A stateless Retry or INVALID_TOKEN close has con == NULL because no
-   * connection exists yet. Route it to the receiving server socket via
-   * endpoint_user_data. */
-  if (evt == YAWT_Q_EVT_TX && !con) {
-    Srv_t *l_srv = (Srv_t *)param.P_EVT_TX.endpoint_user_data;
-    if (l_srv) {
-      sendto(l_srv->fd, param.P_EVT_TX.buf, param.P_EVT_TX.len, 0,
-             (const struct sockaddr *)param.P_EVT_TX.peer->addr, param.P_EVT_TX.peer->len);
-    }
-    return;
-  }
-
-  /* Adopt a newly initiated client connection on its first synchronous EVT_TX. */
-  if (evt == YAWT_Q_EVT_TX && con->role == YAWT_Q_ROLE_CLIENT) {
-    Pair_t *cp = (Pair_t *)param.P_EVT_TX.endpoint_user_data;
-    if (cp && !cp->con) cp->con = con;
-  }
-
-  Pair_t *p = _pair_for(con);
+static void _observe(TestUdpPair *udp, YAWT_Q_Context_t *con, bool is_client,
+                     YAWT_Q_EventType_t evt, YAWT_Q_EventParam_t param) {
+  Pair_t *p = udp->user;
   if (!p) return;
-  int is_client = (con == p->con);
 
   switch (evt) {
-    case YAWT_Q_EVT_TX: {
-      /* A full STREAM chunk is ~1331 bytes on the wire; the 316-byte tail and
-       * every ACK are well under this. Dropping only the large one leaves the
-       * tail buffered behind a gap, which is the #11 case. */
-      if (!is_client && p->drop_large_tx > 0 && param.P_EVT_TX.len > 1000) {
-        p->drop_large_tx--;
-        break;
-      }
-      /* Route by role: client cons send from their own socket to their server;
-       * server cons send from that server's socket back to the client.
-       * con->peer_addr is the address QUIC recorded for this connection. */
-      int fd = is_client ? p->cli_fd : p->srv->fd;
-      sendto(fd, param.P_EVT_TX.buf, param.P_EVT_TX.len, 0,
-             (const struct sockaddr *)con->peer_addr.addr, con->peer_addr.len);
-      break;
-    }
-
     case YAWT_Q_EVT_CONNECTED:
-      if (is_client) {
-        p->connected = 1;
-        p->cli_at_conn = _counters(con);
-      } else {
-        p->srv_con = con;
-        p->srv_connected = 1;
-        p->srv_at_conn = _counters(con);
-      }
+      if (is_client) p->cli_at_conn = _counters(con);
+      else p->srv_at_conn = _counters(con);
       break;
 
     case YAWT_Q_EVT_STREAM:
-      /* EVT_STREAM is documented as gap-free delivery (impl/quic_types.h), so each
-       * frame must begin exactly where the last one ended. A doubled offset on the
-       * wire shows up here as a frame that is buffered forever instead: delivered
-       * stops growing while rx_highest runs ahead of it. */
+      /* EVT_STREAM is documented as gap-free delivery, so each frame must begin
+       * exactly where the last one ended. A doubled offset on the wire shows up
+       * here as a frame that is buffered forever instead: delivered stops
+       * growing while rx_highest runs ahead of it. */
       if (!is_client) break;
-      if (param.P_EVT_STREAM.frame->offset != p->out.delivered) p->out.offset_discontiguous++;
+      if (param.P_EVT_STREAM.frame->offset != p->out.delivered)
+        p->out.offset_discontiguous++;
       p->out.delivered += param.P_EVT_STREAM.frame->data_len;
       p->rx_stream_id = param.P_EVT_STREAM.frame->stream_id;
       break;
@@ -315,59 +169,21 @@ static void _on_event(YAWT_Q_Context_t *con, YAWT_Q_EventType_t evt, YAWT_Q_Even
       break;
     }
 
-    case YAWT_Q_EVT_CLOSE:
-      /* con is being torn down; nothing may dereference it afterwards. */
-      if (con == p->con) p->con = NULL;
-      if (con == p->srv_con) p->srv_con = NULL;
-      break;
-
     default:
       break;
   }
 }
 
 /* ------------------------------------------------------------------ */
-/* The pump: service every socket, then run maintenance for all cons   */
+/* Pump wrapper: the socket loop lives in tests/support/udp_harness.c  */
 /* ------------------------------------------------------------------ */
 
 static void _pump(double deadline, int (*pred)(void)) {
-  while (_now() < deadline) {
-    struct pollfd fds[MAX_PAIRS + MAX_PAIRS];
-    int n = 0;
-    for (int i = 0; i < g_nsrv; i++) {
-      fds[n].fd = g_srvs[i].fd; fds[n].events = POLLIN; fds[n].revents = 0; n++;
-    }
-    for (int i = 0; i < g_npairs; i++) {
-      fds[n].fd = g_pairs[i].cli_fd; fds[n].events = POLLIN; fds[n].revents = 0; n++;
-    }
-    if (poll(fds, (nfds_t)n, 5) > 0) {
-      uint8_t buf[2048];
-      for (int k = 0; k < n; k++) {
-        if (!(fds[k].revents & POLLIN)) continue;
-        struct sockaddr_in from;
-        socklen_t fl = sizeof(from);
-        ssize_t r = recvfrom(fds[k].fd, buf, sizeof(buf), 0, (struct sockaddr *)&from, &fl);
-        if (r <= 0) continue;
-        YAWT_Q_PeerAddr_t addr = { .addr = &from, .len = fl };
-        if (k < g_nsrv) {
-          Srv_t *s = &g_srvs[k];
-          YAWT_q_con_rx(&s->ep, buf, (size_t)r, &addr, _now());
-        } else {
-          Pair_t *p = &g_pairs[k - g_nsrv];
-          YAWT_q_con_rx(&p->ep, buf, (size_t)r, &addr, _now());
-        }
-      }
-    }
-    YAWT_q_con_maintain(_now());
-    if (pred && pred()) return;
-  }
+  test_udp_pump(&g_udp, deadline - test_now(), pred);
 }
 
 static int _pred_all_connected(void) {
-  for (int i = 0; i < g_npairs; i++) {
-    if (!g_pairs[i].connected || !g_pairs[i].srv_connected) return 0;
-  }
-  return 1;
+  return test_udp_all_connected(&g_udp);
 }
 
 /* Decided means every receiver closed on the overshoot, or everything it was
@@ -375,9 +191,11 @@ static int _pred_all_connected(void) {
 static int _pred_decided(void) {
   for (int i = 0; i < g_npairs; i++) {
     Pair_t *p = &g_pairs[i];
-    if (!p->con) continue;
-    if (p->con->state & (YAWT_Q_STATE_SELF_CLOSE_CLOSING |
-                         YAWT_Q_STATE_PEER_CLOSE_DRAINING)) continue;
+    if (!p->udp->con) continue;
+    TestConView view;
+    test_con_view(p->udp->con, &view);
+    if (view.state_flags & (YAWT_Q_STATE_SELF_CLOSE_CLOSING |
+                            YAWT_Q_STATE_PEER_CLOSE_DRAINING)) continue;
     if (p->out.delivered >= p->expect_bytes) continue;
     return 0;
   }
@@ -391,80 +209,56 @@ static int _pred_decided(void) {
 static void _case_begin(const char *label) {
   g_cases++;
   g_case = label;
+  test_udp_reset(&g_udp);
   g_npairs = 0;
-  g_nsrv = 0;
   memset(g_pairs, 0, sizeof(g_pairs));
-  memset(g_srvs, 0, sizeof(g_srvs));
   memset(g_payload, 0x5a, sizeof(g_payload));
 }
 
-/* Add a server endpoint: socket, credentials, and endpoint config. Returns NULL
- * on failure (already reported). */
-static Srv_t *_srv_add(void) {
-  if (g_nsrv >= MAX_PAIRS) { _report("too many servers"); return NULL; }
-  Srv_t *s = &g_srvs[g_nsrv++];
-  s->fd = _open_socket(&s->sa);
-  if (s->fd < 0) { _report("could not bind server socket: %s", strerror(errno)); return NULL; }
-  s->cred = YAWT_q_crypto_cred_new(g_cert, g_key, g_cert);
-  if (!s->cred) { _report("server credentials failed"); return NULL; }
-  s->ep = (YAWT_Q_Endpoint_t){
-    .role = YAWT_Q_ROLE_SERVER,
-    .cred = s->cred,
-    .user_data = s,
-  };
-  return s;
+static TestUdpServer *_srv_add(void) {
+  TestUdpServer *srv = test_udp_server_add(&g_udp);
+  if (!srv) _report("%s", test_udp_error(&g_udp));
+  return srv;
 }
 
 /* Add a client receiver advertising conn_limit/stream_limit, talking to server
  * endpoint srv; the paired server connection will write expect_bytes once the
  * handshake is up. */
-static void _pair_add(Srv_t *srv, uint64_t conn_limit, uint64_t stream_limit,
-                      uint64_t expect_bytes, int split_writes) {
-  if (g_npairs >= MAX_PAIRS) { _report("too many pairs"); return; }
-  Pair_t *p = &g_pairs[g_npairs++];
-  p->srv = srv;
-  p->expect_bytes = expect_bytes;
-  p->split_writes = split_writes;
-  p->override_limits = 1;
-
-  p->cli_fd = _open_socket(&p->cli_sa);
-  if (p->cli_fd < 0) { _report("could not bind client socket: %s", strerror(errno)); return; }
-  p->cred = YAWT_q_crypto_cred_new(NULL, NULL, g_cert);   /* trust only the test cert */
-  if (!p->cred) { _report("client credentials failed"); return; }
+static Pair_t *_pair_add(TestUdpServer *srv, uint64_t conn_limit,
+                         uint64_t stream_limit, uint64_t expect_bytes,
+                         int split_writes) {
+  if (g_npairs >= MAX_PAIRS) { _report("too many pairs"); return NULL; }
 
   YAWT_Q_FlowControl_t fc = *YAWT_q_security_get_default_fc();
   fc.max_data = conn_limit;
   fc.max_stream_data_bidi_remote = stream_limit;
 
-  p->ep = (YAWT_Q_Endpoint_t){
-    .role = YAWT_Q_ROLE_CLIENT,
-    .cred = p->cred,
-    .user_data = p,
-  };
+  TestUdpPair *udp = test_udp_pair_add(&g_udp, srv, &fc);
+  if (!udp) { _report("%s", test_udp_error(&g_udp)); return NULL; }
 
-  YAWT_Q_Con_Create_Info_t info;
-  memset(&info, 0, sizeof(info));
-  info.peer_addr.addr = &srv->sa;
-  info.peer_addr.len = sizeof(srv->sa);
-  info.hostname = "localhost";
-  info.local_fc = &fc;
-
-  if (YAWT_q_con_connect(&p->ep, &info, _now()) != YAWT_Q_OK) {
-    _report("YAWT_q_con_connect failed");
-    return;
-  }
+  Pair_t *p = &g_pairs[g_npairs++];
+  memset(p, 0, sizeof(*p));
+  p->udp = udp;
+  p->expect_bytes = expect_bytes;
+  p->split_writes = split_writes;
+  p->override_limits = 1;
+  udp->user = p;
+  udp->observe = _observe;
+  return p;
 }
 
 /* The receiver advertised tight limits in its transport parameters. Overstate
  * them so the sender's own §4.1 send gate cannot stop it: a receiver has to
  * survive a peer that ignores what it was told. */
 static void _server_send(Pair_t *p) {
-  YAWT_Q_Context_t *srv = p->srv_con;
+  YAWT_Q_Context_t *srv = p->udp->srv_con;
   if (!srv) { _report("no server connection for this client"); return; }
   if (p->override_limits) {
-    srv->peer_fc.max_data = BIG;
-    srv->peer_fc.max_stream_data_bidi_local = BIG;
-    srv->peer_fc.max_stream_data_bidi_remote = BIG;
+    YAWT_Q_FlowControl_t lie = *YAWT_q_security_get_default_fc();
+    lie.max_data = BIG;
+    lie.max_stream_data_bidi_local = BIG;
+    lie.max_stream_data_bidi_remote = BIG;
+    test_set_peer_fc(srv, &lie);
   }
 
   uint64_t sid = YAWT_q_con_next_stream_id(srv, true);
@@ -512,37 +306,24 @@ static void _snapshot(const Pair_t *p, Outcome_t *out) {
   out->tx_fc_last_type = p->out.tx_fc_last_type;
   out->tx_fc_last_current_limit = p->out.tx_fc_last_current_limit;
   out->tx_fc_last_consumed = p->out.tx_fc_last_consumed;
-  if (!p->con) return;
-  out->closing = (p->con->state & YAWT_Q_STATE_SELF_CLOSE_CLOSING) != 0;
-  out->close_code = p->con->close_code;
-  out->conn_limit = p->con->local_fc.max_data;
+  if (!p->udp->con) return;
+  TestConView cv;
+  test_con_view(p->udp->con, &cv);
+  out->closing = (cv.state_flags & YAWT_Q_STATE_SELF_CLOSE_CLOSING) != 0;
+  out->close_code = cv.close_code;
+  out->conn_limit = cv.local_fc.max_data;
 
-  YAWT_Q_StreamUserData_t *sud = YAWT_q_con_get_stream_userdata(p->con, p->rx_stream_id);
-  if (sud) {
-    YAWT_Q_Stream_t *m = (YAWT_Q_Stream_t *)sud->user_data[YAWT_UD_QUIC];
-    if (m) {
-      out->stream_limit = m->fc.rx_max_data;
-      out->rx_next = m->rx_next_offset;
-      out->rx_highest = m->rx_highest_offset;
-    }
+  TestStreamView sv;
+  if (test_stream_view(p->udp->con, p->rx_stream_id, &sv)) {
+    out->stream_limit = sv.rx_max_data;
+    out->rx_next = sv.rx_next_offset;
+    out->rx_highest = sv.rx_highest_offset;
   }
 }
 
 static void _case_end(void) {
-  for (int i = 0; i < g_npairs; i++) {
-    Pair_t *p = &g_pairs[i];
-    if (p->con) YAWT_q_con_free(&p->con);
-    if (p->srv_con) YAWT_q_con_free(&p->srv_con);
-    if (p->cred) YAWT_q_crypto_cred_free(&p->cred);
-    if (p->cli_fd >= 0) close(p->cli_fd);
-  }
-  for (int i = 0; i < g_nsrv; i++) {
-    Srv_t *s = &g_srvs[i];
-    if (s->cred) YAWT_q_crypto_cred_free(&s->cred);
-    if (s->fd >= 0) close(s->fd);
-  }
+  test_udp_reset(&g_udp);
   g_npairs = 0;
-  g_nsrv = 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -569,30 +350,22 @@ typedef struct {
   int skip_rx_checks;            /* TX-only case: the RX window may grow more than once */
 } CaseCfg_t;
 
-/* One end-to-end scenario: the client advertises conn_limit and stream_limit, the
- * server then writes peer_send bytes, and the caller says what the client must do
- * about it. expect_fc_event is the honest-peer half of the same ordering: crossing
- * 75% has to warn and grow even when enforcing comes first. split_writes controls
- * the sender: 1 issues one con_send_stream per CHUNK (the #12 cases, which need the
- * frames to be addressed correctly to be about flow control at all), 0 issues the
- * whole write in one call and lets the library chunk it, which is #38's subject.
- * override_limits=1 makes the sender lie about the peer's window so the receiver's
- * enforcement is what is under test; 0 leaves the honest sender gated by the peer.
- * expect_tx_* checks the sender-side informational alerts; skip_rx_checks leaves
- * those out when the receiver's window grows more than once. */
+/* One scenario: the client advertises these limits, the server writes
+ * peer_send bytes, and the caller states the expected close/event behavior.
+ * split_writes sends one chunk per call; override_limits makes the sender lie
+ * about the peer window so receiver enforcement is what is under test. */
 static void _run_case(const char *label, CaseCfg_t cfg) {
   int failures_before = g_failures;
   _case_begin(label);
-  Srv_t *srv = _srv_add();
+  TestUdpServer *srv = _srv_add();
   if (!srv) { _case_end(); return; }
 
-  YAWT_q_con_set_event_handler(_on_event);
-  _pair_add(srv, cfg.conn_limit, cfg.stream_limit, cfg.peer_send, cfg.split_writes);
-  Pair_t *p = &g_pairs[0];
-  if (!p->con) { _case_end(); return; }
+  Pair_t *p = _pair_add(srv, cfg.conn_limit, cfg.stream_limit, cfg.peer_send,
+                        cfg.split_writes);
+  if (!p || !p->udp->con) { _case_end(); return; }
   p->override_limits = cfg.override_limits;
 
-  double t0 = _now();
+  double t0 = test_now();
   _pump(t0 + 5.0, _pred_all_connected);
   if (!_pred_all_connected()) { _report("handshake did not complete"); _case_end(); return; }
 
@@ -603,7 +376,7 @@ static void _run_case(const char *label, CaseCfg_t cfg) {
   _snapshot(p, &snap);
 
   /* Keep the sockets turning so a queued CONNECTION_CLOSE actually reaches the peer. */
-  _pump(_now() + 0.5, NULL);
+  _pump(test_now() + 0.5, NULL);
 
   if (cfg.expect_close) {
     _expect(snap.closing,
@@ -721,16 +494,17 @@ static void _run_case(const char *label, CaseCfg_t cfg) {
 
 /* True once the tail of a gapped write is sitting in the reorder buffer. */
 static int _pred_gap_buffered(void) {
-  return g_pairs[0].con && ANB_slab_item_count(g_pairs[0].con->stream_rx) > 0;
+  if (!g_pairs[0].udp->con) return 0;
+  TestConView view;
+  test_con_view(g_pairs[0].udp->con, &view);
+  return view.rx_reorder_items > 0;
 }
 
 /* The server's first bidi stream. Nothing has been delivered yet in the gap
  * phase, so the event path has not recorded a stream id to look up. */
-static YAWT_Q_Stream_t *_server_stream(const Pair_t *p) {
-  if (!p->con) return NULL;
-  YAWT_Q_StreamUserData_t *sud = YAWT_q_con_get_stream_userdata(p->con, YAWT_Q_S_BIDI);
-  if (!sud) return NULL;
-  return (YAWT_Q_Stream_t *)sud->user_data[YAWT_UD_QUIC];
+static bool _server_stream(const Pair_t *p, TestStreamView *out) {
+  if (!p->udp->con) return false;
+  return test_stream_view(p->udp->con, YAWT_Q_S_BIDI, out);
 }
 
 /* Drop the first data packet. The 316-byte tail arrives at offset 1284 and
@@ -740,52 +514,53 @@ static void _run_loss_case(void) {
   const char *label = "lost packet does not grow the window";
   int failures_before = g_failures;
   _case_begin(label);
-  Srv_t *srv = _srv_add();
+  TestUdpServer *srv = _srv_add();
   if (!srv) { _case_end(); return; }
 
-  YAWT_q_con_set_event_handler(_on_event);
-  _pair_add(srv, BIG, FC_LIMIT, NEAR, 1);
-  Pair_t *p = &g_pairs[0];
-  if (!p->con) { _case_end(); return; }
+  Pair_t *p = _pair_add(srv, BIG, FC_LIMIT, NEAR, 1);
+  if (!p || !p->udp->con) { _case_end(); return; }
 
-  double t0 = _now();
+  double t0 = test_now();
   _pump(t0 + 5.0, _pred_all_connected);
   if (!_pred_all_connected()) { _report("handshake did not complete"); _case_end(); return; }
 
-  p->drop_large_tx = 1;
+  p->udp->drop_large_tx = 1;
   _server_send(p);
 
   /* Stay inside the retransmit timer so the observation is of the gap, not
    * of the recovery. */
   double rto = YAWT_q_con_get_maint_config()->retransmit_initial;
-  _pump(_now() + rto * 0.6, _pred_gap_buffered);
+  _pump(test_now() + rto * 0.6, _pred_gap_buffered);
 
-  YAWT_Q_Stream_t *m = _server_stream(p);
-  _expect(p->con && !(p->con->state & YAWT_Q_STATE_SELF_CLOSE_CLOSING),
+  TestStreamView m;
+  bool has_m = _server_stream(p, &m);
+  TestConView cv;
+  test_con_view(p->udp->con, &cv);
+  _expect(p->udp->con && !(cv.state_flags & YAWT_Q_STATE_SELF_CLOSE_CLOSING),
           "receiver closed during the gap (code 0x%llx)",
-          p->con ? (unsigned long long)p->con->close_code : 0);
-  _expect(m != NULL, "tail frame never arrived: nothing was buffered");
-  if (m) {
+          (unsigned long long)cv.close_code);
+  _expect(has_m, "tail frame never arrived: nothing was buffered");
+  if (has_m) {
     _expect(p->out.delivered == 0, "delivered %llu during the gap; the drop missed the first packet",
             (unsigned long long)p->out.delivered);
-    _expect(m->rx_next_offset == 0, "reassembly advanced to %llu during the gap",
-            (unsigned long long)m->rx_next_offset);
-    _expect(m->rx_highest_offset == NEAR,
+    _expect(m.rx_next_offset == 0, "reassembly advanced to %llu during the gap",
+            (unsigned long long)m.rx_next_offset);
+    _expect(m.rx_highest_offset == NEAR,
             "highest offset is %llu, expected %llu: the tail did not extend the meter",
-            (unsigned long long)m->rx_highest_offset, (unsigned long long)NEAR);
-    _expect(m->fc.rx_max_data == FC_LIMIT,
+            (unsigned long long)m.rx_highest_offset, (unsigned long long)NEAR);
+    _expect(m.rx_max_data == FC_LIMIT,
             "window grew to %llu from buffered data (highest %llu, delivered 0)",
-            (unsigned long long)m->fc.rx_max_data, (unsigned long long)m->rx_highest_offset);
-    _expect(ANB_slab_item_count(p->con->stream_rx) == 1,
+            (unsigned long long)m.rx_max_data, (unsigned long long)m.rx_highest_offset);
+    _expect(cv.rx_reorder_items == 1,
             "reorder buffer holds %zu frames, expected the one tail frame",
-            ANB_slab_item_count(p->con->stream_rx));
+            cv.rx_reorder_items);
     _expect(p->out.fc_events == 0, "flow-control fired %d event(s) for data that was only buffered",
             p->out.fc_events);
   }
 
   /* Let the retransmission through and wait for it to be delivered. */
-  p->drop_large_tx = 0;
-  _pump(_now() + rto + 1.5, _pred_decided);
+  p->udp->drop_large_tx = 0;
+  _pump(test_now() + rto + 1.5, _pred_decided);
 
   Outcome_t snap;
   _snapshot(p, &snap);
@@ -793,9 +568,10 @@ static void _run_loss_case(void) {
           (unsigned long long)snap.close_code);
   _expect(snap.delivered == NEAR, "delivered %llu of %llu after retransmission",
           (unsigned long long)snap.delivered, (unsigned long long)NEAR);
-  _expect(p->con && ANB_slab_size(p->con->stream_rx) == 0,
+  test_con_view(p->udp->con, &cv);
+  _expect(p->udp->con && cv.rx_reorder_bytes == 0,
           "reorder buffer still holds %zu bytes after the gap was filled",
-          p->con ? ANB_slab_size(p->con->stream_rx) : 0);
+          cv.rx_reorder_bytes);
   _expect(snap.stream_limit == FC_LIMIT * 2,
           "window is %llu after delivery, expected %llu",
           (unsigned long long)snap.stream_limit, (unsigned long long)(FC_LIMIT * 2));
@@ -803,7 +579,7 @@ static void _run_loss_case(void) {
   _expect(snap.conn_limit == BIG, "connection limit moved to %llu; growth is per delivered byte, and %llu is under the threshold",
           (unsigned long long)snap.conn_limit, (unsigned long long)NEAR);
 
-  _pump(_now() + 0.3, NULL);
+  _pump(test_now() + 0.3, NULL);
   _case_end();
   if (g_failures == failures_before) printf("PASS [%s]\n", label);
 }
@@ -836,26 +612,25 @@ static void _run_two_clients_case(void) {
   const char *label = "two clients, one server, one process";
   int failures_before = g_failures;
   _case_begin(label);
-  Srv_t *srv = _srv_add();
+  TestUdpServer *srv = _srv_add();
   if (!srv) { _case_end(); return; }
 
-  YAWT_q_con_set_event_handler(_on_event);
-  _pair_add(srv, BIG, BIG, MULTIFRAME, 0);
-  _pair_add(srv, BIG, BIG, MULTIFRAME, 0);
-  if (!g_pairs[0].con || !g_pairs[1].con) { _case_end(); return; }
+  if (!_pair_add(srv, BIG, BIG, MULTIFRAME, 0) ||
+      !_pair_add(srv, BIG, BIG, MULTIFRAME, 0)) { _case_end(); return; }
+  if (!g_pairs[0].udp->con || !g_pairs[1].udp->con) { _case_end(); return; }
 
-  double t0 = _now();
+  double t0 = test_now();
   _pump(t0 + 5.0, _pred_all_connected);
   if (!_pred_all_connected()) {
     _report("handshakes did not complete: client odcid entries shadowed the server "
             "(connected: A=%d/%d B=%d/%d)",
-            g_pairs[0].connected, g_pairs[0].srv_connected,
-            g_pairs[1].connected, g_pairs[1].srv_connected);
+            g_pairs[0].udp->connected, g_pairs[0].udp->srv_connected,
+            g_pairs[1].udp->connected, g_pairs[1].udp->srv_connected);
     _case_end();
     return;
   }
 
-  _expect(g_pairs[0].srv_con != g_pairs[1].srv_con,
+  _expect(g_pairs[0].udp->srv_con != g_pairs[1].udp->srv_con,
           "both clients were served by the same server connection");
 
   _server_send(&g_pairs[0]);
@@ -865,7 +640,7 @@ static void _run_two_clients_case(void) {
   _expect_full_delivery(&g_pairs[0], 'A');
   _expect_full_delivery(&g_pairs[1], 'B');
 
-  _pump(_now() + 0.3, NULL);
+  _pump(test_now() + 0.3, NULL);
   _case_end();
   if (g_failures == failures_before) printf("PASS [%s]\n", label);
 }
@@ -878,27 +653,26 @@ static void _run_two_servers_case(void) {
   const char *label = "two servers, one process";
   int failures_before = g_failures;
   _case_begin(label);
-  Srv_t *srv_a = _srv_add();
-  Srv_t *srv_b = _srv_add();
+  TestUdpServer *srv_a = _srv_add();
+  TestUdpServer *srv_b = _srv_add();
   if (!srv_a || !srv_b) { _case_end(); return; }
 
-  YAWT_q_con_set_event_handler(_on_event);
-  _pair_add(srv_a, BIG, BIG, MULTIFRAME, 0);
-  _pair_add(srv_b, BIG, BIG, MULTIFRAME, 0);
-  if (!g_pairs[0].con || !g_pairs[1].con) { _case_end(); return; }
+  if (!_pair_add(srv_a, BIG, BIG, MULTIFRAME, 0) ||
+      !_pair_add(srv_b, BIG, BIG, MULTIFRAME, 0)) { _case_end(); return; }
+  if (!g_pairs[0].udp->con || !g_pairs[1].udp->con) { _case_end(); return; }
 
-  double t0 = _now();
+  double t0 = test_now();
   _pump(t0 + 5.0, _pred_all_connected);
   if (!_pred_all_connected()) {
     _report("handshakes did not complete across two servers "
             "(connected: A=%d/%d B=%d/%d)",
-            g_pairs[0].connected, g_pairs[0].srv_connected,
-            g_pairs[1].connected, g_pairs[1].srv_connected);
+            g_pairs[0].udp->connected, g_pairs[0].udp->srv_connected,
+            g_pairs[1].udp->connected, g_pairs[1].udp->srv_connected);
     _case_end();
     return;
   }
 
-  _expect(g_pairs[0].srv_con != g_pairs[1].srv_con,
+  _expect(g_pairs[0].udp->srv_con != g_pairs[1].udp->srv_con,
           "both servers share one server connection");
 
   _server_send(&g_pairs[0]);
@@ -908,7 +682,7 @@ static void _run_two_servers_case(void) {
   _expect_full_delivery(&g_pairs[0], 'A');
   _expect_full_delivery(&g_pairs[1], 'B');
 
-  _pump(_now() + 0.3, NULL);
+  _pump(test_now() + 0.3, NULL);
   _case_end();
   if (g_failures == failures_before) printf("PASS [%s]\n", label);
 }
@@ -917,33 +691,23 @@ static void _run_two_servers_case(void) {
 /* fc meter regression (#4/#11): fc_* counts stream bytes and never resets */
 /* ------------------------------------------------------------------ */
 
-/* The shared tx_count_bytes/rx_count_bytes fields counted wire bytes while
- * pre-validation, stream bytes after, and were zeroed at the validation seam.
- * Deleting the reset closes the erasure race: a stream frame that overtakes
- * the local handshake-completion signal — UDP reordering today, 0-RTT if it
- * is ever implemented — keeps counting.
- *
- * The reordering itself cannot be produced by an in-order loopback socket, so
- * the case stands in for it by pre-loading the client's fc_rx_bytes before
- * the handshake finishes: the old code zeroed exactly that field moments
- * before EVT_CONNECTED fired, so the seam assertion is what a reset reintroduction
- * would trip. The rest pins the unit purity on the honest path. */
+/* fc_* meters count stream-body bytes, never wire bytes, and are not reset at
+ * the handshake-complete seam. The poked value stands in for a frame that
+ * overtakes EVT_CONNECTED; the honest path pins unit purity. */
 static void _run_counter_case(void) {
   const char *label = "fc meter purity";
   int failures_before = g_failures;
   _case_begin(label);
-  Srv_t *srv = _srv_add();
+  TestUdpServer *srv = _srv_add();
   if (!srv) { _case_end(); return; }
 
   const uint64_t POKED = 12345;   /* < BIG: neither enforcement nor threshold reacts */
 
-  YAWT_q_con_set_event_handler(_on_event);
-  _pair_add(srv, BIG, BIG, MULTIFRAME, 0);
-  Pair_t *p = &g_pairs[0];
-  if (!p->con) { _case_end(); return; }
-  p->con->stats.fc_rx_bytes = POKED;
+  Pair_t *p = _pair_add(srv, BIG, BIG, MULTIFRAME, 0);
+  if (!p || !p->udp->con) { _case_end(); return; }
+  test_set_fc_rx_bytes(p->udp->con, POKED);
 
-  double t0 = _now();
+  double t0 = test_now();
   _pump(t0 + 5.0, _pred_all_connected);
   if (!_pred_all_connected()) { _report("handshake did not complete"); _case_end(); return; }
 
@@ -963,21 +727,21 @@ static void _run_counter_case(void) {
 
   /* Accounting belongs to drain, not enqueue: the write has assigned offsets
    * but must not consume flow-control credit until a packet carries it. */
-  YAWT_Q_StreamUserData_t *ssud =
-      YAWT_q_con_get_stream_userdata(p->srv_con, p->srv_stream_id);
-  YAWT_Q_Stream_t *sm = ssud
-      ? (YAWT_Q_Stream_t *)ssud->user_data[YAWT_UD_QUIC] : NULL;
-  _expect(sm && sm->tx_next_offset == MULTIFRAME,
+  TestStreamView sm;
+  bool has_sm = test_stream_view(p->udp->srv_con, p->srv_stream_id, &sm);
+  _expect(has_sm && sm.tx_next_offset == MULTIFRAME,
           "server tx_next_offset is %llu after queueing %llu bytes",
-          (unsigned long long)(sm ? sm->tx_next_offset : 0),
+          (unsigned long long)(has_sm ? sm.tx_next_offset : 0),
           (unsigned long long)MULTIFRAME);
-  _expect(sm && sm->tx_sent_offset == 0,
+  _expect(has_sm && sm.tx_sent_offset == 0,
           "server tx_sent_offset is %llu before drain, expected 0",
-          (unsigned long long)(sm ? sm->tx_sent_offset : 0));
-  _expect(p->srv_con->stats.fc_tx_bytes == 0,
+          (unsigned long long)(has_sm ? sm.tx_sent_offset : 0));
+  TestConView srv_view;
+  test_con_view(p->udp->srv_con, &srv_view);
+  _expect(srv_view.fc_tx_bytes == 0,
           "server fc_tx_bytes is %llu immediately after send_stream, expected 0: "
           "accounting is still at enqueue",
-          (unsigned long long)p->srv_con->stats.fc_tx_bytes);
+          (unsigned long long)srv_view.fc_tx_bytes);
 
   _pump(t0 + 5.0, _pred_decided);
 
@@ -986,32 +750,36 @@ static void _run_counter_case(void) {
    * the pre-seam stand-in. delivered == fc_rx - POKED ties it to the wire. */
   _expect(p->out.delivered == MULTIFRAME, "delivered %llu of %llu bytes",
           (unsigned long long)p->out.delivered, (unsigned long long)MULTIFRAME);
-  _expect(p->con->stats.fc_rx_bytes == POKED + MULTIFRAME,
+  TestConView cli_view;
+  test_con_view(p->udp->con, &cli_view);
+  test_con_view(p->udp->srv_con, &srv_view);
+  test_stream_view(p->udp->srv_con, p->srv_stream_id, &sm);
+  _expect(cli_view.fc_rx_bytes == POKED + MULTIFRAME,
           "client fc_rx_bytes is %llu, expected %llu (poked + stream bytes, never reset)",
-          (unsigned long long)p->con->stats.fc_rx_bytes,
+          (unsigned long long)cli_view.fc_rx_bytes,
           (unsigned long long)(POKED + MULTIFRAME));
-  _expect(p->srv_con->stats.fc_tx_bytes == MULTIFRAME,
+  _expect(srv_view.fc_tx_bytes == MULTIFRAME,
           "server fc_tx_bytes is %llu, expected %llu (sent payload, not wire size)",
-          (unsigned long long)p->srv_con->stats.fc_tx_bytes,
+          (unsigned long long)srv_view.fc_tx_bytes,
           (unsigned long long)MULTIFRAME);
-  _expect(sm && sm->tx_sent_offset == MULTIFRAME,
+  _expect(sm.tx_sent_offset == MULTIFRAME,
           "server tx_sent_offset is %llu after drain, expected %llu",
-          (unsigned long long)(sm ? sm->tx_sent_offset : 0),
+          (unsigned long long)sm.tx_sent_offset,
           (unsigned long long)MULTIFRAME);
-  _expect(p->con->stats.fc_tx_bytes == 0,
+  _expect(cli_view.fc_tx_bytes == 0,
           "client fc_tx_bytes is %llu, expected 0: the client queued no stream data",
-          (unsigned long long)p->con->stats.fc_tx_bytes);
-  _expect(p->srv_con->stats.fc_rx_bytes == 0,
+          (unsigned long long)cli_view.fc_tx_bytes);
+  _expect(srv_view.fc_rx_bytes == 0,
           "server fc_rx_bytes is %llu, expected 0: CRYPTO handshake bytes must not count",
-          (unsigned long long)p->srv_con->stats.fc_rx_bytes);
+          (unsigned long long)srv_view.fc_rx_bytes);
 
-  Counters_t cli_now = _counters(p->con), srv_now = _counters(p->srv_con);
+  Counters_t cli_now = _counters(p->udp->con), srv_now = _counters(p->udp->srv_con);
 
   /* fc monotonic across and past the seam — nothing decreases, ever. */
   _expect(cli_now.fc_rx >= p->cli_at_conn.fc_rx, "client fc_rx went backwards");
   _expect(srv_now.fc_tx >= p->srv_at_conn.fc_tx, "server fc_tx went backwards");
 
-  _pump(_now() + 0.3, NULL);
+  _pump(test_now() + 0.3, NULL);
   _case_end();
   if (g_failures == failures_before) printf("PASS [%s]\n", label);
 }
@@ -1020,53 +788,14 @@ static void _run_counter_case(void) {
 /* Scaffolding                                                         */
 /* ------------------------------------------------------------------ */
 
-static int _open_socket(struct sockaddr_in *sa) {
-  int fd = socket(AF_INET, SOCK_DGRAM, 0);
-  if (fd < 0) return -1;
-  memset(sa, 0, sizeof(*sa));
-  sa->sin_family = AF_INET;
-  sa->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  sa->sin_port = 0;
-  if (bind(fd, (const struct sockaddr *)sa, sizeof(*sa)) != 0) { close(fd); return -1; }
-  socklen_t l = sizeof(*sa);
-  if (getsockname(fd, (struct sockaddr *)sa, &l) != 0) { close(fd); return -1; }
-  return fd;
-}
-
-static void _cleanup(void) {
-  if (!g_tmpdir[0]) return;
-  unlink(g_cert);
-  unlink(g_key);
-  rmdir(g_tmpdir);
-  g_tmpdir[0] = '\0';
-}
-
-/* Same approach as tests/integration/test_h3_client.py: generate a fresh
- * self-signed CN=localhost cert. The client verifies the chain
- * (YAWT_q_crypto_set_hostname -> gnutls_session_set_verify_cert), and a
- * checked-in cert would eventually expire. */
-static int _make_cert(void) {
-  strcpy(g_tmpdir, "/tmp/yawt_fc_XXXXXX");
-  if (!mkdtemp(g_tmpdir)) { fprintf(stderr, "mkdtemp: %s\n", strerror(errno)); return 0; }
-  snprintf(g_cert, sizeof(g_cert), "%s/cert.pem", g_tmpdir);
-  snprintf(g_key, sizeof(g_key), "%s/key.pem", g_tmpdir);
-
-  char cmd[512];
-  snprintf(cmd, sizeof(cmd),
-           "openssl req -x509 -newkey rsa:2048 -keyout '%s' -out '%s' "
-           "-days 1 -nodes -subj '/CN=localhost' >/dev/null 2>&1", g_key, g_cert);
-  if (system(cmd) != 0) { fprintf(stderr, "openssl req failed (is openssl installed?)\n"); return 0; }
-  atexit(_cleanup);
-  return 1;
-}
-
 int main(void) {
   YAWT_Q_SecurityPolicy_t pol = *YAWT_q_security_get();
   pol.fc_threshold_percent = 75;
   pol.fc_auto_increase_factor = 2;
   YAWT_q_security_set(&pol);
 
-  if (!_make_cert()) return 77;
+  if (!test_net_make_cert("yawt_fc", &g_cert)) return 77;
+  test_udp_init(&g_udp, &g_cert);
   gnutls_global_init();
 
   /* #12: a frame that breaks the limit has to be caught before the auto-raise
@@ -1091,10 +820,7 @@ int main(void) {
       .conn_limit = BIG, .stream_limit = FC_LIMIT, .peer_send = QUIET,
       .split_writes = 1, .override_limits = 1 });
 
-  /* C_BUGS_ADDRESSED.md #3: an honest sender must send everything that fits and
-   * then resume when the receiver's threshold raise arrives. The first two frames
-   * end exactly at OVERWINDOW, so this exercises the per-frame gate without
-   * depending on partial-frame sends. */
+  /* An honest sender drains what fits, then resumes after the threshold raise. */
   _run_case("honest stream window does not stall", (CaseCfg_t){
       .conn_limit = BIG, .stream_limit = OVERWINDOW, .peer_send = MULTIFRAME,
       .expect_fc_event = 1, .split_writes = 0, .override_limits = 0,
@@ -1135,11 +861,11 @@ int main(void) {
   _run_two_clients_case();
   _run_two_servers_case();
 
-  /* #4/#11: fc is stream-only, and the validation seam no longer erases
-   * counted bytes. */
   _run_counter_case();
 
+  test_udp_free(&g_udp);
   gnutls_global_deinit();
+  test_net_cleanup_cert(&g_cert);
   if (g_failures) {
     printf("%d check(s) failed across %d cases\n", g_failures, g_cases);
     return 1;

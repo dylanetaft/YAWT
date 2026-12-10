@@ -2,8 +2,8 @@
 #include "quic.h"
 #include "test_frame_parse.h"
 
-// Frames that used to fall into the parser's default: branch and be rejected as
-// an invalid packet, which closes the connection. C_BUGS_ADDRESSED.md #1.
+// Regression coverage for frame types that previously fell into the parser's
+// default branch and were rejected as invalid packets.
 
 static void parse(YAWT_Q_ReadCursor_t *rc, uint8_t *buf, size_t len, YAWT_Q_Frame_t *out) {
   rc->data = buf;

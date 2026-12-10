@@ -2,7 +2,7 @@
 #include "quic.h"
 #include "quic_connection.h"
 #include "crypt.h"
-#include "impl/quic_types.h"   /* full YAWT_Q_Context_t: peer_cid, cid, original_dcid */
+#include "quic_view.h"
 #include "test_retry.h"
 #include <string.h>
 #include <stdlib.h>
@@ -18,6 +18,12 @@
  * seal/open round trip exercises the process key, the AEAD, the type-byte
  * classification, the address bind, and the expiry branch.
  */
+
+static TestConView _view(const YAWT_Q_Context_t *con) {
+  TestConView view;
+  test_con_view(con, &view);
+  return view;
+}
 
 static void hex_to_bytes(const char *hex, uint8_t *out, size_t *out_len) {
   size_t n = 0;
@@ -575,8 +581,9 @@ static void test_client_adopts_server_initial_scid_after_retry(void) {
   YAWT_Q_Endpoint_t ep = { .role = YAWT_Q_ROLE_CLIENT, .cred = cred };
   YAWT_Q_Context_t *con = _connect_client(&ep, 1.0);
 
-  YAWT_Q_Cid_t ours = con->cid;
-  YAWT_Q_Cid_t odcid = con->original_dcid;
+  TestConView view = _view(con);
+  YAWT_Q_Cid_t ours = view.local_cid;
+  YAWT_Q_Cid_t odcid = view.original_dcid;
   YAWT_Q_Cid_t s2 = _pattern_cid(0x22);
   YAWT_Q_Cid_t s3 = _pattern_cid(0x33);
   YAWT_Q_Cid_t s4 = _pattern_cid(0x44);
@@ -592,23 +599,26 @@ static void test_client_adopts_server_initial_scid_after_retry(void) {
 
   YAWT_Q_PeerAddr_t peer = ipv4("203.0.113.60", 62000);
   YAWT_q_con_rx(&ep, dgram, (size_t)n, &peer, 1.0);
-  TEST_ASSERT_TRUE(_cid_eq(&con->peer_cid, &s2));
-  TEST_ASSERT_TRUE(_cid_eq(&con->cid, &ours));
+  view = _view(con);
+  TEST_ASSERT_TRUE(_cid_eq(&view.peer_cid, &s2));
+  TEST_ASSERT_TRUE(_cid_eq(&view.local_cid, &ours));
 
   /* Unprotected Initial, addressed to us, carrying a wild SCID. Parse succeeds,
    * unprotect does not, so the adopt — which sits after unprotect — must not run. */
   size_t forged = _craft_initial(dgram, sizeof(dgram), &ours, &wild, NULL, 0);
   YAWT_q_con_rx(&ep, dgram, forged, &peer, 1.5);
-  TEST_ASSERT_TRUE(_cid_eq(&con->peer_cid, &s2));
-  TEST_ASSERT_TRUE(con->stats.last_rx == 1.0);
+  view = _view(con);
+  TEST_ASSERT_TRUE(_cid_eq(&view.peer_cid, &s2));
+  TEST_ASSERT_TRUE(view.last_rx == 1.0);
 
   uint8_t pad = 0x00;
   n = _server_initial(dgram, sizeof(dgram), YAWT_Q_ROLE_SERVER, &ours, &s3, &s2, &pad, 1, NULL, 0, 0);
   TEST_ASSERT_TRUE(n >= 1200);
   YAWT_q_con_rx(&ep, dgram, (size_t)n, &peer, 2.0);
-  TEST_ASSERT_TRUE(_cid_eq(&con->peer_cid, &s3));
-  TEST_ASSERT_TRUE(_cid_eq(&con->cid, &ours));
-  TEST_ASSERT_TRUE(con->stats.last_rx == 2.0);
+  view = _view(con);
+  TEST_ASSERT_TRUE(_cid_eq(&view.peer_cid, &s3));
+  TEST_ASSERT_TRUE(_cid_eq(&view.local_cid, &ours));
+  TEST_ASSERT_TRUE(view.last_rx == 2.0);
 
   /* A later Initial with a fourth SCID, protected under the same Retry-DCID keys
    * so it would unprotect. Discarded on the cleartext SCID before unprotect:
@@ -617,10 +627,11 @@ static void test_client_adopts_server_initial_scid_after_retry(void) {
   n = _server_initial(dgram, sizeof(dgram), YAWT_Q_ROLE_SERVER, &ours, &s4, &s2, close_frame, sizeof(close_frame), NULL, 0, 1);
   TEST_ASSERT_TRUE(n >= 1200);
   YAWT_q_con_rx(&ep, dgram, (size_t)n, &peer, 9.0);
-  TEST_ASSERT_TRUE(_cid_eq(&con->peer_cid, &s3));
-  TEST_ASSERT_TRUE(_cid_eq(&con->cid, &ours));
-  TEST_ASSERT_TRUE(con->stats.last_rx == 2.0);
-  TEST_ASSERT_EQUAL_INT(0, con->state & YAWT_Q_STATE_PEER_CLOSE_DRAINING);
+  view = _view(con);
+  TEST_ASSERT_TRUE(_cid_eq(&view.peer_cid, &s3));
+  TEST_ASSERT_TRUE(_cid_eq(&view.local_cid, &ours));
+  TEST_ASSERT_TRUE(view.last_rx == 2.0);
+  TEST_ASSERT_EQUAL_INT(0, view.state_flags & YAWT_Q_STATE_PEER_CLOSE_DRAINING);
 
   free(peer.addr);
   YAWT_q_con_free(&con);
@@ -638,8 +649,9 @@ static void test_client_records_zero_length_server_initial_scid(void) {
   YAWT_Q_Endpoint_t ep = { .role = YAWT_Q_ROLE_CLIENT, .cred = cred };
   YAWT_Q_Context_t *con = _connect_client(&ep, 1.0);
 
-  YAWT_Q_Cid_t ours = con->cid;
-  YAWT_Q_Cid_t odcid = con->original_dcid;
+  TestConView view = _view(con);
+  YAWT_Q_Cid_t ours = view.local_cid;
+  YAWT_Q_Cid_t odcid = view.original_dcid;
   YAWT_Q_Cid_t s2 = _pattern_cid(0x22);
   YAWT_Q_Cid_t zero = { .len = 0 };
   YAWT_Q_Cid_t s4 = _pattern_cid(0x44);
@@ -652,7 +664,8 @@ static void test_client_records_zero_length_server_initial_scid(void) {
 
   YAWT_Q_PeerAddr_t peer = ipv4("203.0.113.61", 62001);
   YAWT_q_con_rx(&ep, dgram, (size_t)n, &peer, 1.0);
-  TEST_ASSERT_TRUE(_cid_eq(&con->peer_cid, &s2));
+  view = _view(con);
+  TEST_ASSERT_TRUE(_cid_eq(&view.peer_cid, &s2));
 
   /* A server Initial with a zero-length SCID, protected under the Retry keys. */
   uint8_t pad = 0x00;
@@ -660,8 +673,9 @@ static void test_client_records_zero_length_server_initial_scid(void) {
   TEST_ASSERT_TRUE(n >= 1200);
   YAWT_q_con_rx(&ep, dgram, (size_t)n, &peer, 2.0);
   /* Adopted: subsequent packets to this server carry a zero-length DCID. */
-  TEST_ASSERT_EQUAL_UINT8(0, con->peer_cid.len);
-  TEST_ASSERT_TRUE(YAWT_q_crypto_peer_initial_scid_seen(con->crypto));
+  view = _view(con);
+  TEST_ASSERT_EQUAL_UINT8(0, view.peer_cid.len);
+  TEST_ASSERT_TRUE(view.peer_initial_scid_seen);
 
   /* §7.2: the zero-length first SCID is recorded, so an Initial carrying a
    * different SCID is discarded rather than adopted, and does not close. */
@@ -669,9 +683,10 @@ static void test_client_records_zero_length_server_initial_scid(void) {
   n = _server_initial(dgram, sizeof(dgram), YAWT_Q_ROLE_SERVER, &ours, &s4, &s2, close_frame, sizeof(close_frame), NULL, 0, 1);
   TEST_ASSERT_TRUE(n >= 1200);
   YAWT_q_con_rx(&ep, dgram, (size_t)n, &peer, 9.0);
-  TEST_ASSERT_EQUAL_UINT8(0, con->peer_cid.len);
-  TEST_ASSERT_TRUE(con->stats.last_rx == 2.0);
-  TEST_ASSERT_EQUAL_INT(0, con->state & YAWT_Q_STATE_PEER_CLOSE_DRAINING);
+  view = _view(con);
+  TEST_ASSERT_EQUAL_UINT8(0, view.peer_cid.len);
+  TEST_ASSERT_TRUE(view.last_rx == 2.0);
+  TEST_ASSERT_EQUAL_INT(0, view.state_flags & YAWT_Q_STATE_PEER_CLOSE_DRAINING);
 
   free(peer.addr);
   YAWT_q_con_free(&con);
@@ -689,8 +704,9 @@ static void test_client_discards_retry_after_server_initial(void) {
   YAWT_Q_Endpoint_t ep = { .role = YAWT_Q_ROLE_CLIENT, .cred = cred };
   YAWT_Q_Context_t *con = _connect_client(&ep, 1.0);
 
-  YAWT_Q_Cid_t ours = con->cid;
-  YAWT_Q_Cid_t odcid = con->original_dcid;
+  TestConView view = _view(con);
+  YAWT_Q_Cid_t ours = view.local_cid;
+  YAWT_Q_Cid_t odcid = view.original_dcid;
   YAWT_Q_Cid_t s3 = _pattern_cid(0x33);
   YAWT_Q_Cid_t s5 = _pattern_cid(0x55);
 
@@ -703,8 +719,9 @@ static void test_client_discards_retry_after_server_initial(void) {
   int n = _server_initial(dgram, sizeof(dgram), YAWT_Q_ROLE_SERVER, &ours, &s3, &odcid, &pad, 1, NULL, 0, 0);
   TEST_ASSERT_TRUE(n >= 1200);
   YAWT_q_con_rx(&ep, dgram, (size_t)n, &peer, 1.0);
-  TEST_ASSERT_TRUE(_cid_eq(&con->peer_cid, &s3));
-  TEST_ASSERT_NULL(con->retry_token);
+  view = _view(con);
+  TEST_ASSERT_TRUE(_cid_eq(&view.peer_cid, &s3));
+  TEST_ASSERT_FALSE(view.retry_token_present);
 
   /* A well-formed Retry from an attacker: valid integrity, no Retry spent yet.
    * Before the fix this was accepted and redirected the peer CID to S5. */
@@ -712,8 +729,9 @@ static void test_client_discards_retry_after_server_initial(void) {
   n = _encode_retry(dgram, sizeof(dgram), &odcid, 1, &ours, &s5, token, sizeof(token));
   TEST_ASSERT_TRUE(n > 21);
   YAWT_q_con_rx(&ep, dgram, (size_t)n, &peer, 2.0);
-  TEST_ASSERT_NULL(con->retry_token);
-  TEST_ASSERT_TRUE(_cid_eq(&con->peer_cid, &s3));
+  view = _view(con);
+  TEST_ASSERT_FALSE(view.retry_token_present);
+  TEST_ASSERT_TRUE(_cid_eq(&view.peer_cid, &s3));
 
   free(peer.addr);
   YAWT_q_con_free(&con);
@@ -757,8 +775,9 @@ static void test_server_discards_initial_with_changed_scid(void) {
   YAWT_q_con_rx(&ep, dgram, len, &peer, 1.0);
   YAWT_Q_Context_t *con = YAWT_q_con_find_by_cid(&rscid);
   TEST_ASSERT_NOT_NULL(con);
-  TEST_ASSERT_EQUAL_UINT8(0, con->peer_cid.len);
-  TEST_ASSERT_EQUAL_INT(0, YAWT_q_crypto_peer_initial_scid_seen(con->crypto));
+  TestConView view = _view(con);
+  TEST_ASSERT_EQUAL_UINT8(0, view.peer_cid.len);
+  TEST_ASSERT_FALSE(view.peer_initial_scid_seen);
 
   /* The decryptable Initial, different SCID, is the first one that unprotects.
    * It is adopted, not discarded. */
@@ -767,8 +786,9 @@ static void test_server_discards_initial_with_changed_scid(void) {
                           &pad, 1, token, token_len, 0);
   TEST_ASSERT_TRUE(n >= 1200);
   YAWT_q_con_rx(&ep, dgram, (size_t)n, &peer, 2.0);
-  TEST_ASSERT_TRUE(_cid_eq(&con->peer_cid, &c2));
-  TEST_ASSERT_TRUE(con->stats.last_rx == 2.0);
+  view = _view(con);
+  TEST_ASSERT_TRUE(_cid_eq(&view.peer_cid, &c2));
+  TEST_ASSERT_TRUE(view.last_rx == 2.0);
 
   /* A later Initial with yet another SCID, carrying CONNECTION_CLOSE. Discarded
    * before unprotect: not closed, idle timer not refreshed. */
@@ -778,9 +798,10 @@ static void test_server_discards_initial_with_changed_scid(void) {
                       close_frame, sizeof(close_frame), NULL, 0, 1);
   TEST_ASSERT_TRUE(n >= 1200);
   YAWT_q_con_rx(&ep, dgram, (size_t)n, &peer, 3.0);
-  TEST_ASSERT_TRUE(_cid_eq(&con->peer_cid, &c2));
-  TEST_ASSERT_TRUE(con->stats.last_rx == 2.0);
-  TEST_ASSERT_EQUAL_INT(0, con->state & YAWT_Q_STATE_PEER_CLOSE_DRAINING);
+  view = _view(con);
+  TEST_ASSERT_TRUE(_cid_eq(&view.peer_cid, &c2));
+  TEST_ASSERT_TRUE(view.last_rx == 2.0);
+  TEST_ASSERT_EQUAL_INT(0, view.state_flags & YAWT_Q_STATE_PEER_CLOSE_DRAINING);
 
   /* Control: same payload and keys, but the recorded SCID — this must decrypt
    * and the close must be processed, proving the discard above is the §7.2
@@ -789,7 +810,8 @@ static void test_server_discards_initial_with_changed_scid(void) {
                       close_frame, sizeof(close_frame), NULL, 0, 2);
   TEST_ASSERT_TRUE(n >= 1200);
   YAWT_q_con_rx(&ep, dgram, (size_t)n, &peer, 4.0);
-  TEST_ASSERT_TRUE(con->state & YAWT_Q_STATE_PEER_CLOSE_DRAINING);
+  view = _view(con);
+  TEST_ASSERT_TRUE(view.state_flags & YAWT_Q_STATE_PEER_CLOSE_DRAINING);
 
   free(peer.addr);
   YAWT_q_con_free(&con);
@@ -930,7 +952,8 @@ static void test_server_zombie_after_inert_retried_initial_times_out(void) {
   YAWT_q_con_rx(&ep, dgram, len, &peer, 10.0);
   YAWT_Q_Context_t *con = YAWT_q_con_find_by_cid(&rscid);
   TEST_ASSERT_NOT_NULL(con);
-  TEST_ASSERT_TRUE(con->stats.last_rx == 10.0);
+  TestConView view = _view(con);
+  TEST_ASSERT_TRUE(view.last_rx == 10.0);
 
   /* Advance well past default idle timeout; maintenance must reap it. */
   YAWT_q_con_maintain(1000.0);
@@ -948,8 +971,9 @@ static void test_client_accepts_short_retry_scid(void) {
   YAWT_Q_Endpoint_t ep = { .role = YAWT_Q_ROLE_CLIENT, .cred = cred };
   YAWT_Q_Context_t *con = _connect_client(&ep, 1.0);
 
-  YAWT_Q_Cid_t ours = con->cid;
-  YAWT_Q_Cid_t odcid = con->original_dcid;
+  TestConView view = _view(con);
+  YAWT_Q_Cid_t ours = view.local_cid;
+  YAWT_Q_Cid_t odcid = view.original_dcid;
   YAWT_Q_Cid_t short_scid = { .len = 0 };   /* legal zero-length Retry SCID */
 
   uint8_t token[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
@@ -964,8 +988,9 @@ static void test_client_accepts_short_retry_scid(void) {
   YAWT_q_con_rx(&ep, dgram, (size_t)n, &peer, 2.0);
   YAWT_q_con_set_event_handler(NULL);
 
-  TEST_ASSERT_NOT_NULL(con->retry_token);
-  TEST_ASSERT_EQUAL_UINT8(0, con->peer_cid.len);
+  view = _view(con);
+  TEST_ASSERT_TRUE(view.retry_token_present);
+  TEST_ASSERT_EQUAL_UINT8(0, view.peer_cid.len);
   TEST_ASSERT_TRUE(g_tx_count >= 1);
 
   free(peer.addr);

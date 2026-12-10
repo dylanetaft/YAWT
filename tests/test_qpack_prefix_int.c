@@ -1,357 +1,140 @@
 #include "unity.h"
+#include <string.h>
 #include "qpack.h"
 #include "test_qpack_prefix_int.h"
 
-#define TEST_EQUAL(expected, actual) \
-    TEST_ASSERT_EQUAL_UINT64((expected), (uint64_t)(actual))
+typedef struct {
+  const char *name;
+  uint8_t bytes[12];
+  size_t len;
+  uint8_t offset_bits;
+  YAWT_QPACK_Error_t err;
+  uint64_t value;
+  uint64_t consumed;
+  bool check_consumed;
+} DecodeCase;
 
-void test_qpack_decode_prefix_8_value_zero(void) {
-    uint8_t buf[] = { 0x00 };
-    uint64_t val, bytes;
-    YAWT_QPACK_Error_t rc = YAWT_H3_QPACK_decode_prefix_int(buf, sizeof(buf), 0, &val, &bytes);
-    TEST_EQUAL(YAWT_QPACK_OK, rc);
-    TEST_EQUAL(0, val);
-    TEST_EQUAL(1, bytes);
+static const DecodeCase decode_cases[] = {
+  {"zero",              {0x00}, 1, 0, YAWT_QPACK_OK, 0, 1, true},
+  {"small",             {0x42}, 1, 0, YAWT_QPACK_OK, 0x42, 1, true},
+  {"max-in-prefix",     {0xFE}, 1, 0, YAWT_QPACK_OK, 254, 1, true},
+  {"continuation",      {0xFF, 0x00}, 2, 0, YAWT_QPACK_OK, 255, 2, true},
+  {"multi-continuation",{0xFF, 0x80, 0x01}, 3, 0, YAWT_QPACK_OK, 383, 3, true},
+  {"prefix-6-fits",     {0x3E}, 1, 2, YAWT_QPACK_OK, 62, 1, true},
+  {"prefix-6-cont",     {0x3F, 0x00}, 2, 2, YAWT_QPACK_OK, 63, 2, true},
+  {"prefix-3-fits",     {0xE6}, 1, 5, YAWT_QPACK_OK, 6, 1, true},
+  {"prefix-3-cont",     {0x67, 0x00}, 2, 5, YAWT_QPACK_OK, 7, 2, true},
+  {"invalid-offset-8",  {0x00}, 1, 8, YAWT_QPACK_ERR_INVALID_PARAM, 0, 0, false},
+  {"invalid-offset-9",  {0x00}, 1, 9, YAWT_QPACK_ERR_INVALID_PARAM, 0, 0, false},
+  {"short-no-cont",     {0xFF}, 1, 0, YAWT_QPACK_ERR_SHORT_BUFFER, 0, 0, false},
+  {"short-mid-cont",    {0xFF, 0x80}, 2, 0, YAWT_QPACK_ERR_SHORT_BUFFER, 0, 0, false},
+  {"overflow",          {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                         0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01},
+                        12, 0, YAWT_QPACK_OK, UINT64_MAX, 0, false},
+};
+
+typedef struct {
+  const char *name;
+  uint8_t initial;
+  size_t capacity;
+  uint8_t offset_bits;
+  uint64_t value;
+  YAWT_QPACK_Error_t err;
+  uint8_t expected[4];
+  size_t expected_len;
+  uint64_t consumed;
+} EncodeCase;
+
+static const EncodeCase encode_cases[] = {
+  {"small",                0xFF, 16, 0, 42,  YAWT_QPACK_OK, {0x2A}, 1, 1},
+  {"prefix-6",             0x00, 16, 2, 10,  YAWT_QPACK_OK, {0x0A}, 1, 1},
+  {"prefix-3",             0x00, 16, 5, 5,   YAWT_QPACK_OK, {0x05}, 1, 1},
+  {"large",                0xFF, 16, 0, 255, YAWT_QPACK_OK, {0xFF, 0x00}, 2, 2},
+  {"multi-byte",           0xFF, 16, 0, 383, YAWT_QPACK_OK, {0xFF, 0x80, 0x01}, 3, 3},
+  {"short-buffer",         0xFF, 1,  0, 255, YAWT_QPACK_ERR_SHORT_BUFFER, {0}, 0, 0},
+  {"preserve-high-n6",     0xC0, 16, 2, 10,  YAWT_QPACK_OK, {0xCA}, 1, 1},
+  {"preserve-high-n3",     0xE0, 16, 5, 5,   YAWT_QPACK_OK, {0xE5}, 1, 1},
+  {"preserve-high-n4",     0xF0, 16, 4, 0,   YAWT_QPACK_OK, {0xF0}, 1, 1},
+  {"preserve-cont-high-n3",0xE0, 16, 5, 8,   YAWT_QPACK_OK, {0xE7, 0x01}, 2, 2},
+  {"preserve-cont-high-n6",0xC0, 16, 2, 64,  YAWT_QPACK_OK, {0xFF, 0x01}, 2, 2},
+};
+
+static void test_qpack_decode_table(void) {
+  for (size_t i = 0; i < sizeof(decode_cases) / sizeof(decode_cases[0]); i++) {
+    const DecodeCase *c = &decode_cases[i];
+    uint64_t value = 0, consumed = 0;
+    YAWT_QPACK_Error_t rc =
+        YAWT_H3_QPACK_decode_prefix_int(c->bytes, c->len, c->offset_bits,
+                                        &value, &consumed);
+    TEST_ASSERT_EQUAL_MESSAGE(c->err, rc, c->name);
+    if (c->err == YAWT_QPACK_OK) {
+      TEST_ASSERT_EQUAL_UINT64_MESSAGE(c->value, value, c->name);
+      if (c->check_consumed) {
+        TEST_ASSERT_EQUAL_UINT64_MESSAGE(c->consumed, consumed, c->name);
+      }
+    }
+  }
 }
 
-void test_qpack_decode_prefix_8_value_small(void) {
-    uint8_t buf[] = { 0x42 };
-    uint64_t val, bytes;
-    YAWT_QPACK_Error_t rc = YAWT_H3_QPACK_decode_prefix_int(buf, sizeof(buf), 0, &val, &bytes);
-    TEST_EQUAL(YAWT_QPACK_OK, rc);
-    TEST_EQUAL(0x42, val);
-    TEST_EQUAL(1, bytes);
+static void test_qpack_encode_table(void) {
+  for (size_t i = 0; i < sizeof(encode_cases) / sizeof(encode_cases[0]); i++) {
+    const EncodeCase *c = &encode_cases[i];
+    uint8_t buf[16];
+    memset(buf, 0, sizeof(buf));
+    buf[0] = c->initial;
+
+    uint64_t consumed = 0;
+    YAWT_QPACK_Error_t rc =
+        YAWT_H3_QPACK_encode_prefix_int(buf, c->capacity, c->offset_bits,
+                                        c->value, &consumed);
+    TEST_ASSERT_EQUAL_MESSAGE(c->err, rc, c->name);
+    if (c->err == YAWT_QPACK_OK) {
+      TEST_ASSERT_EQUAL_UINT64_MESSAGE(c->consumed, consumed, c->name);
+      TEST_ASSERT_EQUAL_UINT8_ARRAY_MESSAGE(c->expected, buf, c->expected_len,
+                                            c->name);
+    }
+  }
 }
 
-void test_qpack_decode_prefix_8_max_in_prefix(void) {
-    uint8_t buf[] = { 0xFE };
-    uint64_t val, bytes;
-    YAWT_QPACK_Error_t rc = YAWT_H3_QPACK_decode_prefix_int(buf, sizeof(buf), 0, &val, &bytes);
-    TEST_EQUAL(YAWT_QPACK_OK, rc);
-    TEST_EQUAL(254, val);
-    TEST_EQUAL(1, bytes);
+static void roundtrip(uint8_t offset_bits, uint64_t value) {
+  uint8_t buf[16];
+  memset(buf, 0, sizeof(buf));
+  buf[0] = 0xFF;
+
+  uint64_t consumed = 0;
+  TEST_ASSERT_EQUAL(YAWT_QPACK_OK,
+                    YAWT_H3_QPACK_encode_prefix_int(buf, sizeof(buf),
+                                                    offset_bits, value,
+                                                    &consumed));
+
+  uint64_t decoded = 0, bytes = 0;
+  TEST_ASSERT_EQUAL(YAWT_QPACK_OK,
+                    YAWT_H3_QPACK_decode_prefix_int(buf, sizeof(buf),
+                                                    offset_bits, &decoded,
+                                                    &bytes));
+  TEST_ASSERT_EQUAL_UINT64(value, decoded);
+  TEST_ASSERT_EQUAL_UINT64(consumed, bytes);
 }
 
-void test_qpack_decode_prefix_8_continuation(void) {
-    uint8_t buf[] = { 0xFF, 0x00 };
-    uint64_t val, bytes;
-    YAWT_QPACK_Error_t rc = YAWT_H3_QPACK_decode_prefix_int(buf, sizeof(buf), 0, &val, &bytes);
-    TEST_EQUAL(YAWT_QPACK_OK, rc);
-    TEST_EQUAL(255, val);
-    TEST_EQUAL(2, bytes);
-}
-
-void test_qpack_decode_prefix_8_multi_continuation(void) {
-    uint8_t buf[] = { 0xFF, 0x80, 0x01 };
-    uint64_t val, bytes;
-    YAWT_QPACK_Error_t rc = YAWT_H3_QPACK_decode_prefix_int(buf, sizeof(buf), 0, &val, &bytes);
-    TEST_EQUAL(YAWT_QPACK_OK, rc);
-    TEST_EQUAL(383, val);
-    TEST_EQUAL(3, bytes);
-}
-
-void test_qpack_decode_prefix_6_fits(void) {
-    uint8_t buf[] = { 0x3E };
-    uint64_t val, bytes;
-    YAWT_QPACK_Error_t rc = YAWT_H3_QPACK_decode_prefix_int(buf, sizeof(buf), 2, &val, &bytes);
-    TEST_EQUAL(YAWT_QPACK_OK, rc);
-    TEST_EQUAL(62, val);
-    TEST_EQUAL(1, bytes);
-}
-
-void test_qpack_decode_prefix_6_continuation(void) {
-    uint8_t buf[] = { 0x3F, 0x00 };
-    uint64_t val, bytes;
-    YAWT_QPACK_Error_t rc = YAWT_H3_QPACK_decode_prefix_int(buf, sizeof(buf), 2, &val, &bytes);
-    TEST_EQUAL(YAWT_QPACK_OK, rc);
-    TEST_EQUAL(63, val);
-    TEST_EQUAL(2, bytes);
-}
-
-void test_qpack_decode_prefix_3_fits(void) {
-    uint8_t buf[] = { 0xE6 };
-    uint64_t val, bytes;
-    YAWT_QPACK_Error_t rc = YAWT_H3_QPACK_decode_prefix_int(buf, sizeof(buf), 5, &val, &bytes);
-    TEST_EQUAL(YAWT_QPACK_OK, rc);
-    TEST_EQUAL(6, val);
-    TEST_EQUAL(1, bytes);
-}
-
-void test_qpack_decode_prefix_3_continuation(void) {
-    uint8_t buf[] = { 0x67, 0x00 };
-    uint64_t val, bytes;
-    YAWT_QPACK_Error_t rc = YAWT_H3_QPACK_decode_prefix_int(buf, sizeof(buf), 5, &val, &bytes);
-    TEST_EQUAL(YAWT_QPACK_OK, rc);
-    TEST_EQUAL(7, val);
-    TEST_EQUAL(2, bytes);
-}
-
-void test_qpack_decode_invalid_offset(void) {
-    uint8_t buf[] = { 0x00 };
-    uint64_t val, bytes;
-    TEST_EQUAL(YAWT_QPACK_ERR_INVALID_PARAM,
-               YAWT_H3_QPACK_decode_prefix_int(buf, sizeof(buf), 8, &val, &bytes));
-    TEST_EQUAL(YAWT_QPACK_ERR_INVALID_PARAM,
-               YAWT_H3_QPACK_decode_prefix_int(buf, sizeof(buf), 9, &val, &bytes));
-}
-
-void test_qpack_decode_short_buffer_no_cont(void) {
-    uint8_t buf[] = { 0xFF };
-    uint64_t val, bytes;
-    TEST_EQUAL(YAWT_QPACK_ERR_SHORT_BUFFER,
-               YAWT_H3_QPACK_decode_prefix_int(buf, sizeof(buf), 0, &val, &bytes));
-}
-
-void test_qpack_decode_short_buffer_mid_cont(void) {
-    uint8_t buf[] = { 0xFF, 0x80 };
-    uint64_t val, bytes;
-    TEST_EQUAL(YAWT_QPACK_ERR_SHORT_BUFFER,
-               YAWT_H3_QPACK_decode_prefix_int(buf, sizeof(buf), 0, &val, &bytes));
-}
-
-void test_qpack_decode_overflow(void) {
-    uint8_t buf[16] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-                        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01 };
-    uint64_t val, bytes;
-    YAWT_QPACK_Error_t rc = YAWT_H3_QPACK_decode_prefix_int(buf, sizeof(buf), 0, &val, &bytes);
-    TEST_EQUAL(YAWT_QPACK_OK, rc);
-    TEST_EQUAL(UINT64_MAX, val);
-}
-
-void test_qpack_encode_small(void) {
-    uint8_t buf[16] = { 0xFF };
-    uint64_t consumed;
-    YAWT_QPACK_Error_t rc = YAWT_H3_QPACK_encode_prefix_int(buf, sizeof(buf), 0, 42, &consumed);
-    TEST_EQUAL(YAWT_QPACK_OK, rc);
-    TEST_EQUAL(42, buf[0]);
-    TEST_EQUAL(1, consumed);
-}
-
-void test_qpack_encode_prefix_6(void) {
-    uint8_t buf[16] = { 0x00 };
-    uint64_t consumed;
-    YAWT_QPACK_Error_t rc = YAWT_H3_QPACK_encode_prefix_int(buf, sizeof(buf), 2, 10, &consumed);
-    TEST_EQUAL(YAWT_QPACK_OK, rc);
-    TEST_EQUAL(0x0A, buf[0]);
-    TEST_EQUAL(1, consumed);
-}
-
-void test_qpack_encode_prefix_3(void) {
-    uint8_t buf[16] = { 0x00 };
-    uint64_t consumed;
-    YAWT_QPACK_Error_t rc = YAWT_H3_QPACK_encode_prefix_int(buf, sizeof(buf), 5, 5, &consumed);
-    TEST_EQUAL(YAWT_QPACK_OK, rc);
-    TEST_EQUAL(0x05, buf[0]);
-    TEST_EQUAL(1, consumed);
-}
-
-void test_qpack_encode_large(void) {
-    uint8_t buf[16] = { 0xFF };
-    uint64_t consumed;
-    YAWT_QPACK_Error_t rc = YAWT_H3_QPACK_encode_prefix_int(buf, sizeof(buf), 0, 255, &consumed);
-    TEST_EQUAL(YAWT_QPACK_OK, rc);
-    TEST_EQUAL(0xFF, buf[0]);
-    TEST_EQUAL(0x00, buf[1]);
-    TEST_EQUAL(2, consumed);
-}
-
-void test_qpack_encode_multi_byte(void) {
-    uint8_t buf[16] = { 0xFF };
-    uint64_t consumed;
-    YAWT_QPACK_Error_t rc = YAWT_H3_QPACK_encode_prefix_int(buf, sizeof(buf), 0, 383, &consumed);
-    TEST_EQUAL(YAWT_QPACK_OK, rc);
-    TEST_EQUAL(0xFF, buf[0]);
-    TEST_EQUAL(0x80, buf[1]);
-    TEST_EQUAL(0x01, buf[2]);
-    TEST_EQUAL(3, consumed);
-}
-
-void test_qpack_encode_short_buffer(void) {
-    uint8_t buf[1] = { 0xFF };
-    uint64_t consumed;
-    TEST_EQUAL(YAWT_QPACK_ERR_SHORT_BUFFER,
-               YAWT_H3_QPACK_encode_prefix_int(buf, sizeof(buf), 0, 255, &consumed));
-}
-
-void test_qpack_roundtrip_small(void) {
+static void test_qpack_roundtrip_ranges(void) {
+  static const uint8_t prefixes[] = {0, 2, 5};
+  for (size_t p = 0; p < sizeof(prefixes) / sizeof(prefixes[0]); p++) {
     for (uint64_t v = 0; v < 200; v++) {
-        uint8_t buf[16] = { 0xFF };
-        uint64_t consumed;
-        YAWT_QPACK_Error_t e = YAWT_H3_QPACK_encode_prefix_int(buf, sizeof(buf), 0, v, &consumed);
-        TEST_EQUAL(YAWT_QPACK_OK, e);
-        uint64_t val, bytes;
-        YAWT_QPACK_Error_t d = YAWT_H3_QPACK_decode_prefix_int(buf, sizeof(buf), 0, &val, &bytes);
-        TEST_EQUAL(YAWT_QPACK_OK, d);
-        TEST_EQUAL(v, val);
-        TEST_EQUAL(consumed, bytes);
+      roundtrip(prefixes[p], v);
     }
-}
+  }
 
-void test_qpack_roundtrip_large(void) {
-    uint64_t vals[] = { 254, 255, 256, 383, 511, 16383, 16384, 32767, 100000, 1000000 };
-    for (size_t i = 0; i < sizeof(vals) / sizeof(vals[0]); i++) {
-        uint8_t buf[16] = { 0xFF };
-        uint64_t consumed;
-        YAWT_QPACK_Error_t e = YAWT_H3_QPACK_encode_prefix_int(buf, sizeof(buf), 0, vals[i], &consumed);
-        TEST_EQUAL(YAWT_QPACK_OK, e);
-        uint64_t val, bytes;
-        YAWT_QPACK_Error_t d = YAWT_H3_QPACK_decode_prefix_int(buf, consumed + 1, 0, &val, &bytes);
-        TEST_EQUAL(YAWT_QPACK_OK, d);
-        TEST_EQUAL(vals[i], val);
-        TEST_EQUAL(consumed, bytes);
-    }
-}
-
-void test_qpack_roundtrip_prefix_6(void) {
-    for (uint64_t v = 0; v < 200; v++) {
-        uint8_t buf[16] = { 0xFF };
-        uint64_t consumed;
-        YAWT_QPACK_Error_t e = YAWT_H3_QPACK_encode_prefix_int(buf, sizeof(buf), 2, v, &consumed);
-        TEST_EQUAL(YAWT_QPACK_OK, e);
-        uint64_t val, bytes;
-        YAWT_QPACK_Error_t d = YAWT_H3_QPACK_decode_prefix_int(buf, sizeof(buf), 2, &val, &bytes);
-        TEST_EQUAL(YAWT_QPACK_OK, d);
-        TEST_EQUAL(v, val);
-        TEST_EQUAL(consumed, bytes);
-    }
-}
-
-void test_qpack_roundtrip_prefix_3(void) {
-    for (uint64_t v = 0; v < 200; v++) {
-        uint8_t buf[16] = { 0xFF };
-        uint64_t consumed;
-        YAWT_QPACK_Error_t e = YAWT_H3_QPACK_encode_prefix_int(buf, sizeof(buf), 5, v, &consumed);
-        TEST_EQUAL(YAWT_QPACK_OK, e);
-        uint64_t val, bytes;
-        YAWT_QPACK_Error_t d = YAWT_H3_QPACK_decode_prefix_int(buf, sizeof(buf), 5, &val, &bytes);
-        TEST_EQUAL(YAWT_QPACK_OK, d);
-        TEST_EQUAL(v, val);
-        TEST_EQUAL(consumed, bytes);
-    }
-}
-
-void test_qpack_roundtrip_uint64_max(void) {
-    uint8_t buf[16] = { 0xFF };
-    uint64_t consumed;
-    YAWT_QPACK_Error_t e = YAWT_H3_QPACK_encode_prefix_int(buf, sizeof(buf), 0, UINT64_MAX, &consumed);
-    TEST_EQUAL(YAWT_QPACK_OK, e);
-    uint64_t val, bytes;
-    YAWT_QPACK_Error_t d = YAWT_H3_QPACK_decode_prefix_int(buf, consumed + 1, 0, &val, &bytes);
-    TEST_EQUAL(YAWT_QPACK_OK, d);
-    TEST_EQUAL(UINT64_MAX, val);
-    TEST_EQUAL(consumed, bytes);
-}
-
-void test_qpack_encode_decode_zero(void) {
-    uint8_t buf[16] = { 0xFF };
-    uint64_t consumed;
-    YAWT_H3_QPACK_encode_prefix_int(buf, sizeof(buf), 0, 0, &consumed);
-    uint64_t val, bytes;
-    YAWT_H3_QPACK_decode_prefix_int(buf, sizeof(buf), 0, &val, &bytes);
-    TEST_EQUAL(0, val);
-}
-
-void test_qpack_encode_decode_max_prefix(void) {
-    uint8_t buf[16] = { 0xFF };
-    uint64_t consumed;
-    YAWT_H3_QPACK_encode_prefix_int(buf, sizeof(buf), 0, 254, &consumed);
-    uint64_t val, bytes;
-    YAWT_H3_QPACK_decode_prefix_int(buf, sizeof(buf), 0, &val, &bytes);
-    TEST_EQUAL(254, val);
-}
-
-void test_qpack_encode_decode_boundary_minus_one(void) {
-    uint8_t buf[16] = { 0xFF };
-    uint64_t consumed;
-    YAWT_H3_QPACK_encode_prefix_int(buf, sizeof(buf), 2, 62, &consumed);
-    uint64_t val, bytes;
-    YAWT_H3_QPACK_decode_prefix_int(buf, sizeof(buf), 2, &val, &bytes);
-    TEST_EQUAL(62, val);
-}
-
-void test_qpack_encode_preserves_high_bits_n6(void) {
-    uint8_t buf[16] = { 0xC0 };
-    uint64_t consumed;
-    YAWT_QPACK_Error_t rc = YAWT_H3_QPACK_encode_prefix_int(buf, sizeof(buf), 2, 10, &consumed);
-    TEST_EQUAL(YAWT_QPACK_OK, rc);
-    TEST_EQUAL(0xCA, buf[0]);
-}
-
-void test_qpack_encode_preserves_high_bits_n3(void) {
-    uint8_t buf[16] = { 0xE0 };
-    uint64_t consumed;
-    YAWT_QPACK_Error_t rc = YAWT_H3_QPACK_encode_prefix_int(buf, sizeof(buf), 5, 5, &consumed);
-    TEST_EQUAL(YAWT_QPACK_OK, rc);
-    TEST_EQUAL(0xE5, buf[0]);
-}
-
-void test_qpack_encode_preserves_high_bits_n4(void) {
-    uint8_t buf[16] = { 0xF0 };
-    uint64_t consumed;
-    YAWT_QPACK_Error_t rc = YAWT_H3_QPACK_encode_prefix_int(buf, sizeof(buf), 4, 0, &consumed);
-    TEST_EQUAL(YAWT_QPACK_OK, rc);
-    TEST_EQUAL(0xF0, buf[0]);
-}
-
-void test_qpack_encode_continuation_preserves_high_bits_n3(void) {
-    uint8_t buf[16] = { 0xE0 };
-    uint64_t consumed;
-    YAWT_QPACK_Error_t rc = YAWT_H3_QPACK_encode_prefix_int(buf, sizeof(buf), 5, 8, &consumed);
-    TEST_EQUAL(YAWT_QPACK_OK, rc);
-    TEST_EQUAL(0xE7, buf[0]);
-    TEST_EQUAL(0x01, buf[1]);
-    TEST_EQUAL(2, consumed);
-}
-
-void test_qpack_encode_continuation_preserves_high_bits_n6(void) {
-    uint8_t buf[16] = { 0xC0 };
-    uint64_t consumed;
-    YAWT_QPACK_Error_t rc = YAWT_H3_QPACK_encode_prefix_int(buf, sizeof(buf), 2, 64, &consumed);
-    TEST_EQUAL(YAWT_QPACK_OK, rc);
-    TEST_EQUAL(0xFF, buf[0]);
-    TEST_EQUAL(0x01, buf[1]);
-    TEST_EQUAL(2, consumed);
+  static const uint64_t large[] = {
+    254, 255, 256, 383, 511, 16383, 16384, 32767, 100000, 1000000,
+  };
+  for (size_t i = 0; i < sizeof(large) / sizeof(large[0]); i++) {
+    roundtrip(0, large[i]);
+  }
+  roundtrip(0, UINT64_MAX);
 }
 
 void test_qpack_prefix_int_register(void) {
-    RUN_TEST(test_qpack_decode_prefix_8_value_zero);
-    RUN_TEST(test_qpack_decode_prefix_8_value_small);
-    RUN_TEST(test_qpack_decode_prefix_8_max_in_prefix);
-    RUN_TEST(test_qpack_decode_prefix_8_continuation);
-    RUN_TEST(test_qpack_decode_prefix_8_multi_continuation);
-
-    RUN_TEST(test_qpack_decode_prefix_6_fits);
-    RUN_TEST(test_qpack_decode_prefix_6_continuation);
-
-    RUN_TEST(test_qpack_decode_prefix_3_fits);
-    RUN_TEST(test_qpack_decode_prefix_3_continuation);
-
-    RUN_TEST(test_qpack_decode_invalid_offset);
-    RUN_TEST(test_qpack_decode_short_buffer_no_cont);
-    RUN_TEST(test_qpack_decode_short_buffer_mid_cont);
-
-    RUN_TEST(test_qpack_decode_overflow);
-
-    RUN_TEST(test_qpack_encode_small);
-    RUN_TEST(test_qpack_encode_prefix_6);
-    RUN_TEST(test_qpack_encode_prefix_3);
-    RUN_TEST(test_qpack_encode_large);
-    RUN_TEST(test_qpack_encode_multi_byte);
-    RUN_TEST(test_qpack_encode_short_buffer);
-
-    RUN_TEST(test_qpack_roundtrip_small);
-    RUN_TEST(test_qpack_roundtrip_large);
-    RUN_TEST(test_qpack_roundtrip_prefix_6);
-    RUN_TEST(test_qpack_roundtrip_prefix_3);
-    RUN_TEST(test_qpack_roundtrip_uint64_max);
-
-    RUN_TEST(test_qpack_encode_decode_zero);
-    RUN_TEST(test_qpack_encode_decode_max_prefix);
-    RUN_TEST(test_qpack_encode_decode_boundary_minus_one);
-
-    RUN_TEST(test_qpack_encode_preserves_high_bits_n6);
-    RUN_TEST(test_qpack_encode_preserves_high_bits_n3);
-    RUN_TEST(test_qpack_encode_preserves_high_bits_n4);
-    RUN_TEST(test_qpack_encode_continuation_preserves_high_bits_n3);
-    RUN_TEST(test_qpack_encode_continuation_preserves_high_bits_n6);
+  RUN_TEST(test_qpack_decode_table);
+  RUN_TEST(test_qpack_encode_table);
+  RUN_TEST(test_qpack_roundtrip_ranges);
 }

@@ -1,12 +1,10 @@
 #include "unity.h"
 #include "quic.h"
-#include "impl/quic_types.h"   /* full YAWT_Q_Context_t for update_peer_cid */
+#include "quic_view.h"
 #include "test_cid.h"
 
-// C_BUGS_ADDRESSED.md #9: RFC 9000 §5.1 caps a Connection ID at 20 bytes.
-// YAWT_q_cid_set used to clamp silently — corrupting the value and reading
-// past the caller's 20-byte id[] whenever a declared length was a lie. It now
-// rejects, leaving dst untouched.
+// RFC 9000 §5.1 caps a Connection ID at 20 bytes. Over-long CIDs are
+// rejected without mutating the destination.
 
 static uint8_t g_src[32];
 
@@ -37,16 +35,19 @@ static void test_cid_set_rejects_overlong(void) {
 }
 
 static void test_update_peer_cid_rejects_without_mutating(void) {
-  YAWT_Q_Context_t *con = calloc(1, sizeof(*con));
+  YAWT_Q_Context_t *con = test_con_new_raw();
   TEST_ASSERT_NOT_NULL(con);
-  (void)YAWT_q_cid_set(&con->peer_cid, (const uint8_t *)"abcd", 4);
+  TEST_ASSERT_EQUAL(YAWT_Q_OK, test_con_set_peer_cid(con, (const uint8_t *)"abcd", 4));
 
   YAWT_Q_Cid_t big;
   big.len = 21;
   memset(big.id, 0x77, sizeof(big.id));
   TEST_ASSERT_EQUAL(YAWT_Q_ERR_CID_TOO_LONG, YAWT_q_con_update_peer_cid(con, &big));
-  TEST_ASSERT_EQUAL_UINT8(4, con->peer_cid.len);          /* untouched */
-  TEST_ASSERT_EQUAL_MEMORY("abcd", con->peer_cid.id, 4);
+
+  TestConView view;
+  test_con_view(con, &view);
+  TEST_ASSERT_EQUAL_UINT8(4, view.peer_cid.len);          /* untouched */
+  TEST_ASSERT_EQUAL_MEMORY("abcd", view.peer_cid.id, 4);
 
   /* NULL and zero-length stay INVALID_PARAM, as before. */
   YAWT_Q_Cid_t empty;
@@ -60,10 +61,11 @@ static void test_update_peer_cid_rejects_without_mutating(void) {
   ok.len = 20;
   memset(ok.id, 0x11, sizeof(ok.id));
   TEST_ASSERT_EQUAL(YAWT_Q_OK, YAWT_q_con_update_peer_cid(con, &ok));
-  TEST_ASSERT_EQUAL_UINT8(20, con->peer_cid.len);
-  TEST_ASSERT_EQUAL_UINT8(0x11, con->peer_cid.id[19]);
+  test_con_view(con, &view);
+  TEST_ASSERT_EQUAL_UINT8(20, view.peer_cid.len);
+  TEST_ASSERT_EQUAL_UINT8(0x11, view.peer_cid.id[19]);
 
-  free(con);
+  test_con_free_raw(&con);
 }
 
 static void test_con_create_rejects_overlong(void) {

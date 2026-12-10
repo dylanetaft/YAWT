@@ -3,9 +3,9 @@
 #include "test_transport_params.h"
 #include <string.h>
 
-// C_BUGS_ADDRESSED.md #10: RFC 9000 §7.4 / §18.2 validation. The decoder is a
-// pure function over the transport-parameters extension, so these cases build
-// the raw bytes instead of driving a TLS handshake to produce a malformed peer.
+// RFC 9000 §7.4 / §18.2 validation. The decoder is a pure function over the
+// transport-parameters extension, so cases build raw bytes instead of driving
+// a TLS handshake to produce a malformed peer.
 
 // RFC 9000 §18.2 parameter IDs, repeated here so the test reads as the wire
 // format rather than as crypt.c's private constants.
