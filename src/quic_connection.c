@@ -97,22 +97,6 @@ static uint64_t _raised_rx_limit(uint64_t current, uint64_t delivered, uint64_t 
   return doubled > current ? doubled : current;
 }
 
-// Drop buffered frames for one stream. Used when RX is abandoned
-// (RESET_STREAM received, or we send STOP_SENDING) so a thrown-away gap
-// cannot keep occupying the reorder buffer. The cap reads ANB_slab_size,
-// which resets when the slab empties.
-static void _drop_stream_buffered(YAWT_Q_Context_t *con, uint64_t stream_id) {
-  ANB_SlabIter_t iter = {0};
-  size_t item_size;
-  uint8_t *item;
-  while ((item = ANB_slab_peek_item_iter(con->stream_rx, &iter, &item_size)) != NULL) {
-    if (item_size != sizeof(YAWT_Q_Frame_BufferedStream_t)) continue;
-    YAWT_Q_Frame_BufferedStream_t *bf = (YAWT_Q_Frame_BufferedStream_t *)item;
-    if (bf->frame.stream_id != stream_id) continue;
-    ANB_slab_pop_item(con->stream_rx, &iter);
-  }
-}
-
 // Check if connection is in any closing state (RFC 9000 §10.2)
 static bool _is_closing(const YAWT_Q_Context_t *con) {
   return (con->state & (YAWT_Q_STATE_SELF_CLOSE_CLOSING | YAWT_Q_STATE_PEER_CLOSE_DRAINING)) != 0;
@@ -248,13 +232,21 @@ static int _process_ack(YAWT_Q_Context_t *con, uint8_t level,
 /**
  * @internal
  * @ingroup QUIC_Internal
- * @brief Check if stream should transmit data.
- * If the stream is just blocked, we'll buffer
- * @note Returns true if TX is active (no FIN sent, no RESET sent, not stopped by peer).
+ * @brief True while the app may still queue new data on this stream.
+ * @note FIN_SENT rejects further send_stream() calls, but it does not mean the
+ *       queued tail has drained. RESET_SENT and STOPPED_RECEIVED are stronger:
+ *       they forbid sending STREAM frames for this stream at all.
  */
 
 static inline bool _stream_state_allows_tx(const YAWT_Q_Stream_t *m) {
   return !(m->state & (YAWT_Q_STREAM_FIN_SENT | YAWT_Q_STREAM_RESET_SENT | YAWT_Q_STREAM_STOPPED_RECEIVED));
+}
+
+// True once STREAM frames for this stream must never be sent again
+// (RFC 9000 §3.1). Deliberately excludes FIN_SENT: data queued before the FIN
+// still has to drain and can still be flow-control blocked.
+static inline bool _stream_tx_must_not_send(const YAWT_Q_Stream_t *m) {
+  return (m->state & (YAWT_Q_STREAM_RESET_SENT | YAWT_Q_STREAM_STOPPED_RECEIVED)) != 0;
 }
 
 /**
@@ -416,7 +408,9 @@ static void _conn_fc_block(YAWT_Q_Context_t *con) {
 
 static void _stream_fc_block(YAWT_Q_Context_t *con, uint64_t stream_id,
                              YAWT_Q_Stream_t *m) {
-  if (!m || !_stream_state_allows_tx(m)) return;
+  // A FIN does not stop the queued tail: signal a block on it. Only a reset or
+  // STOP_SENDING makes STREAM_DATA_BLOCKED meaningless.
+  if (!m || _stream_tx_must_not_send(m)) return;
   if (m->state & YAWT_Q_STREAM_TX_BLOCKED_SENT) return;
 
   m->state |= YAWT_Q_STREAM_TX_BLOCKED_SENT;
@@ -1007,6 +1001,12 @@ static YAWT_Err_t _drain_stream_rx(YAWT_Q_Context_t *con, YAWT_Q_StreamUserData_
 
     ANB_slab_pop_item(con->stream_rx, &iter);
 
+    // The handler may have abandoned RX for this stream (stop_sending), or
+    // this frame carried the FIN. Either way nothing buffered for it is
+    // deliverable now. stop_sending does not touch the reorder buffer; the
+    // maintain sweep reclaims whatever is left.
+    if (!_stream_should_rx(SUD_META(sud))) break;
+
     // peek_item_iter is forward-only, but buffered frames are in arrival
     // (not offset) order. Delivering this chunk advanced rx_next_offset, so
     // the next contiguous chunk may sit *behind* the current cursor. Restart
@@ -1557,8 +1557,8 @@ static YAWT_Err_t _handle_frames(YAWT_Q_Context_t *con,
           con->stats.fc_rx_bytes = after;
           SUD_META(sud)->rx_highest_offset = frame.reset_stream.final_size;
         }
-        // The buffered gap is thrown away; drop it so it cannot fill the cap.
-        _drop_stream_buffered(con, sud->stream_id);
+        // The buffered gap is thrown away. This stream is terminal from here,
+        // so maintain's reorder sweep reclaims it.
         SUD_META(sud)->state |= YAWT_Q_STREAM_RESET_RECEIVED;
         SUD_META(sud)->rx_final_size = frame.reset_stream.final_size;
         SUD_META(sud)->state |= YAWT_Q_STREAM_RX_SIZE_KNOWN;
@@ -2326,8 +2326,8 @@ static int _stream_commit_sent(YAWT_Q_Context_t *con, const YAWT_Q_WireFrame_t *
 }
 
 static void _drain_tx(YAWT_Q_Context_t *con, double now) {
-  if (con->tx_draining) return;
-  con->tx_draining = true;
+  if (con->guard_tx_draining) return;
+  con->guard_tx_draining = true;
 
   if (ANB_slab_item_count(con->tx_buffer) == 0) goto out;
 
@@ -2495,7 +2495,7 @@ static void _drain_tx(YAWT_Q_Context_t *con, double now) {
   }
 
 out:
-  con->tx_draining = false;
+  con->guard_tx_draining = false;
 }
 
 
@@ -2667,8 +2667,9 @@ YAWT_Err_t YAWT_q_con_stop_sending(YAWT_Q_Context_t *con, uint64_t stream_id,
 
   YAWT_Err_t err = YAWT_q_enqueue_frame_stop_sending(con, stream_id, app_error_code);
   if (err != YAWT_Q_OK) return err;
-  // Later data is ignored. Drop what is buffered so a gap cannot fill the cap.
-  _drop_stream_buffered(con, stream_id);
+  // Later data is ignored; the maintain sweep reclaims what is buffered.
+  // Do not drop it here: this can run from inside an EVT_STREAM handler, and
+  // popping the slab item being delivered would invalidate the app's frame.
   m->state |= YAWT_Q_STREAM_STOPPED_SENT;
   return YAWT_Q_OK;
 }
@@ -2831,6 +2832,26 @@ static bool _stream_tx_pending(YAWT_Q_Context_t *con, uint64_t stream_id) {
   return false;
 }
 
+// Drop reorder-buffer items that can never be delivered again. RX is terminal
+// once the stream is stopped, reset, finished, closed, or reaped, so the frames
+// only occupy the reorder cap. Runs only from maintain, outside any RX
+// dispatch: an item being handed to an EVT_STREAM handler must not be popped.
+static void _maint_drop_dead_rx(YAWT_Q_Context_t *con) {
+  ANB_SlabIter_t iter = {0};
+  size_t item_size;
+  uint8_t *item;
+  while ((item = ANB_slab_peek_item_iter(con->stream_rx, &iter, &item_size)) != NULL) {
+    if (item_size != sizeof(YAWT_Q_Frame_BufferedStream_t)) continue;
+    YAWT_Q_Frame_BufferedStream_t *bf = (YAWT_Q_Frame_BufferedStream_t *)item;
+    YAWT_Q_StreamUserData_t *sud =
+        _stream_meta_find(con->streams.userdata, bf->frame.stream_id);
+    YAWT_Q_Stream_t *m = sud ? SUD_META(sud) : NULL;
+    if (!m || m->close_time >= 0.0 || !_stream_should_rx(m)) {
+      ANB_slab_pop_item(con->stream_rx, &iter);
+    }
+  }
+}
+
 // RFC 9000 §3: a stream is closed once every direction it has is finished.
 // RX is done on FIN or RESET_STREAM received. TX is done on FIN or RESET_STREAM
 // sent, once nothing for the stream is left in tx_buffer (all acked).
@@ -2845,6 +2866,9 @@ static bool _stream_tx_pending(YAWT_Q_Context_t *con, uint64_t stream_id) {
 // Runs only from maintain, never inside an event handler that may hold a sud.
 static void _maint_retire_streams(YAWT_Q_Context_t *con, double now) {
   if (_is_closing(con)) return;  // con_free will free everything
+
+  // Reclaim reorder-buffer slots for streams whose RX half is terminal.
+  _maint_drop_dead_rx(con);
 
   // Tombstone lifetime: the policy grace (default 10s) is a floor. Keep it
   // for at least two RTTs as well, so a duplicate or retransmit from a slow
@@ -2892,7 +2916,6 @@ static void _maint_retire_streams(YAWT_Q_Context_t *con, double now) {
     if (!rx_done || !tx_done) continue;
 
     YAWT_LOG(YAWT_LOG_INFO, "Stream %lu: both directions done, closing", stream_id);
-    _drop_stream_buffered(con, stream_id);
     m->close_time = now;
     con->streams.rx_closed_final_size_sum = _saturating_add(con->streams.rx_closed_final_size_sum, _stream_rx_credit(m));
     credit_moved = true;
@@ -2927,7 +2950,20 @@ static void _maint_retire_streams(YAWT_Q_Context_t *con, double now) {
   if (credit_moved) _preemptive_fc_conn_rx_limit_check(con);
 }
 
+// Reentrancy guard: handlers invoked from maintain can call back into the
+// public API. A nested maintain would walk _hash_cid while the outer walk is
+// live, and _maint_kill can free the connection the outer loop holds as
+// `tmp`. Ignore nested calls; the outer pass completes the work. File scope,
+// not per-connection: the walk itself is global.
+static bool _guard_maintain = false;
+
 void YAWT_q_con_maintain(double now) {
+  if (_guard_maintain) {
+    YAWT_LOG(YAWT_LOG_DEBUG, "con_maintain: reentrant call ignored");
+    return;
+  }
+  _guard_maintain = true;
+
   YAWT_Q_Context_t *con, *tmp;
   HASH_ITER(hh_cid, _hash_cid, con, tmp) {
     double idle_sec = _effective_idle_timeout(con);
@@ -2939,6 +2975,8 @@ void YAWT_q_con_maintain(double now) {
 
     _drain_tx(con, now);
   }
+
+  _guard_maintain = false;
 }
 
 const YAWT_Q_Cid_t *YAWT_q_con_get_cid(const YAWT_Q_Context_t *con) {
