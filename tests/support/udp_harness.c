@@ -135,11 +135,11 @@ void test_udp_reset(TestUdp *net) {
 
   for (size_t i = 0; i < net->npairs; i++) {
     TestUdpPair *p = &net->pairs[i];
-    /* con_free emits STREAM_CLOSE and CLOSE; those are teardown, not test
-     * observations. Detach before freeing. */
+    /* test_con_free emits STREAM_CLOSE and CLOSE; those are teardown, not
+     * test observations. Detach before freeing. */
     p->observe = NULL;
-    if (p->con) YAWT_q_con_free(&p->con);
-    if (p->srv_con) YAWT_q_con_free(&p->srv_con);
+    if (p->con) test_con_free(&p->con);
+    if (p->srv_con) test_con_free(&p->srv_con);
     if (p->cred) YAWT_q_crypto_cred_free(&p->cred);
     if (p->sock.fd >= 0) close(p->sock.fd);
   }
@@ -248,7 +248,7 @@ TestUdpPair *test_udp_pair_add(TestUdp *net, TestUdpServer *srv,
   if (err != YAWT_Q_OK) {
     _seterr(net, "con_connect: %s", YAWT_err_str(err));
     net->npairs--;
-    if (p->con) YAWT_q_con_free(&p->con);
+    if (p->con) test_con_free(&p->con);
     if (p->cred) YAWT_q_crypto_cred_free(&p->cred);
     close(p->sock.fd);
     memset(p, 0, sizeof(*p));

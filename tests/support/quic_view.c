@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "crypt.h"
+#include "impl/quic_connection.h"
 #include "impl/quic_types.h"
 
 void test_con_view(const YAWT_Q_Context_t *con, TestConView *out) {
@@ -114,6 +115,10 @@ void test_con_free_raw(YAWT_Q_Context_t **con) {
   if (!con) return;
   free(*con);
   *con = NULL;
+}
+
+void test_con_free(YAWT_Q_Context_t **con) {
+  YAWT_q_con_free(con);
 }
 
 YAWT_Err_t test_con_set_peer_cid(YAWT_Q_Context_t *con, const uint8_t *id,

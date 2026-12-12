@@ -1,5 +1,6 @@
 #include "quic_connection.h"
 #include "quic.h"
+#include "impl/quic_connection.h"
 #include "impl/quic_types.h"
 #include <stdio.h>
 #include <string.h>
@@ -563,6 +564,8 @@ static YAWT_Q_MaintenanceConfig_t _maint_cfg = {
   .min_maint_interval = 0.25,
 };
 
+// Internal teardown chokepoint (declared in impl/quic_connection.h). Call only
+// outside event dispatch; applications use YAWT_q_con_close() instead.
 void YAWT_q_con_free(YAWT_Q_Context_t **con) {
   if (con == NULL || *con == NULL) return;
   YAWT_Q_Context_t *c = *con;
@@ -575,17 +578,24 @@ void YAWT_q_con_free(YAWT_Q_Context_t **con) {
   // H3/WT free their per-stream slots first, while their contexts still exist.
   // Streams already closed at runtime were announced then; do not fire a
   // second EVT_STREAM_CLOSE for their tombstones.
+  //
+  // The flag matters when a downstream slot is still set below: this function
+  // returns without freeing and maintain calls it again after the retry delay.
+  // Those retries must not replay the close events the app has already seen.
   YAWT_Q_StreamUserData_t *sud, *tmp;
-  HASH_ITER(hh, c->streams.userdata, sud, tmp) {
-    YAWT_Q_Stream_t *m = SUD_META(sud);
-    if (m && m->close_time >= 0.0) continue;
-    _stream_close_event(c, sud);
-  }
+  if (!c->close_events_sent) {
+    c->close_events_sent = true;
+    HASH_ITER(hh, c->streams.userdata, sud, tmp) {
+      YAWT_Q_Stream_t *m = SUD_META(sud);
+      if (m && m->close_time >= 0.0) continue;
+      _stream_close_event(c, sud);
+    }
 
-  YAWT_Q_EventParam_t param;
-  param.P_EVT_CLOSE.error_code = c->close_code;
-  param.P_EVT_CLOSE.reason = c->close_reason;
-  _event_handler(c, YAWT_Q_EVT_CLOSE, param);
+    YAWT_Q_EventParam_t param;
+    param.P_EVT_CLOSE.error_code = c->close_code;
+    param.P_EVT_CLOSE.reason = c->close_reason;
+    _event_handler(c, YAWT_Q_EVT_CLOSE, param);
+  }
 
   // Check downstream connection-level slots
   bool downstream_clean = true;
@@ -2731,7 +2741,9 @@ const YAWT_Q_MaintenanceConfig_t *YAWT_q_con_get_maint_config(void) {
   return &_maint_cfg;
 }
 
-// Check if connection should be freed. Returns 1 if freed.
+// Check if connection should be torn down. Returns 1 if the caller must stop
+// processing this connection: either it was freed, or con_free attempted
+// teardown and left it registered for a downstream cleanup retry.
 // Handles: closing state (stamp -> free after 3x PTO) and idle timeout.
 static int _maint_kill(YAWT_Q_Context_t **con, double idle_sec, double now) {
   double closing = (*con)->stats.closing_at;

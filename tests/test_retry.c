@@ -634,7 +634,7 @@ static void test_client_adopts_server_initial_scid_after_retry(void) {
   TEST_ASSERT_EQUAL_INT(0, view.state_flags & YAWT_Q_STATE_PEER_CLOSE_DRAINING);
 
   free(peer.addr);
-  YAWT_q_con_free(&con);
+  test_con_free(&con);
   YAWT_q_crypto_cred_free(&cred);
   YAWT_q_con_set_event_handler(NULL);
 }
@@ -689,7 +689,7 @@ static void test_client_records_zero_length_server_initial_scid(void) {
   TEST_ASSERT_EQUAL_INT(0, view.state_flags & YAWT_Q_STATE_PEER_CLOSE_DRAINING);
 
   free(peer.addr);
-  YAWT_q_con_free(&con);
+  test_con_free(&con);
   YAWT_q_crypto_cred_free(&cred);
   YAWT_q_con_set_event_handler(NULL);
 }
@@ -734,7 +734,7 @@ static void test_client_discards_retry_after_server_initial(void) {
   TEST_ASSERT_TRUE(_cid_eq(&view.peer_cid, &s3));
 
   free(peer.addr);
-  YAWT_q_con_free(&con);
+  test_con_free(&con);
   YAWT_q_crypto_cred_free(&cred);
   YAWT_q_con_set_event_handler(NULL);
 }
@@ -814,7 +814,7 @@ static void test_server_discards_initial_with_changed_scid(void) {
   TEST_ASSERT_TRUE(view.state_flags & YAWT_Q_STATE_PEER_CLOSE_DRAINING);
 
   free(peer.addr);
-  YAWT_q_con_free(&con);
+  test_con_free(&con);
   YAWT_q_crypto_cred_free(&cred);
   YAWT_q_con_set_event_handler(NULL);
 }
@@ -921,7 +921,7 @@ static void test_client_ignores_unknown_dcid_initial(void) {
 
   YAWT_q_con_set_event_handler(NULL);
   free(peer.addr);
-  YAWT_q_con_free(&con);
+  test_con_free(&con);
   YAWT_q_crypto_cred_free(&cred);
 }
 
@@ -994,7 +994,7 @@ static void test_client_accepts_short_retry_scid(void) {
   TEST_ASSERT_TRUE(g_tx_count >= 1);
 
   free(peer.addr);
-  YAWT_q_con_free(&con);
+  test_con_free(&con);
   YAWT_q_crypto_cred_free(&cred);
 }
 

@@ -78,5 +78,8 @@ void test_set_fc_rx_bytes(YAWT_Q_Context_t *con, uint64_t bytes);
 /* Raw connection allocation for small unit tests that need only a context. */
 YAWT_Q_Context_t *test_con_new_raw(void);
 void test_con_free_raw(YAWT_Q_Context_t **con);
+
+/* Real-connection teardown; wraps the library-internal free. */
+void test_con_free(YAWT_Q_Context_t **con);
 YAWT_Err_t test_con_set_peer_cid(YAWT_Q_Context_t *con, const uint8_t *id,
                                  uint8_t len);

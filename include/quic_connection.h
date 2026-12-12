@@ -21,8 +21,8 @@
  * @brief Opaque peer address — the app's own native sockaddr (in/in6/storage).
  * @note QUIC copies the bytes on connect and hands them back verbatim in EVT_TX;
  *       it never inspects them (routing is by CID). In a connection, `addr` is
- *       owned (dup'd in con_create, freed in con_free). As a con_rx / Create_Info
- *       input it is borrowed — con_create makes its own copy.
+ *       owned (dup'd in con_create, freed when the connection is reaped). As a
+ *       con_rx / Create_Info input it is borrowed — con_create makes its own copy.
  */
 typedef struct YAWT_Q_PeerAddr_t {
   void  *addr;   // opaque native sockaddr
@@ -100,7 +100,7 @@ typedef struct {
  * @param info Connection creation parameters.
  * @param now Current time (e.g., from ev_now()), used to arm the idle timer at birth.
  * @return Pointer to the new connection, or NULL on failure.
- * @note Registers it in the CID hash. Lifetime: until YAWT_q_con_free.
+ * @note Registers it in the CID hash. Lifetime: until close/idle reaping.
  */
 YAWT_Q_Context_t *YAWT_q_con_create(YAWT_Q_Con_Create_Info_t *info, double now);
 
@@ -128,17 +128,6 @@ YAWT_Err_t YAWT_q_con_connect(const YAWT_Q_Endpoint_t *ep,
  * @return Pointer to the connection, or NULL if not found.
  */
 YAWT_Q_Context_t *YAWT_q_con_find_by_cid(const YAWT_Q_Cid_t *cid);
-
-/**
- * @internal
- * @ingroup QUIC_Internal
- * @brief Destroy a connection.
- * @details This is used by the QUIC library to free connections after close/idle expiration
- * @param con Pointer to the connection pointer. Sets *con = NULL.
- * @note SINGLE close chokepoint: emits EVT_CLOSE exactly once before teardown.
- *       Idempotent against NULL (double-free safe).
- */
-void YAWT_q_con_free(YAWT_Q_Context_t **con);
 
 /**
  * @ingroup QUIC_Drive
@@ -324,8 +313,11 @@ void YAWT_q_con_set_event_handler(YAWT_Q_EventHandler_t handler);
  * @brief Initiate graceful close.
  * @param con The QUIC connection.
  * @param error_code The error code to send.
- * @note No-op if already closing. Enqueues CONNECTION_CLOSE.
- *       The actual free (→ EVT_CLOSE) happens later, after ~3x PTO.
+ * @note This is the application teardown path for client and server
+ *       connections. No-op if already closing. Enqueues CONNECTION_CLOSE at
+ *       the levels permitted by the handshake state. The actual free
+ *       (→ EVT_CLOSE) happens later in YAWT_q_con_maintain(), after ~3x PTO;
+ *       keep calling maintain.
  */
 void YAWT_q_con_close(YAWT_Q_Context_t *con, uint64_t error_code);
 
@@ -345,7 +337,7 @@ const YAWT_Q_MaintenanceConfig_t *YAWT_q_con_get_maint_config(void);
  * @param now Current time (e.g., from ev_now()).
  * @note Retransmits lost frames, enforces idle timeouts, sends keepalive PINGs,
  *       and flushes queued packets (emits EVT_TX). May free connections whose
- *       close/idle has expired, each emitting EVT_CLOSE via YAWT_q_con_free.
+ *       close/idle has expired, each emitting EVT_CLOSE during teardown.
  */
 void YAWT_q_con_maintain(double now);
 

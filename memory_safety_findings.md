@@ -10,7 +10,7 @@ Method: manual review plus `clang --analyze` and `gcc -fanalyzer` over
 `src/*.c`. The review itself changed no code; the follow-up fix is recorded in
 Status below. Line numbers are from the tree at review time unless noted.
 
-## Status (follow-up fix, 2026-12-10)
+## Status (follow-up fixes, 2026-12-10 and 2026-12-11)
 
 Implemented:
 
@@ -31,8 +31,18 @@ Implemented:
   FIN_SENT.** A FIN does not stop the queued tail, which can still be
   flow-control blocked. The new `_stream_tx_must_not_send()` covers only
   `RESET_SENT` and `STOPPED_RECEIVED`.
+- **2.2 is fixed by the API boundary.** `YAWT_q_con_free()` is still the
+  internal teardown chokepoint, but its declaration moved from
+  `quic_connection.h` to `impl/quic_connection.h`. Applications use
+  `YAWT_q_con_close()` and let `maintain()` reap; the library's four call
+  sites all run outside event dispatch, so no runtime dispatch guard is
+  needed.
+- **2.3 is fixed.** `close_events_sent` is set before the close events are
+  dispatched, so a teardown retry after a downstream slot leak does not replay
+  `EVT_STREAM_CLOSE`/`EVT_CLOSE`. `_maint_kill()`'s return value is documented
+  as "stop processing", not "freed".
 
-Still open: 1.1–1.7, 2.2 (`con_free` from a handler), 2.3, 2.4, 2.5.
+Still open: 1.1–1.7, 2.4, 2.5.
 
 ## Summary
 
@@ -195,9 +205,12 @@ void *YAWT_q_con_get_user_data(YAWT_Q_Context_t *con, YAWT_Q_UserDataSlot_t slot
   double-free.
 - Fix: either add an in-callback depth guard and defer the free until the
   dispatch returns, or document the restriction and add an assertion.
-- Status: partially mitigated. Reentrant `YAWT_q_con_maintain()` is now
-  ignored (`_guard_maintain`), but `YAWT_q_con_free()` from a callback is
-  still unguarded. The restriction remains.
+- Resolution: the declaration moved to `impl/quic_connection.h`, so the
+  public header no longer exposes a way to free a connection. Applications
+  must call `YAWT_q_con_close()`; the actual free happens later in
+  `YAWT_q_con_maintain()`. The library's own `con_free` call sites
+  (`con_connect` failure and `_maint_kill`) are outside event dispatch.
+  Reentrant `YAWT_q_con_maintain()` is still ignored (`_guard_maintain`).
 
 ### 2.3 `con_free` can leave the connection alive and emit `EVT_CLOSE` twice
 
@@ -222,6 +235,13 @@ void *YAWT_q_con_get_user_data(YAWT_Q_Context_t *con, YAWT_Q_UserDataSlot_t slot
   - Make `_maint_kill()` report whether `*con == NULL`.
   - Decide whether a downstream leak should block teardown forever, be
     force-freed with a loud error, or be treated as a contract violation.
+- Resolution: `close_events_sent` is set before the close events are
+  dispatched and checked on every `con_free` entry. A retry after a downstream
+  leak now only re-checks the slots; it does not replay the events.
+  `_maint_kill()` keeps returning `1` for "stop processing" (the connection may
+  still be registered), and its comment now says so. A leaked downstream slot
+  still parks the connection until the app clears it; the library logs the
+  slot every retry.
 
 ### 2.4 Buffered-frame self-pointers are invalidated by slab growth
 
@@ -365,7 +385,8 @@ This is the material that should feed a dedicated `docs/LIFECYCLES.md`.
 ### P0 — memory safety
 
 - ~~Fix the `stop_sending`/`EVT_STREAM` reentrancy (2.1).~~ Fixed; see Status.
-- Fix `con_free` exactly-once and `_maint_kill()`'s return value (2.3).
+- ~~Fix `con_free` exactly-once and `_maint_kill()`'s return value (2.3).~~
+  Fixed; see Status.
 - Fix the confirmed null dereferences in 1.1–1.4.
 
 ### P1 — lifetime hardening
