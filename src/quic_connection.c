@@ -194,6 +194,20 @@ static int _frame_is_ack_eliciting(YAWT_Q_Frame_Type_t type) {
          type != YAWT_Q_FRAME_CONNECTION_CLOSE_APP;
 }
 
+// TX accounting for the maintained in-flight counter in YAWT_Q_Congestion_t.
+// A STREAM frame is "in flight" while last_sent != 0: counted when _drain_tx
+// marks it sent, uncounted when an ACK retires it or the retransmit timer
+// marks it unsent.
+static void _cc_stream_frame_gone(YAWT_Q_Context_t *con, const YAWT_Q_WireFrame_t *f) {
+  if (f->type != YAWT_Q_FRAME_STREAM) return;
+  if (f->last_sent != 0 && con->cc.stream_in_flight > 0) con->cc.stream_in_flight--;
+}
+
+static void _cc_stream_frame_unsent(YAWT_Q_Context_t *con, const YAWT_Q_WireFrame_t *f) {
+  if (f->type != YAWT_Q_FRAME_STREAM) return;
+  if (f->last_sent != 0 && con->cc.stream_in_flight > 0) con->cc.stream_in_flight--;
+}
+
 // Remove ACK'd frames from tx_buffer.
 // Returns -1 if the ACK ranges underflow (FRAME_ENCODING_ERROR); nothing is retired.
 // A valid ACK may also update the smoothed RTT, which the retransmit timer reads,
@@ -229,6 +243,7 @@ static int _process_ack(YAWT_Q_Context_t *con, uint8_t level,
     if (_pn_is_acked(f->packet_num, ack)) {
       /* Sample only a send still in flight; its timeout already sampled loss. */
       if (f->last_sent != 0 && f->type == YAWT_Q_FRAME_STREAM) deliveries++;
+      _cc_stream_frame_gone(con, f);
       ANB_slab_pop_item(con->tx_buffer, &iter);
     }
   }
@@ -2421,28 +2436,13 @@ static int _stream_commit_sent(YAWT_Q_Context_t *con, const YAWT_Q_WireFrame_t *
   return 1;
 }
 
-// STREAM frames sent and not yet ACKed or marked for retransmit.
-// last_sent == 0 is the unsent mark. Packet number 0 is a real send.
-static uint32_t _stream_frames_in_flight(const YAWT_Q_Context_t *con) {
-  uint32_t n = 0;
-  ANB_SlabIter_t iter = {0};
-  size_t item_size;
-  uint8_t *item;
-  while ((item = ANB_slab_peek_item_iter(con->tx_buffer, &iter, &item_size)) != NULL) {
-    if (item_size != sizeof(YAWT_Q_WireFrame_t)) continue;
-    YAWT_Q_WireFrame_t *f = (YAWT_Q_WireFrame_t *)item;
-    if (f->type == YAWT_Q_FRAME_STREAM && f->last_sent != 0) n++;
-  }
-  return n;
-}
-
 static void _drain_tx(YAWT_Q_Context_t *con, double now) {
   if (con->guard_tx_draining) return;
   con->guard_tx_draining = true;
 
   if (ANB_slab_item_count(con->tx_buffer) == 0) goto out;
 
-  uint32_t stream_in_flight = _stream_frames_in_flight(con);
+  uint32_t stream_in_flight = con->cc.stream_in_flight;
 
   for (int lvl = 0; lvl < 4; lvl++) {
     // Send all queued packets for this level
@@ -2503,6 +2503,7 @@ static void _drain_tx(YAWT_Q_Context_t *con, double now) {
           sud = _stream_meta_find(con->streams.userdata, f->stream_id);
           m = sud ? SUD_META(sud) : NULL;
           if (_tx_frame_dead(f, m)) {
+            _cc_stream_frame_gone(con, f);
             ANB_slab_pop_item(con->tx_buffer, &iter);
             continue;
           }
@@ -2564,7 +2565,10 @@ static void _drain_tx(YAWT_Q_Context_t *con, double now) {
 
         f->last_sent = now;
         f->packet_num = pn;
-        if (f->type == YAWT_Q_FRAME_STREAM) stream_in_flight++;
+        if (f->type == YAWT_Q_FRAME_STREAM) {
+          stream_in_flight++;
+          con->cc.stream_in_flight++;
+        }
         if (f->type == YAWT_Q_FRAME_STREAM && _stream_commit_sent(con, f, m)) {
           _fc_stream_tx_threshold_check(con, sud);
           _fc_conn_tx_threshold_check(con);
@@ -2739,6 +2743,10 @@ YAWT_Err_t YAWT_q_con_send_stream(YAWT_Q_Context_t *con, uint64_t stream_id,
 
   if (fin) SUD_META(sud)->state |= YAWT_Q_STREAM_FIN_SENT;
   return YAWT_Q_OK;
+}
+
+uint32_t YAWT_q_con_stream_frames_in_flight(YAWT_Q_Context_t *con) {
+  return con ? con->cc.stream_in_flight : 0;
 }
 
 YAWT_Err_t YAWT_q_con_reset_stream(YAWT_Q_Context_t *con, uint64_t stream_id,
@@ -2939,6 +2947,7 @@ static void _maint_retransmit(YAWT_Q_Context_t *con, double now) {
                 f->level, f->type, f->retransmit_count + 1, timeout);
       /* 0.0 for this send. The window halves once per round trip, not per frame. */
       if (f->type == YAWT_Q_FRAME_STREAM) _cc_note(con, 0.0, now);
+      _cc_stream_frame_unsent(con, f);
       f->last_sent = 0;
       f->retransmit_count++;
     }
@@ -2997,7 +3006,10 @@ static void _maint_drop_dead_tx(YAWT_Q_Context_t *con) {
     YAWT_Q_StreamUserData_t *sud =
         _stream_meta_find(con->streams.userdata, f->stream_id);
     YAWT_Q_Stream_t *m = sud ? SUD_META(sud) : NULL;
-    if (_tx_frame_dead(f, m)) ANB_slab_pop_item(con->tx_buffer, &iter);
+    if (_tx_frame_dead(f, m)) {
+      _cc_stream_frame_gone(con, f);
+      ANB_slab_pop_item(con->tx_buffer, &iter);
+    }
   }
 }
 

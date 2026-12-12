@@ -177,6 +177,18 @@ YAWT_Err_t YAWT_q_con_send_stream(YAWT_Q_Context_t *con, uint64_t stream_id,
 
 /**
  * @ingroup QUIC_Connection
+ * @brief STREAM frames sent and not yet ACKed on this connection.
+ * @param con The QUIC connection.
+ * @return In-flight STREAM frame count, or 0 if @p con is NULL.
+ * @note Usable as a backpressure signal: send_stream() always queues
+ *       immediately, so a producer faster than the peer's ACK clock should
+ *       pause queueing while this count is high. The count falls as ACKs
+ *       retire frames.
+ */
+uint32_t YAWT_q_con_stream_frames_in_flight(YAWT_Q_Context_t *con);
+
+/**
+ * @ingroup QUIC_Connection
  * @brief Allocate the next unused locally-initiated stream ID of a given direction.
  * @param con The QUIC connection.
  * @param is_bidi True for a bidirectional stream, false for unidirectional.

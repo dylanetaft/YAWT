@@ -45,6 +45,11 @@
 #define UDP_BUF_SIZE 65535
 #define DEFAULT_CHUNK_SIZE 65536
 #define MAX_CHUNK_SIZE (1u << 20)
+/* Feed a chunk only when nothing is in flight. send_stream queues
+ * unconditionally, and the in-flight count does not include unsent queued
+ * frames, so any nonzero threshold would let per-ACK feeding outrun the
+ * drain and flood the TX slab again. Gating on zero bounds the backlog to
+ * one chunk plus the congestion window. */
 
 typedef enum { SRC_NONE, SRC_STDIN, SRC_GENERATED } SourceMode;
 
@@ -133,6 +138,7 @@ static uint64_t g_last_report_tx;
 
 static void _maybe_finish(double now);
 static void _ensure_source_started(void);
+static void _resume_source(void);
 static void _print_final(const char *status, double now);
 
 static void _usage(const char *prog) {
@@ -321,25 +327,29 @@ static void _send_ctrls_if_needed(void) {
   }
 }
 
-/* Generated source: flood the whole amount in chunk-sized calls. The
- * library's send window/flow control gates what reaches the wire; the
- * sender-side FINAL rate is measured to connection close, so it still
- * reflects the transfer rather than this queueing instant. */
+/* True while no STREAM frames are in flight (sent but not yet ACKed). */
+static bool _tx_room(void) {
+  return YAWT_q_con_stream_frames_in_flight(g_con) == 0;
+}
+
+/* Generated source: feed one chunk per call, only when nothing is in
+ * flight. Callers re-invoke after ACKs are processed (UDP callback,
+ * maintain tick), so feeding is ACK-clocked and the queued backlog stays
+ * bounded instead of flooding the whole transfer into the TX slab. */
 static void _send_generated(void) {
   if (g_send_bytes == 0) {
     _finish_tx();
     return;
   }
-  while (g_gen_sent < g_send_bytes) {
-    uint64_t remaining = g_send_bytes - g_gen_sent;
-    size_t n = remaining < (uint64_t)g_chunk_size ? (size_t)remaining
-                                                  : g_chunk_size;
-    for (size_t i = 0; i < n; i++)
-      g_chunk_buf[i] = (uint8_t)((g_gen_sent + i) % 251u);
-    int fin = (g_gen_sent + n >= g_send_bytes);
-    if (_send_chunk(g_chunk_buf, n, fin) != 0) return;
-    g_gen_sent += n;
-  }
+  if (g_gen_sent >= g_send_bytes || !_tx_room()) return;
+  uint64_t remaining = g_send_bytes - g_gen_sent;
+  size_t n = remaining < (uint64_t)g_chunk_size ? (size_t)remaining
+                                                : g_chunk_size;
+  for (size_t i = 0; i < n; i++)
+    g_chunk_buf[i] = (uint8_t)((g_gen_sent + i) % 251u);
+  int fin = (g_gen_sent + n >= g_send_bytes);
+  if (_send_chunk(g_chunk_buf, n, fin) != 0) return;
+  g_gen_sent += n;
 }
 
 static void _ensure_source_started(void) {
@@ -349,6 +359,10 @@ static void _ensure_source_started(void) {
     g_source_started = true;
     _send_generated();
   } else if (g_source_mode == SRC_STDIN) {
+    /* Nonblocking so _pump_stdin() can also run from the UDP callback
+     * after ACKs free queue room, without stalling the loop on read. */
+    int fl = fcntl(STDIN_FILENO, F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(STDIN_FILENO, F_SETFL, fl | O_NONBLOCK);
     g_source_started = true;
     ev_io_start(g_loop, &g_stdin_watcher);
     g_stdin_watcher_started = true;
@@ -473,32 +487,69 @@ static void _udp_read_cb(EV_P_ ev_io *w, int revents) {
   double now = ev_now(loop);
   YAWT_q_con_rx(&g_ep, g_recv_buf, (size_t)nread, &peer, now);
   _ensure_source_started(); /* server may have just learned the stream id */
+  _resume_source();         /* ACKs may have freed library queue room */
   _maybe_finish(ev_now(loop));
+}
+
+static void _stdin_watcher_stop(void) {
+  if (g_stdin_watcher_started) {
+    ev_io_stop(g_loop, &g_stdin_watcher);
+    g_stdin_watcher_started = false;
+  }
+}
+
+/* Read+queue one stdin chunk, only when nothing is in flight, then park
+ * the watcher; _resume_source() restarts it after ACKs are processed. */
+static void _pump_stdin(void) {
+  if (!g_con || !g_connected || !g_have_stream_id || g_tx_done || g_had_error) return;
+  if (!_tx_room()) {
+    _stdin_watcher_stop();
+    return;
+  }
+  ssize_t n = read(STDIN_FILENO, g_chunk_buf, g_chunk_size);
+  if (n > 0) {
+    if (_send_chunk(g_chunk_buf, (size_t)n, 0) != 0) {
+      _stdin_watcher_stop();
+      return;
+    }
+    /* Flush now: with nothing previously in flight, no ACK will arrive to
+     * trigger a drain for this chunk; otherwise it waits for maintain. */
+    YAWT_q_con_maintain(ev_now(g_loop));
+    _stdin_watcher_stop(); /* resume after ACKs */
+    return;
+  }
+  if (n == 0) {
+    _stdin_watcher_stop();
+    _finish_tx();
+    return;
+  }
+  if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) return;
+  fprintf(stderr, "quic_cat: stdin read failed: %s\n", strerror(errno));
+  g_had_error = true;
+  _stdin_watcher_stop();
+}
+
+/* Feed more source data after ACKs (or maintain) freed library queue room. */
+static void _resume_source(void) {
+  if (!g_con || g_tx_done || g_had_error) return;
+  if (g_source_mode == SRC_STDIN) {
+    if (!g_stdin_watcher_started && _tx_room()) {
+      ev_io_start(g_loop, &g_stdin_watcher);
+      g_stdin_watcher_started = true;
+      _pump_stdin();
+    }
+  } else if (g_source_mode == SRC_GENERATED) {
+    if (_tx_room()) {
+      _send_generated();
+      YAWT_q_con_maintain(ev_now(g_loop)); /* flush (see _pump_stdin) */
+    }
+  }
 }
 
 static void _stdin_cb(EV_P_ ev_io *w, int revents) {
   (void)w;
   (void)revents;
-  if (!g_con || !g_connected || !g_have_stream_id || g_tx_done) return;
-  ssize_t n = read(STDIN_FILENO, g_chunk_buf, g_chunk_size);
-  if (n > 0) {
-    if (_send_chunk(g_chunk_buf, (size_t)n, 0) != 0) {
-      ev_io_stop(loop, &g_stdin_watcher);
-      g_stdin_watcher_started = false;
-      return;
-    }
-  } else if (n == 0) {
-    ev_io_stop(loop, &g_stdin_watcher);
-    g_stdin_watcher_started = false;
-    _finish_tx();
-  } else {
-    if (errno == EINTR) return;
-    fprintf(stderr, "quic_cat: stdin read failed: %s\n", strerror(errno));
-    g_had_error = true;
-    ev_io_stop(loop, &g_stdin_watcher);
-    g_stdin_watcher_started = false;
-    return;
-  }
+  _pump_stdin();
   _maybe_finish(ev_now(loop));
 }
 
@@ -511,6 +562,7 @@ static void _maintain_cb(EV_P_ ev_timer *w, int revents) {
   w->repeat = mcfg->min_maint_interval;
   ev_timer_again(loop, w);
   _ensure_source_started();
+  _resume_source();
   _maybe_finish(ev_now(loop));
 }
 

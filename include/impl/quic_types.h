@@ -58,6 +58,7 @@ typedef struct {
 typedef struct {
   double delivery_ewma; /* 1 = recent STREAM frames delivered, 0 = recent STREAM frames timed out */
   uint32_t stream_cwnd; /* max STREAM frames with last_sent != 0 */
+  uint32_t stream_in_flight; /* STREAM frames sent, not yet ACKed (last_sent != 0); maintained, never scanned */
   double last_grow;     /* now() seconds when the window last grew; 0 = never */
   double last_cut;      /* now() seconds when the window last halved; 0 = never */
 } YAWT_Q_Congestion_t;

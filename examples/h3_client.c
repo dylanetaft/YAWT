@@ -67,7 +67,8 @@ static void h3_app_handler(YAWT_H3_Context_t *h3con,
                param.P_EVT_DATA.len, param.P_EVT_DATA.fin);  
       if (param.P_EVT_DATA.fin) 
       {
-        YAWT_LOG(YAWT_LOG_INFO, "%.*s", (int)ANB_blob_data_len(recv_blob), ANB_blob_data(recv_blob));
+        printf("%.*s\n", (int)ANB_blob_data_len(recv_blob), ANB_blob_data(recv_blob));
+        fflush(stdout);
         ev_break(main_loop, EVBREAK_ALL);
         //theres no way to close e3 or quic c here TODO
       }

@@ -5,7 +5,7 @@ foreach(target h3_server h3_client wt_server wt_client quic_cat)
 
     target_compile_definitions(${target} PRIVATE
         YAWT_ENABLE_LOGGING
-        YAWT_LOG_LEVEL=0
+        YAWT_LOG_LEVEL=2
     )
 
     target_link_libraries(${target} PRIVATE yawt)
