@@ -66,6 +66,13 @@ add_dependencies(stream_lifecycle yawt)
 add_test(NAME stream_lifecycle_integration COMMAND stream_lifecycle)
 set_tests_properties(stream_lifecycle_integration PROPERTIES SKIP_RETURN_CODE 77)
 
+# Stream send window over a real handshake. Same loopback + openssl needs.
+add_executable(cc_window test_cc.c)
+target_link_libraries(cc_window PRIVATE yawt yawt_test_support)
+add_dependencies(cc_window yawt)
+add_test(NAME cc_stream_window COMMAND cc_window)
+set_tests_properties(cc_stream_window PROPERTIES SKIP_RETURN_CODE 77)
+
 if(BUILD_EXAMPLES)
   find_program(PYTHON3 python3 REQUIRED)
   # Integration tests default YAWT_BUILD_DIR to ../../build relative to the

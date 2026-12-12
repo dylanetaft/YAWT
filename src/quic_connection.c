@@ -23,8 +23,20 @@ static void _noop_event_handler(YAWT_Q_Context_t *con,
 }
 static YAWT_Q_EventHandler_t _event_handler = _noop_event_handler;
 
+/* Delivery average is 4/5 old + 1/5 new, faster than the RTT smoother (7/8)
+ * so a loss is remembered before the window has sat on it. The window does
+ * not read this magnitude. 10 is one initial flight of full STREAM chunks
+ * (each already fills a short-header packet). 2 is the floor so a loss cannot
+ * stop the connection. 256 is a burst cap: there is no pacer. */
+static const double _cc_ewma_old = 0.8;
+static const double _cc_ewma_new = 0.2;
+static const uint32_t _cc_cwnd_init = 10;
+static const uint32_t _cc_cwnd_min = 2;
+static const uint32_t _cc_cwnd_max = 256;
+
 // Forward declarations
 static void _drain_tx(YAWT_Q_Context_t *con, double now);
+static void _cc_note(YAWT_Q_Context_t *con, double sample, double now);
 static void _push_crypto_frames(YAWT_Q_Context_t *con);
 static YAWT_Q_StreamUserData_t *_stream_meta_find(YAWT_Q_StreamUserData_t *streams, uint64_t stream_id);
 static void _stream_close_event(YAWT_Q_Context_t *con, YAWT_Q_StreamUserData_t *sud);
@@ -184,7 +196,8 @@ static int _frame_is_ack_eliciting(YAWT_Q_Frame_Type_t type) {
 
 // Remove ACK'd frames from tx_buffer.
 // Returns -1 if the ACK ranges underflow (FRAME_ENCODING_ERROR); nothing is retired.
-// A valid ACK may also update the smoothed RTT, which the retransmit timer reads.
+// A valid ACK may also update the smoothed RTT, which the retransmit timer reads,
+// and notes each retired in-flight STREAM frame as a delivery (1.0) for the send window.
 static int _process_ack(YAWT_Q_Context_t *con, uint8_t level,
                          const YAWT_Q_Frame_ACK_t *ack, double now) {
   if (!_ack_ranges_valid(ack)) return -1;
@@ -196,6 +209,7 @@ static int _process_ack(YAWT_Q_Context_t *con, uint8_t level,
   int new_largest = ack->largest_ack > con->largest_acked[level];
   double sent = 0;
   int have_sent = 0;
+  int deliveries = 0;
   ANB_SlabIter_t iter = {0};
   size_t item_size;
   uint8_t *item;
@@ -203,29 +217,38 @@ static int _process_ack(YAWT_Q_Context_t *con, uint8_t level,
     if (item_size < sizeof(YAWT_Q_WireFrame_t)) continue;
     YAWT_Q_WireFrame_t *f = (YAWT_Q_WireFrame_t *)item;
     if (f->level != level) continue;
-    if (f->last_sent == 0) continue;
-    if (new_largest && !have_sent && f->packet_num == ack->largest_ack &&
-        _frame_is_ack_eliciting(f->type)) {
+    /* Never sent (both zero): packet_num is the placeholder 0, not a real
+     * send. A timed-out frame has retransmit_count > 0 and keeps a real
+     * packet_num, so a late ACK can still retire it below. */
+    if (f->last_sent == 0 && f->retransmit_count == 0) continue;
+    if (new_largest && !have_sent && f->last_sent != 0 &&
+        f->packet_num == ack->largest_ack && _frame_is_ack_eliciting(f->type)) {
       sent = f->last_sent;
       have_sent = 1;
     }
     if (_pn_is_acked(f->packet_num, ack)) {
+      /* Sample only a send still in flight; its timeout already sampled loss. */
+      if (f->last_sent != 0 && f->type == YAWT_Q_FRAME_STREAM) deliveries++;
       ANB_slab_pop_item(con->tx_buffer, &iter);
     }
   }
-  if (!new_largest) return 0;
-  con->largest_acked[level] = ack->largest_ack;
-  if (!have_sent || now < sent) return 0;
-
-  /* 0 means no estimate yet, so the sample stands. Later: 7/8 old + 1/8 new.
-   * Ack delay is not removed. */
-  double prev_rtt = con->smoothed_rtt;
-  double sample = now - sent;
-  double smoothed = prev_rtt == 0.0 ? sample : (prev_rtt * 7.0 + sample) / 8.0;
-  if (smoothed == con->smoothed_rtt) return 0;
-  con->smoothed_rtt = smoothed;
-  YAWT_LOG(YAWT_LOG_DEBUG, "srtt: smoothed=%.6f largest=%lu level=%u",
-           con->smoothed_rtt, ack->largest_ack, level);
+  if (new_largest) {
+    con->largest_acked[level] = ack->largest_ack;
+    if (have_sent && now >= sent) {
+      /* 0 means no estimate yet, so the sample stands. Later: 7/8 old + 1/8 new.
+       * Ack delay is not removed. Done before the delivery notes so a grow
+       * in this ACK sees the round trip just measured. */
+      double prev_rtt = con->smoothed_rtt;
+      double sample = now - sent;
+      double smoothed = prev_rtt == 0.0 ? sample : (prev_rtt * 7.0 + sample) / 8.0;
+      if (smoothed != con->smoothed_rtt) {
+        con->smoothed_rtt = smoothed;
+        YAWT_LOG(YAWT_LOG_DEBUG, "srtt: smoothed=%.6f largest=%lu level=%u",
+                 con->smoothed_rtt, ack->largest_ack, level);
+      }
+    }
+  }
+  for (int i = 0; i < deliveries; i++) _cc_note(con, 1.0, now);
   return 0;
 }
 
@@ -466,6 +489,9 @@ YAWT_Q_Context_t *YAWT_q_con_create(YAWT_Q_Con_Create_Info_t *info, double now) 
   // Arm the idle timer at birth so a connection that never receives a valid
   // packet (e.g. inert retried Initial or blackholed peer) is still reaped.
   con->stats.last_rx = now;
+  /* calloc leaves both at 0. 0 ewma is "total loss"; 0 cwnd sends no STREAM. */
+  con->cc.delivery_ewma = 1.0;
+  con->cc.stream_cwnd = _cc_cwnd_init;
   con->recv_buffer = ANB_slab_create(4096);
   con->tx_buffer = ANB_slab_create(4096);
   con->stream_rx = ANB_slab_create(4096);
@@ -563,6 +589,50 @@ static YAWT_Q_MaintenanceConfig_t _maint_cfg = {
   .retransmit_min = 0.001,
   .min_maint_interval = 0.25,
 };
+
+// One frame sample. sample is 1.0 (this send was ACKed) or 0.0 (the retransmit
+// timer gave up on it). Every sample moves the average. The window moves at
+// most once per round trip: the first 1.0 only stamps last_grow, a later 1.0
+// adds one frame, and a 0.0 halves. A burst at the same now() is one window
+// change. 0 means never, so a repeat is last_cut == now only after a stamp.
+// Callers pass the connection clock (ev_now or CLOCK_MONOTONIC), not 0.
+static void _cc_note(YAWT_Q_Context_t *con, double sample, double now) {
+  YAWT_Q_Congestion_t *cc = &con->cc;
+  cc->delivery_ewma = cc->delivery_ewma * _cc_ewma_old + sample * _cc_ewma_new;
+
+  double base = con->smoothed_rtt;
+  if (base == 0.0) base = _maint_cfg.retransmit_initial;
+
+  if (sample == 0.0) {
+    if (cc->last_cut != 0.0 &&
+        (now == cc->last_cut || (base > 0.0 && now - cc->last_cut < base)))
+      return;
+    uint32_t prev = cc->stream_cwnd;
+    uint32_t next = prev / 2;
+    if (next < _cc_cwnd_min) next = _cc_cwnd_min;
+    cc->stream_cwnd = next;
+    cc->last_cut = now;
+    if (next != prev) {
+      YAWT_LOG(YAWT_LOG_INFO, "cc: stream window %u -> %u on loss (ewma=%.3f)",
+               prev, next, cc->delivery_ewma);
+    }
+    return;
+  }
+
+  /* First delivery stamps the clock. The initial window is held for one RTT. */
+  if (cc->last_grow == 0.0) {
+    cc->last_grow = now;
+    return;
+  }
+  if (base > 0.0 && now - cc->last_grow < base) return;
+  if (cc->last_cut != 0.0 && base > 0.0 && now - cc->last_cut < base) return;
+  if (cc->stream_cwnd < _cc_cwnd_max) {
+    cc->stream_cwnd++;
+    YAWT_LOG(YAWT_LOG_DEBUG, "cc: stream window %u (ewma=%.3f)",
+             cc->stream_cwnd, cc->delivery_ewma);
+  }
+  cc->last_grow = now;
+}
 
 // Internal teardown chokepoint (declared in impl/quic_connection.h). Call only
 // outside event dispatch; applications use YAWT_q_con_close() instead.
@@ -2347,11 +2417,28 @@ static int _stream_commit_sent(YAWT_Q_Context_t *con, const YAWT_Q_WireFrame_t *
   return 1;
 }
 
+// STREAM frames sent and not yet ACKed or marked for retransmit.
+// last_sent == 0 is the unsent mark. Packet number 0 is a real send.
+static uint32_t _stream_frames_in_flight(const YAWT_Q_Context_t *con) {
+  uint32_t n = 0;
+  ANB_SlabIter_t iter = {0};
+  size_t item_size;
+  uint8_t *item;
+  while ((item = ANB_slab_peek_item_iter(con->tx_buffer, &iter, &item_size)) != NULL) {
+    if (item_size != sizeof(YAWT_Q_WireFrame_t)) continue;
+    YAWT_Q_WireFrame_t *f = (YAWT_Q_WireFrame_t *)item;
+    if (f->type == YAWT_Q_FRAME_STREAM && f->last_sent != 0) n++;
+  }
+  return n;
+}
+
 static void _drain_tx(YAWT_Q_Context_t *con, double now) {
   if (con->guard_tx_draining) return;
   con->guard_tx_draining = true;
 
   if (ANB_slab_item_count(con->tx_buffer) == 0) goto out;
+
+  uint32_t stream_in_flight = _stream_frames_in_flight(con);
 
   for (int lvl = 0; lvl < 4; lvl++) {
     // Send all queued packets for this level
@@ -2417,6 +2504,13 @@ static void _drain_tx(YAWT_Q_Context_t *con, double now) {
           }
         }
 
+        // Our send cap, not the peer's credit. A STREAM frame past it stays
+        // queued. continue, not break: ACK and other frames in this packet still go.
+        // One slot per STREAM frame. A full chunk already fills one packet.
+        if (f->type == YAWT_Q_FRAME_STREAM &&
+            stream_in_flight >= con->cc.stream_cwnd)
+          continue;
+
         // RFC 9000 §4.1: gate each STREAM frame on its own end offset. A frame
         // that straddles the remaining window waits whole for the next
         // MAX_DATA / MAX_STREAM_DATA; skipped frames from a blocked stream have
@@ -2466,6 +2560,7 @@ static void _drain_tx(YAWT_Q_Context_t *con, double now) {
 
         f->last_sent = now;
         f->packet_num = pn;
+        if (f->type == YAWT_Q_FRAME_STREAM) stream_in_flight++;
         if (f->type == YAWT_Q_FRAME_STREAM && _stream_commit_sent(con, f, m)) {
           _fc_stream_tx_threshold_check(con, sud);
           _fc_conn_tx_threshold_check(con);
@@ -2794,6 +2889,8 @@ static void _maint_ping(YAWT_Q_Context_t *con, double idle_sec, double now) {
 
 // Mark timed-out sent frames for retransmit on a single connection.
 // Wait is 4 * SRTT * attempts, floored at retransmit_min and capped at 60s.
+// A STREAM timeout is a 0.0 window sample; other types do not move it.
+// Timed-out DATAGRAM frames are unreliable (RFC 9221 §5.2): drop, no resend.
 // retransmit_initial stands in when smoothed_rtt is 0. Retransmits do not
 // stop: a late ACK can still retire the frame. A peer that has gone silent
 // is reaped by the idle timeout, not by a retry count.
@@ -2805,7 +2902,7 @@ static void _maint_retransmit(YAWT_Q_Context_t *con, double now) {
   while ((item = ANB_slab_peek_item_iter(con->tx_buffer, &iter, &item_size)) != NULL) {
     if (item_size < sizeof(YAWT_Q_WireFrame_t)) continue;
     YAWT_Q_WireFrame_t *f = (YAWT_Q_WireFrame_t *)item;
-    if (f->last_sent == 0) continue; //only consider frames that have been sent at least once
+    if (f->last_sent == 0) continue; //only consider frames currently in flight
 
     // RFC 9001 §4.9.2: After handshake completion, endpoints discard Handshake keys.
     // Any unacknowledged Handshake-level frames can never be ACKed, so purge them
@@ -2828,8 +2925,16 @@ static void _maint_retransmit(YAWT_Q_Context_t *con, double now) {
     if (timeout > 60.0) timeout = 60.0;
 
     if (now - f->last_sent > timeout) {
+      if (f->type == YAWT_Q_FRAME_DATAGRAM) {
+        YAWT_LOG(YAWT_LOG_INFO, "Dropping timed-out DATAGRAM frame: level=%d, attempt=%u, timeout=%.3fs",
+                 f->level, f->retransmit_count + 1, timeout);
+        ANB_slab_pop_item(con->tx_buffer, &iter);
+        continue;
+      }
       YAWT_LOG(YAWT_LOG_INFO, "Retransmit: level=%d, type=0x%02x, attempt=%u, timeout=%.3fs",
                 f->level, f->type, f->retransmit_count + 1, timeout);
+      /* 0.0 for this send. The window halves once per round trip, not per frame. */
+      if (f->type == YAWT_Q_FRAME_STREAM) _cc_note(con, 0.0, now);
       f->last_sent = 0;
       f->retransmit_count++;
     }

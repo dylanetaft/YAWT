@@ -19,6 +19,19 @@ void test_con_view(const YAWT_Q_Context_t *con, TestConView *out) {
   out->state_flags = con->state;
   out->close_code = con->close_code;
   out->smoothed_rtt = con->smoothed_rtt;
+  out->delivery_ewma = con->cc.delivery_ewma;
+  out->stream_cwnd = con->cc.stream_cwnd;
+  if (con->tx_buffer) {
+    ANB_SlabIter_t iter = {0};
+    size_t item_size;
+    uint8_t *item;
+    while ((item = ANB_slab_peek_item_iter(con->tx_buffer, &iter, &item_size)) != NULL) {
+      if (item_size != sizeof(YAWT_Q_WireFrame_t)) continue;
+      YAWT_Q_WireFrame_t *f = (YAWT_Q_WireFrame_t *)item;
+      if (f->type == YAWT_Q_FRAME_STREAM && f->last_sent != 0)
+        out->stream_frames_in_flight++;
+    }
+  }
   out->last_rx = con->stats.last_rx;
   out->last_tx = con->stats.last_tx;
   out->closing_at = con->stats.closing_at;

@@ -112,8 +112,12 @@ typedef struct {
   uint64_t stream_id;
   uint64_t stream_end;
 
-  // Send tracking (maintained by con_maintain's retransmit pass)
-  uint64_t packet_num;              // PN this was sent in (0 if unsent)
+  // Send tracking (maintained by con_maintain's retransmit pass).
+  // packet_num is valid unless the frame was never sent:
+  // last_sent == 0 && retransmit_count == 0. A timed-out frame has
+  // last_sent == 0 with retransmit_count > 0 and keeps its packet_num.
+  // The Retry re-arm clears both fields together.
+  uint64_t packet_num;
   double last_sent;                 // ev_now() timestamp of last send (0 = needs (re)sending)
   uint32_t retransmit_count;        // retransmits so far; next wait is 4 * SRTT * (count + 1)
 

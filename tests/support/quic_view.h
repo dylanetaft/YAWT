@@ -23,6 +23,9 @@ typedef struct {
   uint32_t state_flags;
   uint64_t close_code;
   double smoothed_rtt;
+  double delivery_ewma;          /* 1 = no recent loss; copy of cc.delivery_ewma */
+  uint32_t stream_cwnd;          /* max unacked STREAM frames; copy of cc.stream_cwnd */
+  size_t stream_frames_in_flight; /* STREAM frames with last_sent != 0 */
   double last_rx;
   double last_tx;
   double closing_at;

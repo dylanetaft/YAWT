@@ -45,6 +45,26 @@ typedef struct {
 /**
  * @internal
  * @ingroup QUIC_Internal
+ * @brief How many STREAM frames we will leave unacknowledged.
+ * @note Not flow control. Flow control is what the peer will buffer
+ *       (YAWT_Q_FlowControl_t). This is our own send cap.
+ *       An ACK of a STREAM frame rolls delivery_ewma toward 1; a STREAM
+ *       retransmit timeout rolls it toward 0 (4/5 old, 1/5 new). The average is a
+ *       memory. It does not set the window. The window starts at 10,
+ *       grows by one once per round trip, and halves once per round trip.
+ *       No ECN, no ACK-gap loss, no pacing. smoothed_rtt stays outside
+ *       this struct: the retransmit timer and the stream-reap floor read it too.
+ */
+typedef struct {
+  double delivery_ewma; /* 1 = recent STREAM frames delivered, 0 = recent STREAM frames timed out */
+  uint32_t stream_cwnd; /* max STREAM frames with last_sent != 0 */
+  double last_grow;     /* now() seconds when the window last grew; 0 = never */
+  double last_cut;      /* now() seconds when the window last halved; 0 = never */
+} YAWT_Q_Congestion_t;
+
+/**
+ * @internal
+ * @ingroup QUIC_Internal
  * @brief A QUIC connection.
  * @note Owned by the QUIC layer (created in con_create, destroyed in con_free).
  *       Indexed in global CID hash table; found via con_find_by_cid.
@@ -80,6 +100,7 @@ struct YAWT_Q_Context_t {
    * space. 0 means no estimate yet: retransmit_initial stands in.
    * Ack delay is not removed. The retransmit wait is 4 * this * attempts. */
   double smoothed_rtt;
+  YAWT_Q_Congestion_t cc; /* stream send window; not the peer's flow-control credit */
   /* Largest PN acknowledged in each space. Starts at 0, so the first
    * packet (PN 0) is not a sample; a later higher PN is. A reorder does
    * not move it. */

@@ -57,13 +57,15 @@ The goal of YAWT is to provide flexible low and high level APIs for building QUI
 
 ## Partially Implemented Protocol Features
 
+### QUIC
+- Congestion control: a STREAM-frame send window. A retransmit timeout rolls a delivery average toward 0 and halves the window once per round trip; an ACK rolls it toward 1 and the window grows by one frame per round trip. No ECN, no ACK-gap loss detection, no pacing. DATAGRAM frames are ungated by this window and are dropped, not retransmitted, on timeout.
+
 ### HTTP/3
 - RFC 9297 - Datagrams in capsules (untested)
 
 ## Unimplemented Protocol Features
 
 ### QUIC
-- Congestion control (currently sends without a congestion window)
 - TX Packet coalescing
 - ACKs currently sent per PN, no ranges
 - ECN
