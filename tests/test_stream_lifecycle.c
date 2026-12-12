@@ -27,6 +27,10 @@ typedef struct {
   uint64_t client_closed_ids[16];
   int reset_seen;
   uint64_t reset_id;
+  uint64_t cli_delivered;        /* client EVT_STREAM bytes */
+  uint64_t cli_fin_events;       /* client EVT_STREAM events with fin set */
+  uint64_t cli_zero_fin_events;  /* of those, the zero-length ones */
+  uint64_t cli_delivered_at_fin; /* cli_delivered snapshot at the last fin */
 } Pair_t;
 
 static TestCert g_cert;
@@ -65,6 +69,18 @@ static void _observe(TestUdpPair *udp, YAWT_Q_Context_t *con, bool is_client,
   if (!p) return;
 
   switch (evt) {
+    case YAWT_Q_EVT_STREAM: {
+      const YAWT_Q_Frame_Stream_t *f = param.P_EVT_STREAM.frame;
+      if (!is_client || !f) break;
+      p->cli_delivered += f->data_len;
+      if (f->fin) {
+        p->cli_fin_events++;
+        p->cli_delivered_at_fin = p->cli_delivered;
+        if (f->data_len == 0) p->cli_zero_fin_events++;
+      }
+      break;
+    }
+
     case YAWT_Q_EVT_STREAM_CLOSE: {
       uint64_t id = param.P_EVT_STREAM_CLOSE.stream_id;
       if (is_client && p->client_close_events < 16) {
@@ -742,6 +758,181 @@ static void _run_send_only_rx_limit_case(void) {
   _case_end();
 }
 
+/* ------------------------------------------------------------------ */
+/* Cases 9-11: a separate empty FIN frame (RFC 9000 §19.8: zero-length */
+/* STREAM at the final offset) is a terminal transition, not duplicate */
+/* data. It must set FIN_RECEIVED and deliver a zero-length fin event  */
+/* exactly once, after all preceding bytes.                             */
+/* ------------------------------------------------------------------ */
+
+static void _finish_client_half_expect_closed(uint64_t sid) {
+  YAWT_Q_Context_t *cli = g_pair.udp->con;
+  YAWT_Err_t err = YAWT_q_con_send_stream(cli, sid, NULL, 0, 1);
+  _expect(err == YAWT_Q_OK, "client FIN on stream %lu failed: %s",
+          (unsigned long long)sid, YAWT_err_str(err));
+  _pump(5.0, _pred_stream_closed);
+  _expect(_pred_stream_closed(), "stream %lu never closed", (unsigned long long)sid);
+  _expect(_client_closed(sid), "client EVT_STREAM_CLOSE did not fire for stream %lu",
+          (unsigned long long)sid);
+}
+
+static void _run_empty_fin_after_data_case(void) {
+  _start("separate empty FIN after data completes the stream");
+  if (!_pred_all_connected()) { _case_end(); return; }
+
+  YAWT_Q_Context_t *srv = g_pair.udp->srv_con;
+  YAWT_Q_Context_t *cli = g_pair.udp->con;
+  uint64_t sid = YAWT_q_con_next_stream_id(srv, true);
+  g_want_stream = sid;
+
+  uint8_t payload[100];
+  memset(payload, 0x5a, sizeof(payload));
+  YAWT_Q_IoVec_t iov = { .buf = payload, .len = sizeof(payload) };
+  YAWT_Err_t err = YAWT_q_con_send_stream(srv, sid, &iov, 1, 0);
+  _expect(err == YAWT_Q_OK, "server send_stream(fin=0) failed: %s", YAWT_err_str(err));
+
+  _pump(5.0, _pred_client_next_100);
+  _expect(_pred_client_next_100(), "client did not deliver the first 100 bytes");
+  _expect(g_pair.cli_fin_events == 0, "fin fired before the FIN frame was sent");
+
+  err = YAWT_q_con_send_stream(srv, sid, NULL, 0, 1);
+  _expect(err == YAWT_Q_OK, "server empty-FIN send_stream failed: %s", YAWT_err_str(err));
+
+  _pump(5.0, _pred_stream_fin);
+  _expect(_pred_stream_fin(),
+          "client never entered FIN_RECEIVED on the empty FIN");
+  _expect(g_pair.cli_fin_events == 1,
+          "client saw %llu fin events, expected exactly 1",
+          (unsigned long long)g_pair.cli_fin_events);
+  _expect(g_pair.cli_zero_fin_events == 1,
+          "client saw %llu zero-length fin events, expected 1",
+          (unsigned long long)g_pair.cli_zero_fin_events);
+  _expect(g_pair.cli_delivered == 100,
+          "client delivered %llu bytes, expected 100",
+          (unsigned long long)g_pair.cli_delivered);
+  _expect(g_pair.cli_delivered_at_fin == 100,
+          "fin event fired after %llu delivered bytes, expected all 100 first",
+          (unsigned long long)g_pair.cli_delivered_at_fin);
+
+  TestStreamView m;
+  bool has_m = _stream_view(cli, sid, &m);
+  _expect(has_m, "client did not create stream %lu", (unsigned long long)sid);
+  if (has_m) {
+    _expect(m.rx_next_offset == 100 && m.rx_final_size == 100,
+            "stream %lu next=%lu final=%lu, expected 100/100",
+            (unsigned long long)sid, (unsigned long long)m.rx_next_offset,
+            (unsigned long long)m.rx_final_size);
+  }
+
+  _finish_client_half_expect_closed(sid);
+  _case_end();
+}
+
+static void _run_empty_fin_empty_stream_case(void) {
+  _start("empty FIN on an empty stream completes it");
+  if (!_pred_all_connected()) { _case_end(); return; }
+
+  YAWT_Q_Context_t *srv = g_pair.udp->srv_con;
+  YAWT_Q_Context_t *cli = g_pair.udp->con;
+  uint64_t sid = YAWT_q_con_next_stream_id(srv, true);
+  g_want_stream = sid;
+
+  YAWT_Err_t err = YAWT_q_con_send_stream(srv, sid, NULL, 0, 1);
+  _expect(err == YAWT_Q_OK, "server empty-FIN send_stream failed: %s", YAWT_err_str(err));
+
+  _pump(5.0, _pred_stream_fin);
+  _expect(_pred_stream_fin(),
+          "client never entered FIN_RECEIVED on the empty stream");
+  _expect(g_pair.cli_fin_events == 1 && g_pair.cli_zero_fin_events == 1,
+          "fin events=%llu zero-fin events=%llu, expected 1/1",
+          (unsigned long long)g_pair.cli_fin_events,
+          (unsigned long long)g_pair.cli_zero_fin_events);
+  _expect(g_pair.cli_delivered == 0,
+          "client delivered %llu bytes on an empty stream",
+          (unsigned long long)g_pair.cli_delivered);
+
+  TestStreamView m;
+  bool has_m = _stream_view(cli, sid, &m);
+  _expect(has_m, "client did not create stream %lu", (unsigned long long)sid);
+  if (has_m) {
+    _expect(m.rx_next_offset == 0 && m.rx_final_size == 0,
+            "stream %lu next=%lu final=%lu, expected 0/0",
+            (unsigned long long)sid, (unsigned long long)m.rx_next_offset,
+            (unsigned long long)m.rx_final_size);
+  }
+
+  _finish_client_half_expect_closed(sid);
+  _case_end();
+}
+
+static int _pred_client_highest_want(void) {
+  TestStreamView m;
+  return _stream_view(g_pair.udp->con, g_want_stream, &m) &&
+         m.rx_highest_offset == g_reset_bytes;
+}
+
+static void _run_empty_fin_buffered_case(void) {
+  _start("empty FIN buffered behind a gap drains after the retransmit");
+  if (!_pred_all_connected()) { _case_end(); return; }
+
+  YAWT_Q_Context_t *srv = g_pair.udp->srv_con;
+  YAWT_Q_Context_t *cli = g_pair.udp->con;
+  uint64_t sid = YAWT_q_con_next_stream_id(srv, true);
+  g_want_stream = sid;
+  g_reset_bytes = 1500;
+
+  /* Hold the retransmit timer off while the gap is observed: pinned SRTT
+   * makes the first packet's timeout ~4s, far beyond this phase. */
+  test_set_smoothed_rtt(srv, 1.0);
+  g_pair.udp->drop_large_tx = 1;
+
+  uint8_t payload[1500];
+  memset(payload, 0x77, sizeof(payload));
+  YAWT_Q_IoVec_t iov = { .buf = payload, .len = sizeof(payload) };
+  YAWT_Err_t err = YAWT_q_con_send_stream(srv, sid, &iov, 1, 0);
+  _expect(err == YAWT_Q_OK, "server send_stream(fin=0) failed: %s", YAWT_err_str(err));
+
+  _pump(5.0, _pred_client_highest_want);
+  _expect(_pred_client_highest_want(),
+          "tail never arrived behind the dropped first packet");
+
+  err = YAWT_q_con_send_stream(srv, sid, NULL, 0, 1);
+  _expect(err == YAWT_Q_OK, "server empty-FIN send_stream failed: %s", YAWT_err_str(err));
+
+  /* Let the empty FIN arrive and buffer behind the gap. Still far inside
+   * the pinned ~4s retransmit timeout, so nothing is delivered yet. */
+  _pump(0.5, NULL);
+  TestStreamView m;
+  bool has_m = _stream_view(cli, sid, &m);
+  _expect(has_m, "client did not create stream %lu", (unsigned long long)sid);
+  if (has_m) {
+    _expect(m.rx_next_offset == 0 && m.rx_final_size == 1500,
+            "before the gap fills: next=%lu final=%lu, expected 0/1500 buffered",
+            (unsigned long long)m.rx_next_offset,
+            (unsigned long long)m.rx_final_size);
+  }
+  _expect(g_pair.cli_fin_events == 0,
+          "fin event fired across the gap");
+
+  /* Release the retransmit timer; the resent first packet fills the gap and
+   * the drain must deliver the tail, then the buffered empty FIN. */
+  test_set_smoothed_rtt(srv, 0.001);
+  _pump(5.0, _pred_stream_fin);
+  _expect(_pred_stream_fin(),
+          "client never entered FIN_RECEIVED after the gap filled");
+  _expect(g_pair.cli_fin_events == 1 && g_pair.cli_zero_fin_events == 1,
+          "fin events=%llu zero-fin events=%llu, expected 1/1",
+          (unsigned long long)g_pair.cli_fin_events,
+          (unsigned long long)g_pair.cli_zero_fin_events);
+  _expect(g_pair.cli_delivered == 1500 && g_pair.cli_delivered_at_fin == 1500,
+          "delivered=%llu at_fin=%llu, expected 1500/1500",
+          (unsigned long long)g_pair.cli_delivered,
+          (unsigned long long)g_pair.cli_delivered_at_fin);
+
+  _finish_client_half_expect_closed(sid);
+  _case_end();
+}
+
 int main(void) {
   YAWT_Q_SecurityPolicy_t pol = *YAWT_q_security_get();
   _expect(pol.stream_close_grace_ms == 10000,
@@ -763,6 +954,9 @@ int main(void) {
   _run_lazy_reset_case();
   _run_stop_sending_fc_case();
   _run_send_only_rx_limit_case();
+  _run_empty_fin_after_data_case();
+  _run_empty_fin_empty_stream_case();
+  _run_empty_fin_buffered_case();
 
   test_udp_free(&g_udp);
   gnutls_global_deinit();

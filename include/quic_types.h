@@ -632,7 +632,9 @@ typedef enum {
    * @brief Stream data received from peer.
    * Delivered in-order with gap-free offsets. Out-of-order data is buffered
    * internally and delivered when gaps are filled. Check frame->fin to detect
-   * stream closure.
+   * stream closure. A stream ended by a separate empty FIN frame (no data,
+   * fin set, RFC 9000 §19.8) is delivered as a zero-length frame with fin
+   * set, after all preceding data, exactly once.
    */
   YAWT_Q_EVT_STREAM,
 

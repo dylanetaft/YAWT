@@ -1,6 +1,6 @@
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-foreach(target h3_server h3_client wt_server wt_client)
+foreach(target h3_server h3_client wt_server wt_client quic_cat)
     add_executable(${target} ${target}.c)
 
     target_compile_definitions(${target} PRIVATE

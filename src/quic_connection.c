@@ -1056,10 +1056,11 @@ static YAWT_Err_t _drain_stream_rx(YAWT_Q_Context_t *con, YAWT_Q_StreamUserData_
     // Real gap: chunk starts beyond the cursor — leave buffered, scan forward.
     if (f->offset > SUD_META(sud)->rx_next_offset) continue;
 
-    // Pure duplicate: entirely already delivered — discard so it can't linger.
-    // No iterator reset: rx_next_offset is unchanged, so nothing behind the
-    // cursor becomes deliverable; the forward scan continues past the popped slot.
-    if (end <= SUD_META(sud)->rx_next_offset) {
+    // Remove duplicates, except for fin with 0 len
+    // This will be processed normally
+    if (end <= SUD_META(sud)->rx_next_offset &&
+        !(f->fin && f->data_len == 0 &&
+          f->offset == SUD_META(sud)->rx_next_offset)) {
       ANB_slab_pop_item(con->stream_rx, &iter);
       continue;
     }
@@ -1402,8 +1403,11 @@ static YAWT_Err_t _handle_frames(YAWT_Q_Context_t *con,
           break;
         }
 
-        // Skip fully duplicate data
-        if (end <= SUD_META(sud)->rx_next_offset) break;
+        // Idempotencey: Skip duplicate frames, except FIN with len 0
+        if (end <= SUD_META(sud)->rx_next_offset &&
+            !(frame.stream.fin && frame.stream.data_len == 0 &&
+              frame.stream.offset == SUD_META(sud)->rx_next_offset))
+          break;
 
         // RFC 9000 §2.2: an overlapping retransmit may re-frame data so the frame
         // straddles the delivery cursor (offset < rx_next_offset < end). Trim the

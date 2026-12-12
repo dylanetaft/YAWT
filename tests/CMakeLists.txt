@@ -89,4 +89,10 @@ if(BUILD_EXAMPLES)
   add_test(NAME wt_integration
     COMMAND ${PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/integration/test_wt.py
   )
+  # quic_cat as separate client/server processes: fast + slow-RX (delay in
+  # the receiver's EVT_STREAM handler) throughput, plus stdin/stdout piping.
+  add_test(NAME quic_cat_integration
+    COMMAND ${PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/integration/test_quic_cat.py
+  )
+  set_tests_properties(quic_cat_integration PROPERTIES TIMEOUT 120)
 endif()
