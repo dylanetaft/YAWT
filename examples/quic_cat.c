@@ -245,6 +245,43 @@ static const char *_status(void) {
   return _is_complete() ? "ok" : "incomplete";
 }
 
+/* Cumulative connection counters shown beside KB/s. The stats pointer is
+ * owned by the connection; do not retain it past this snapshot. */
+typedef struct {
+  uint64_t max_data_tx;
+  uint64_t max_data_rx;
+  uint64_t max_stream_data_tx;
+  uint64_t max_stream_data_rx;
+  uint64_t rx_ooo_stream_frames;
+  uint64_t tx_retransmit_frames;
+} ConCounters_t;
+
+static ConCounters_t _con_counters(void) {
+  ConCounters_t c = {0};
+  const YAWT_Q_ConnectionStats_t *stats = YAWT_q_con_get_stats(g_con);
+  if (!stats) return c; /* not connected yet, or connection already gone */
+  c.max_data_tx = stats->max_data_tx;
+  c.max_data_rx = stats->max_data_rx;
+  c.max_stream_data_tx = stats->max_stream_data_tx;
+  c.max_stream_data_rx = stats->max_stream_data_rx;
+  c.rx_ooo_stream_frames = stats->rx_ooo_stream_frames;
+  c.tx_retransmit_frames = stats->tx_retransmit_frames;
+  return c;
+}
+
+static void _print_counters(FILE *out, const ConCounters_t *c) {
+  fprintf(out,
+      " max_data_tx=%llu max_data_rx=%llu max_stream_data_tx=%llu"
+      " max_stream_data_rx=%llu rx_ooo_stream_frames=%llu"
+      " tx_retransmit_frames=%llu",
+      (unsigned long long)c->max_data_tx,
+      (unsigned long long)c->max_data_rx,
+      (unsigned long long)c->max_stream_data_tx,
+      (unsigned long long)c->max_stream_data_rx,
+      (unsigned long long)c->rx_ooo_stream_frames,
+      (unsigned long long)c->tx_retransmit_frames);
+}
+
 static void _print_final(const char *status, double now) {
   if (g_final_printed) return;
   g_final_printed = true;
@@ -258,16 +295,21 @@ static void _print_final(const char *status, double now) {
   double rx_kb_s = rx_elapsed > 0.0 ? ((double)g_rx_bytes / 1024.0) / rx_elapsed : 0.0;
   double tx_kb_s = tx_elapsed > 0.0 ? ((double)g_tx_bytes / 1024.0) / tx_elapsed : 0.0;
 
+  ConCounters_t counters = _con_counters();
   fprintf(stderr,
       "quic_cat: FINAL dir=rx status=%s bytes=%llu elapsed_s=%.3f kb_s=%.3f "
-      "wire_bytes=%llu wire_pkts=%llu\n",
+      "wire_bytes=%llu wire_pkts=%llu",
       status, (unsigned long long)g_rx_bytes, rx_elapsed, rx_kb_s,
       (unsigned long long)g_wire_bytes, (unsigned long long)g_wire_pkts);
+  _print_counters(stderr, &counters);
+  fputc('\n', stderr);
   fprintf(stderr,
       "quic_cat: FINAL dir=tx status=%s bytes=%llu elapsed_s=%.3f kb_s=%.3f "
-      "wire_bytes=%llu wire_pkts=%llu\n",
+      "wire_bytes=%llu wire_pkts=%llu",
       status, (unsigned long long)g_tx_bytes, tx_elapsed, tx_kb_s,
       (unsigned long long)g_wire_bytes, (unsigned long long)g_wire_pkts);
+  _print_counters(stderr, &counters);
+  fputc('\n', stderr);
   fflush(stderr);
 }
 
@@ -577,10 +619,13 @@ static void _report_cb(EV_P_ ev_timer *w, int revents) {
     rx_kb_s = ((double)(g_rx_bytes - g_last_report_rx) / 1024.0) / dt;
     tx_kb_s = ((double)(g_tx_bytes - g_last_report_tx) / 1024.0) / dt;
   }
+  ConCounters_t counters = _con_counters();
   fprintf(stderr,
-      "quic_cat: tick rx_bytes=%llu rx_kb_s=%.2f tx_bytes=%llu tx_kb_s=%.2f\n",
+      "quic_cat: tick rx_bytes=%llu rx_kb_s=%.2f tx_bytes=%llu tx_kb_s=%.2f",
       (unsigned long long)g_rx_bytes, rx_kb_s,
       (unsigned long long)g_tx_bytes, tx_kb_s);
+  _print_counters(stderr, &counters);
+  fputc('\n', stderr);
   fflush(stderr);
   g_last_report_at = now;
   g_last_report_rx = g_rx_bytes;

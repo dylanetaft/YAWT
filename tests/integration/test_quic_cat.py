@@ -33,6 +33,12 @@ FINAL_RE = re.compile(
     r"elapsed_s=([0-9.]+) kb_s=([0-9.]+)"
 )
 
+COUNTERS_RE = re.compile(
+    r"max_data_tx=(\d+) max_data_rx=(\d+) "
+    r"max_stream_data_tx=(\d+) max_stream_data_rx=(\d+) "
+    r"rx_ooo_stream_frames=(\d+) tx_retransmit_frames=(\d+)"
+)
+
 
 def find_free_port():
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
@@ -56,14 +62,25 @@ def generate_certs(tmpdir):
 
 
 def parse_final(text, phase):
-    """Return {(dir): {status, bytes, elapsed_s, kb_s}} from FINAL lines."""
+    """Return {(dir): {status, bytes, elapsed_s, kb_s, counters}} from FINAL lines."""
     out = {}
     for m in FINAL_RE.finditer(text):
+        tail = text[m.end():].split("\n", 1)[0]
+        counters = COUNTERS_RE.search(tail)
+        if not counters:
+            raise AssertionError(
+                f"{phase}: FINAL line missing connection counters: {tail}")
         out[m.group(1)] = {
             "status": m.group(2),
             "bytes": int(m.group(3)),
             "elapsed_s": float(m.group(4)),
             "kb_s": float(m.group(5)),
+            "max_data_tx": int(counters.group(1)),
+            "max_data_rx": int(counters.group(2)),
+            "max_stream_data_tx": int(counters.group(3)),
+            "max_stream_data_rx": int(counters.group(4)),
+            "rx_ooo_stream_frames": int(counters.group(5)),
+            "tx_retransmit_frames": int(counters.group(6)),
         }
     if "rx" not in out or "tx" not in out:
         raise AssertionError(f"{phase}: missing FINAL line(s) in:\n{text[-3000:]}")
