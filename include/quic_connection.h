@@ -86,9 +86,10 @@ typedef struct {
 } YAWT_Q_MaintenanceConfig_t;
 
 // ---------------------------------------------------------------------------
-// Connection lifecycle. The two engine entry points are con_rx (ingress) and
-// con_maintain (timers/flush); both run synchronously on the libev thread and
-// may invoke the event handler (see YAWT_Q_EventHandler_t in quic.h).
+// Connection lifecycle. Engine entry points are con_rx (ingress),
+// con_flush_tx (send what is queued), and con_maintain (timers). All run
+// synchronously on the libev thread and may invoke the event handler
+// (see YAWT_Q_EventHandler_t in quic.h).
 // ---------------------------------------------------------------------------
 
 /**
@@ -163,8 +164,10 @@ YAWT_Err_t YAWT_q_con_rx(const YAWT_Q_Endpoint_t *ep, uint8_t *data, size_t len,
  * @param iov_count Number of elements in iov.
  * @param fin If true, marks the stream finished after the last chunk.
  * @return YAWT_ERR_OK on success, or an error code.
- * @note Ownership: copies all iov[] data (caller keeps its buffers). Data is
- *       queued and sent as peer flow-control credit permits; fc_tx_bytes is
+ * @note Ownership: copies all iov[] data (caller keeps its buffers). This call
+ *       only queues. Frames go out from con_rx() after the packet that invoked
+ *       the handler, from YAWT_q_con_flush_tx(), or on the next maintain.
+ *       They are sent as peer flow-control credit permits; fc_tx_bytes is
  *       updated when frames are placed in a packet, not at enqueue.
  *       Metadata is allocated lazily on first use, only for this ID; flow
  *       control is initialized then. A hardcoded high ID opens every lower ID
@@ -352,14 +355,33 @@ const YAWT_Q_MaintenanceConfig_t *YAWT_q_con_get_maint_config(void);
 
 /**
  * @ingroup QUIC_Drive
+ * @brief Send this connection's queued frames now.
+ * @param con The QUIC connection. NULL is a no-op.
+ * @param now Current time, the same clock as YAWT_q_con_rx() and
+ *            YAWT_q_con_maintain() (e.g. ev_now()). Stamps last_sent.
+ * @note Packs whatever is already in the tx buffer (STREAM, RESET_STREAM,
+ *       STOP_SENDING, DATAGRAM, MAX_DATA, CONNECTION_CLOSE, ACKs) and emits
+ *       EVT_TX. Does not retransmit, ping, idle-timeout, or walk other
+ *       connections; keep calling YAWT_q_con_maintain() on its timer.
+ *       No-op if @p con is NULL, if the peer is draining (RFC 9000 §10.2.2),
+ *       or if a drain is already active (an EVT_TX handler). Unnecessary from
+ *       a handler running under con_rx(): that path drains after the handler
+ *       returns, and an early flush sends before this packet's ACK is queued.
+ */
+void YAWT_q_con_flush_tx(YAWT_Q_Context_t *con, double now);
+
+/**
+ * @ingroup QUIC_Drive
  * @brief Maintenance function for quic
  * @details Userspace is responsible for calling this periodically
  * on a frequency defined by YAWT_q_con_get_maint_config()->min_maint_interval
  * see examples for usage
  * @param now Current time (e.g., from ev_now()).
- * @note Retransmits lost frames, enforces idle timeouts, sends keepalive PINGs,
- *       and flushes queued packets (emits EVT_TX). May free connections whose
- *       close/idle has expired, each emitting EVT_CLOSE during teardown.
+ * @note Retransmits lost frames, enforces idle timeouts, and sends keepalive
+ *       PINGs. Also flushes anything still queued, but a send made outside
+ *       con_rx() should call YAWT_q_con_flush_tx() instead of waiting for this
+ *       timer. May free connections whose close/idle has expired, each emitting
+ *       EVT_CLOSE during teardown.
  */
 void YAWT_q_con_maintain(double now);
 

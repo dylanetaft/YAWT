@@ -3149,6 +3149,14 @@ static void _maint_retire_streams(YAWT_Q_Context_t *con, double now) {
   if (credit_moved) _preemptive_fc_conn_rx_limit_check(con);
 }
 
+void YAWT_q_con_flush_tx(YAWT_Q_Context_t *con, double now) {
+  if (!con) return;
+  // RFC 9000 §10.2.2: a draining connection sends nothing. Self-close still
+  // flushes, so CONNECTION_CLOSE does not wait for maintain.
+  if (con->state & YAWT_Q_STATE_PEER_CLOSE_DRAINING) return;
+  _drain_tx(con, now);
+}
+
 // Reentrancy guard: handlers invoked from maintain can call back into the
 // public API. A nested maintain would walk _hash_cid while the outer walk is
 // live, and _maint_kill can free the connection the outer loop holds as

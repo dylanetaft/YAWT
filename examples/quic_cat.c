@@ -427,7 +427,7 @@ static void _maybe_finish(double now) {
   _print_final(_status(), now);
   if (strcmp(_status(), "ok") == 0) g_exit_code = 0;
   YAWT_q_con_close(g_con, 0);
-  YAWT_q_con_maintain(now); /* flush CONNECTION_CLOSE (and any final ACK) */
+  YAWT_q_con_flush_tx(g_con, now); /* CONNECTION_CLOSE (and any final ACK) */
   ev_break(g_loop, EVBREAK_ALL);
 }
 
@@ -554,15 +554,16 @@ static void _pump_stdin(void) {
       _stdin_watcher_stop();
       return;
     }
-    /* Flush now: with nothing previously in flight, no ACK will arrive to
-     * trigger a drain for this chunk; otherwise it waits for maintain. */
-    YAWT_q_con_maintain(ev_now(g_loop));
+    /* Nothing is in flight, so no ACK will drain this chunk. con_rx has
+     * already returned; don't wait for the maintain timer. */
+    YAWT_q_con_flush_tx(g_con, ev_now(g_loop));
     _stdin_watcher_stop(); /* resume after ACKs */
     return;
   }
   if (n == 0) {
     _stdin_watcher_stop();
     _finish_tx();
+    YAWT_q_con_flush_tx(g_con, ev_now(g_loop));
     return;
   }
   if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) return;
@@ -583,7 +584,7 @@ static void _resume_source(void) {
   } else if (g_source_mode == SRC_GENERATED) {
     if (_tx_room()) {
       _send_generated();
-      YAWT_q_con_maintain(ev_now(g_loop)); /* flush (see _pump_stdin) */
+      YAWT_q_con_flush_tx(g_con, ev_now(g_loop)); /* see _pump_stdin */
     }
   }
 }

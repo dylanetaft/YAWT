@@ -34,9 +34,12 @@
  * @ingroup QUIC
  * @brief Functions the user must call from their event loop to drive the QUIC stack.
  * @details The QUIC library is not self-running. The user owns the event loop
- *          and must call these two functions each iteration:
+ *          and must call:
  *          - YAWT_q_con_rx() on incoming UDP data
  *          - YAWT_q_con_maintain() on a timer (see YAWT_q_con_get_maint_config())
+ *          YAWT_q_con_flush_tx() sends one connection's queued frames without
+ *          waiting for that timer. con_rx() already flushes before it returns,
+ *          so flush is for sends made outside con_rx().
  */
 
 /**
@@ -61,8 +64,8 @@ typedef struct YAWT_Q_Context_t YAWT_Q_Context_t;
  * @brief Process-wide event handler.
  * @note Lifetime: a single global, installed via YAWT_q_con_set_event_handler().
  *       Threading: the QUIC layer is single-threaded (one libev loop). The handler
- *       is invoked synchronously from YAWT_q_con_rx() and YAWT_q_con_maintain().
- *       Nothing here is thread-safe.
+ *       is invoked synchronously from YAWT_q_con_rx(), YAWT_q_con_flush_tx(),
+ *       and YAWT_q_con_maintain(). Nothing here is thread-safe.
  */
 typedef void (*YAWT_Q_EventHandler_t)(YAWT_Q_Context_t *con,
                                        YAWT_Q_EventType_t event,
@@ -97,8 +100,9 @@ typedef struct {
  * @ingroup QUIC_Wire
  * @brief Generic frame struct for tx_buffer — wire-ready, self-contained.
  * @note Lifetime: produced by the YAWT_q_enqueue_frame_* encoders, which push a
- *       copy into con->tx_buffer (a slab). con_maintain() coalesces these into
- *       packets, sends them (EVT_TX), and retransmits/expires them. Owned by the
+ *       copy into con->tx_buffer (a slab). con_rx(), flush_tx(), and
+ *       con_maintain() pack these into packets and send them (EVT_TX);
+ *       con_maintain() retransmits and expires them. Owned by the
  *       slab for its lifetime; the enqueuing caller keeps no reference.
  *       Ownership: `wire_data` is a complete, self-contained copy of the encoded
  *       frame — no pointers into caller memory survive here.
