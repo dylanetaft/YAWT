@@ -346,6 +346,21 @@ static uint64_t _fc_threshold(uint64_t limit, uint64_t pct) {
   return (limit / 100) * pct + ((limit % 100) * pct) / 100;
 }
 
+// Receiver credit low-water mark. Renew when remaining credit falls to the
+// configured threshold (25% left at the default 75%), but never hold out for
+// more than half the credit cap. The cap term matters once the advertised limit
+// is cap-bound (limit == delivered + cap): past delivered > 3*cap the
+// percentage threshold is permanently behind the delivery cursor, so a
+// percentage-only test re-advertises on every delivered frame. Half the cap
+// spaces renewals by cap/2 bytes instead, keeping MAX_DATA / MAX_STREAM_DATA
+// traffic proportional to bytes transferred rather than packets received.
+static uint64_t _fc_credit_low_water(uint64_t limit, uint64_t cap, uint64_t pct) {
+  uint64_t consumed = _fc_threshold(limit, pct);
+  uint64_t remaining = limit > consumed ? limit - consumed : 0;
+  uint64_t half_cap = cap / 2;
+  return remaining < half_cap ? remaining : half_cap;
+}
+
 // Courtesy warn + grow, measured from delivered bytes. A gap (lost packet)
 // does not move rx_next_offset, so it does not cross the threshold and does
 // not grow the window. The event fires only when the limit actually went up;
@@ -354,8 +369,10 @@ static void _preemptive_fc_stream_rx_limit_check(YAWT_Q_Context_t *con, YAWT_Q_S
   YAWT_Q_Stream_t *m = SUD_META(sud);
   uint64_t pct = YAWT_q_security_get()->fc_threshold_percent;
   if (m->fc.rx_max_data == 0 || pct == 0 || pct > 100) return;
-  uint64_t threshold = _fc_threshold(m->fc.rx_max_data, pct);
-  if (m->rx_next_offset < threshold) return;
+  uint64_t low_water = _fc_credit_low_water(m->fc.rx_max_data, _stream_fc_rx_cap(), pct);
+  uint64_t remaining = m->rx_next_offset < m->fc.rx_max_data
+                     ? m->fc.rx_max_data - m->rx_next_offset : 0;
+  if (remaining > low_water) return;
 
   uint64_t old_limit = m->fc.rx_max_data;
   uint64_t delivered = m->rx_next_offset;
@@ -377,8 +394,11 @@ static void _preemptive_fc_conn_rx_limit_check(YAWT_Q_Context_t *con) {
   uint64_t pct = YAWT_q_security_get()->fc_threshold_percent;
   if (con->local_fc.max_data == 0 || pct == 0 || pct > 100) return;
   uint64_t delivered = _conn_fc_rx_delivered(con);
-  uint64_t threshold = _fc_threshold(con->local_fc.max_data, pct);
-  if (delivered < threshold) return;
+  uint64_t low_water = _fc_credit_low_water(con->local_fc.max_data,
+                                            _conn_fc_rx_cap(), pct);
+  uint64_t remaining = delivered < con->local_fc.max_data
+                     ? con->local_fc.max_data - delivered : 0;
+  if (remaining > low_water) return;
 
   uint64_t old_limit = con->local_fc.max_data;
   if (!_fc_auto_adjust_conn_rx(con, old_limit)) return;

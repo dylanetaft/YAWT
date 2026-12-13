@@ -2,6 +2,13 @@ cmake_minimum_required(VERSION 3.14)
 project(yawt_superbuild)
 include(ExternalProject)
 
+# An unset build type means no -O flags, which is not representative for
+# throughput or profiling. Default to optimized-with-symbols; an explicit
+# -DCMAKE_BUILD_TYPE on the command line still wins.
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
+endif()
+
 # Allow users to override the install prefix (e.g. for system install or staging)
 set(USER_INSTALL_PREFIX "${CMAKE_BINARY_DIR}/install"
     CACHE PATH "Installation prefix for all dependencies and yawt itself")

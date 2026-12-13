@@ -32,6 +32,10 @@
 #define OVERWINDOW (2 * CHUNK)   /* 2568: first two frames end exactly at the window */
 
 #define MAX_PAIRS 2
+#define PAYLOAD_MAX (1u << 20)  /* big enough for the renewal-spacing transfer */
+
+#define FC_CAP      (16ULL * 1024)   /* stream credit cap for the renewal-spacing case */
+#define FC_TRANSFER (512ULL * 1024)  /* 32x the cap: past 3*cap, where the old policy renewed per frame */
 
 typedef struct {
   int closing;
@@ -89,7 +93,7 @@ static TestUdp g_udp;
 static Pair_t g_pairs[MAX_PAIRS];
 static int g_npairs;
 
-static uint8_t g_payload[4096];
+static uint8_t g_payload[PAYLOAD_MAX];
 static int g_failures;
 static int g_cases;
 static const char *g_case = "?";
@@ -585,6 +589,69 @@ static void _run_loss_case(void) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Renewal spacing: past 3*cap the old policy raised the window on      */
+/* every delivered frame instead of every cap/2 bytes.                  */
+/* ------------------------------------------------------------------ */
+
+static void _run_fc_renewal_spacing_case(void) {
+  const char *label = "receive window renewals stay bounded past the cap";
+  int failures_before = g_failures;
+  _case_begin(label);
+
+  YAWT_Q_SecurityPolicy_t saved = *YAWT_q_security_get();
+  YAWT_Q_SecurityPolicy_t pol = saved;
+  pol.max_stream_fc_rx_credit_bytes = FC_CAP;
+  YAWT_q_security_set(&pol);
+
+  TestUdpServer *srv = _srv_add();
+  if (!srv) { YAWT_q_security_set(&saved); _case_end(); return; }
+
+  /* The client asks for BIG but con_create clamps the advertised stream limit
+   * to FC_CAP. The transfer is 32x that cap, so the old percentage-of-limit
+   * test was permanently true and renewed once per 1284-byte frame. */
+  Pair_t *p = _pair_add(srv, BIG, BIG, FC_TRANSFER, 1);
+  if (!p || !p->udp->con) { YAWT_q_security_set(&saved); _case_end(); return; }
+
+  double t0 = test_now();
+  _pump(t0 + 5.0, _pred_all_connected);
+  if (!_pred_all_connected()) {
+    _report("handshake did not complete");
+    YAWT_q_security_set(&saved);
+    _case_end();
+    return;
+  }
+
+  _server_send(p);
+  _pump(t0 + 10.0, _pred_decided);
+
+  Outcome_t snap;
+  _snapshot(p, &snap);
+
+  _expect(!snap.closing, "receiver closed with code 0x%llx",
+          (unsigned long long)snap.close_code);
+  _expect(snap.delivered == FC_TRANSFER, "delivered %llu of %llu bytes",
+          (unsigned long long)snap.delivered, (unsigned long long)FC_TRANSFER);
+  _expect(snap.fc_events >= 2,
+          "receiver renewed its window %d time(s) for a %llu byte transfer",
+          snap.fc_events, (unsigned long long)FC_TRANSFER);
+
+  /* Correct spacing is cap/2 once cap-bound, so this transfer needs about
+   * 2 * FC_TRANSFER / FC_CAP = 64 renewals. Renewing per frame (the bug) needs
+   * roughly FC_TRANSFER / CHUNK = 400. 128 leaves 2x headroom over the correct
+   * schedule and still fails the per-frame behavior. */
+  _expect(snap.fc_events <= 128,
+          "receiver renewed its window %d times for a %llu byte transfer with a "
+          "%llu byte credit cap: renewal is per frame again",
+          snap.fc_events, (unsigned long long)FC_TRANSFER,
+          (unsigned long long)FC_CAP);
+
+  YAWT_q_security_set(&saved);
+  _pump(test_now() + 0.3, NULL);
+  _case_end();
+  if (g_failures == failures_before) printf("PASS [%s]\n", label);
+}
+
+/* ------------------------------------------------------------------ */
 /* Coexistence regression: two clients, one server, one process        */
 /* ------------------------------------------------------------------ */
 
@@ -850,6 +917,9 @@ int main(void) {
 
   /* #11: buffered-but-not-delivered data must not grow the window. */
   _run_loss_case();
+
+  /* Renewal traffic must be O(bytes/cap), never O(packets), past the cap. */
+  _run_fc_renewal_spacing_case();
 
   /* #38: the library's own chunking has to address those chunks correctly. Limits
    * are wide open here so this can only fail on offsets, never on flow control. */

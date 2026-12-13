@@ -2,6 +2,12 @@ cmake_minimum_required(VERSION 3.14)
 project(yawt VERSION 0.1.0 LANGUAGES C)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+# Keep direct builds (and the superbuild's forwarded value) optimized by
+# default; an empty build type otherwise compiles at -O0.
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
+endif()
+
 include(GNUInstallDirs)
 include(FetchContent)
 include(CMakePackageConfigHelpers)
