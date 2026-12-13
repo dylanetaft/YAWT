@@ -189,6 +189,16 @@ uint32_t YAWT_q_con_stream_frames_in_flight(YAWT_Q_Context_t *con);
 
 /**
  * @ingroup QUIC_Connection
+ * @brief Read-only view of this connection's counters, RTT, and congestion state.
+ * @param con The QUIC connection.
+ * @return Pointer to the live stats owned by @p con, or NULL if @p con is NULL.
+ * @note Do not modify or free the result; it is valid until the connection is
+ *       freed. Counters are monotonic. Timestamps use the caller's clock.
+ */
+const YAWT_Q_ConnectionStats_t *YAWT_q_con_get_stats(const YAWT_Q_Context_t *con);
+
+/**
+ * @ingroup QUIC_Connection
  * @brief Allocate the next unused locally-initiated stream ID of a given direction.
  * @param con The QUIC connection.
  * @param is_bidi True for a bidirectional stream, false for unidirectional.

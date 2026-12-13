@@ -558,6 +558,9 @@ static void _run_loss_case(void) {
     _expect(cv.rx_reorder_items == 1,
             "reorder buffer holds %zu frames, expected the one tail frame",
             cv.rx_reorder_items);
+    _expect(cv.rx_ooo_stream_frames == 1,
+            "receiver counted %llu out-of-order STREAM frames, expected 1",
+            (unsigned long long)cv.rx_ooo_stream_frames);
     _expect(p->out.fc_events == 0, "flow-control fired %d event(s) for data that was only buffered",
             p->out.fc_events);
   }
@@ -583,6 +586,64 @@ static void _run_loss_case(void) {
   _expect(snap.conn_limit == BIG, "connection limit moved to %llu; growth is per delivered byte, and %llu is under the threshold",
           (unsigned long long)snap.conn_limit, (unsigned long long)NEAR);
 
+  TestConView srv_view;
+  test_con_view(p->udp->srv_con, &srv_view);
+  _expect(srv_view.tx_retransmit_frames >= 1,
+          "sender retransmitted %llu frames after the drop, expected at least 1",
+          (unsigned long long)srv_view.tx_retransmit_frames);
+
+  _pump(test_now() + 0.3, NULL);
+  _case_end();
+  if (g_failures == failures_before) printf("PASS [%s]\n", label);
+}
+
+/* ------------------------------------------------------------------ */
+/* Packet reordering: a fresh PN below the high-water is accepted and  */
+/* counted; the STREAM tail it carries waits in the reorder slab.      */
+/* ------------------------------------------------------------------ */
+
+static void _run_reorder_case(void) {
+  const char *label = "reordered packets are counted and data still reassembles";
+  int failures_before = g_failures;
+  _case_begin(label);
+
+  TestUdpServer *srv = _srv_add();
+  if (!srv) { _case_end(); return; }
+
+  Pair_t *p = _pair_add(srv, BIG, BIG, MULTIFRAME, 1);
+  if (!p || !p->udp->con) { _case_end(); return; }
+
+  double t0 = test_now();
+  _pump(t0 + 5.0, _pred_all_connected);
+  if (!_pred_all_connected()) { _report("handshake did not complete"); _case_end(); return; }
+
+  /* Hold the first data packet. The next one overtakes it, so the receiver
+   * sees a fresh PN below its high-water and buffers the stream tail. */
+  p->udp->hold_large_tx = 1;
+  _server_send(p);
+  _pump(t0 + 10.0, _pred_decided);
+  _pump(test_now() + 0.3, NULL);
+
+  Outcome_t snap;
+  _snapshot(p, &snap);
+  TestConView cli_view, srv_view;
+  test_con_view(p->udp->con, &cli_view);
+  test_con_view(p->udp->srv_con, &srv_view);
+
+  _expect(!snap.closing, "receiver closed during reordering (code 0x%llx)",
+          (unsigned long long)snap.close_code);
+  _expect(snap.delivered == MULTIFRAME, "delivered %llu of %llu bytes",
+          (unsigned long long)snap.delivered, (unsigned long long)MULTIFRAME);
+  _expect(cli_view.rx_ooo_pkts >= 1,
+          "receiver counted %llu out-of-order packets, expected at least 1",
+          (unsigned long long)cli_view.rx_ooo_pkts);
+  _expect(cli_view.rx_ooo_stream_frames >= 1,
+          "receiver counted %llu out-of-order STREAM frames, expected at least 1",
+          (unsigned long long)cli_view.rx_ooo_stream_frames);
+  _expect(srv_view.tx_retransmit_frames == 0,
+          "sender retransmitted %llu frames; a reorder inside the window must not time out",
+          (unsigned long long)srv_view.tx_retransmit_frames);
+
   _pump(test_now() + 0.3, NULL);
   _case_end();
   if (g_failures == failures_before) printf("PASS [%s]\n", label);
@@ -601,6 +662,7 @@ static void _run_fc_renewal_spacing_case(void) {
   YAWT_Q_SecurityPolicy_t saved = *YAWT_q_security_get();
   YAWT_Q_SecurityPolicy_t pol = saved;
   pol.max_stream_fc_rx_credit_bytes = FC_CAP;
+  pol.max_conn_fc_rx_credit_bytes = FC_CAP;
   YAWT_q_security_set(&pol);
 
   TestUdpServer *srv = _srv_add();
@@ -623,6 +685,8 @@ static void _run_fc_renewal_spacing_case(void) {
 
   _server_send(p);
   _pump(t0 + 10.0, _pred_decided);
+  /* Let the final renewals reach the sender before comparing the two sides. */
+  _pump(test_now() + 0.3, NULL);
 
   Outcome_t snap;
   _snapshot(p, &snap);
@@ -636,14 +700,47 @@ static void _run_fc_renewal_spacing_case(void) {
           snap.fc_events, (unsigned long long)FC_TRANSFER);
 
   /* Correct spacing is cap/2 once cap-bound, so this transfer needs about
-   * 2 * FC_TRANSFER / FC_CAP = 64 renewals. Renewing per frame (the bug) needs
-   * roughly FC_TRANSFER / CHUNK = 400. 128 leaves 2x headroom over the correct
-   * schedule and still fails the per-frame behavior. */
-  _expect(snap.fc_events <= 128,
+   * 2 * FC_TRANSFER / FC_CAP = 64 renewals per level, 128 for stream + conn.
+   * Renewing per frame (the bug) needs roughly 2 * FC_TRANSFER / CHUNK = 800.
+   * 256 leaves 2x headroom over the correct schedule and still fails the
+   * per-frame behavior. */
+  _expect(snap.fc_events <= 256,
           "receiver renewed its window %d times for a %llu byte transfer with a "
           "%llu byte credit cap: renewal is per frame again",
           snap.fc_events, (unsigned long long)FC_TRANSFER,
           (unsigned long long)FC_CAP);
+
+  TestConView cli_view, srv_view;
+  test_con_view(p->udp->con, &cli_view);
+  test_con_view(p->udp->srv_con, &srv_view);
+
+  _expect(cli_view.max_stream_data_tx >= 2,
+          "receiver queued %llu MAX_STREAM_DATA updates, expected at least 2",
+          (unsigned long long)cli_view.max_stream_data_tx);
+  _expect(cli_view.max_stream_data_tx <= 128,
+          "receiver queued %llu MAX_STREAM_DATA updates; renewal is per frame again",
+          (unsigned long long)cli_view.max_stream_data_tx);
+  _expect(srv_view.max_stream_data_rx == cli_view.max_stream_data_tx,
+          "sender processed %llu MAX_STREAM_DATA frames, receiver queued %llu",
+          (unsigned long long)srv_view.max_stream_data_rx,
+          (unsigned long long)cli_view.max_stream_data_tx);
+
+  _expect(cli_view.max_data_tx >= 2,
+          "receiver queued %llu MAX_DATA updates, expected at least 2",
+          (unsigned long long)cli_view.max_data_tx);
+  _expect(cli_view.max_data_tx <= 128,
+          "receiver queued %llu MAX_DATA updates; renewal is per frame again",
+          (unsigned long long)cli_view.max_data_tx);
+  _expect(srv_view.max_data_rx == cli_view.max_data_tx,
+          "sender processed %llu MAX_DATA frames, receiver queued %llu",
+          (unsigned long long)srv_view.max_data_rx,
+          (unsigned long long)cli_view.max_data_tx);
+
+  const YAWT_Q_ConnectionStats_t *live = YAWT_q_con_get_stats(p->udp->con);
+  _expect(live && live->max_stream_data_tx == cli_view.max_stream_data_tx &&
+                  live->cc.stream_cwnd == cli_view.stream_cwnd &&
+                  live->smoothed_rtt == cli_view.smoothed_rtt,
+          "get_stats does not expose the live connection counters");
 
   YAWT_q_security_set(&saved);
   _pump(test_now() + 0.3, NULL);
@@ -917,6 +1014,9 @@ int main(void) {
 
   /* #11: buffered-but-not-delivered data must not grow the window. */
   _run_loss_case();
+
+  /* Reordered packets are accepted once and counted, and the tail reassembles. */
+  _run_reorder_case();
 
   /* Renewal traffic must be O(bytes/cap), never O(packets), past the cap. */
   _run_fc_renewal_spacing_case();

@@ -71,16 +71,34 @@ static void _on_event(YAWT_Q_Context_t *con, YAWT_Q_EventType_t evt,
       if (p && !p->con) p->con = con;
     }
 
-    if (s->kind == TEST_UDP_EP_SERVER && param.P_EVT_TX.len > 1000) {
-      TestUdpPair *p = _pair_by_peer(net, param.P_EVT_TX.peer);
-      if (p && p->drop_large_tx > 0) {
-        p->drop_large_tx--;
-        return;
-      }
+    TestUdpPair *p = (s->kind == TEST_UDP_EP_SERVER)
+                         ? _pair_by_peer(net, param.P_EVT_TX.peer)
+                         : NULL;
+
+    if (p && param.P_EVT_TX.len > 1000 && p->hold_large_tx > 0) {
+      p->hold_large_tx--;
+      p->held_tx_len = param.P_EVT_TX.len;
+      memcpy(p->held_tx, param.P_EVT_TX.buf, param.P_EVT_TX.len);
+      memcpy(&p->held_tx_peer, param.P_EVT_TX.peer->addr, param.P_EVT_TX.peer->len);
+      p->held_tx_peer_len = (socklen_t)param.P_EVT_TX.peer->len;
+      return;
+    }
+
+    if (p && p->drop_large_tx > 0 && param.P_EVT_TX.len > 1000) {
+      p->drop_large_tx--;
+      return;
     }
 
     sendto(s->fd, param.P_EVT_TX.buf, param.P_EVT_TX.len, 0,
            param.P_EVT_TX.peer->addr, param.P_EVT_TX.peer->len);
+
+    /* A held datagram is released after the next large TX, so the receiver sees
+     * a fresh packet number below its high-water and must reassemble. */
+    if (p && p->held_tx_len > 0 && param.P_EVT_TX.len > 1000) {
+      sendto(s->fd, p->held_tx, p->held_tx_len, 0,
+             (struct sockaddr *)&p->held_tx_peer, p->held_tx_peer_len);
+      p->held_tx_len = 0;
+    }
     return;
   }
 

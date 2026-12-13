@@ -15,6 +15,7 @@
 #include <netinet/in.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <sys/socket.h>
 
 #include "crypt.h"
 #include "net_util.h"
@@ -66,6 +67,12 @@ struct TestUdpPair {
   bool srv_connected;
 
   int drop_large_tx;       /* drop the next N server TX packets > 1000 bytes */
+  int hold_large_tx;       /* hold the next N server TX packets > 1000 bytes; each
+                            * is released right after the following large TX */
+  uint8_t held_tx[65535];
+  size_t held_tx_len;
+  struct sockaddr_storage held_tx_peer;
+  socklen_t held_tx_peer_len;
   TestUdpObserver observe; /* optional */
   void *user;              /* test bookkeeping */
 };

@@ -18,9 +18,9 @@ void test_con_view(const YAWT_Q_Context_t *con, TestConView *out) {
   out->peer_addr = con->peer_addr;
   out->state_flags = con->state;
   out->close_code = con->close_code;
-  out->smoothed_rtt = con->smoothed_rtt;
-  out->delivery_ewma = con->cc.delivery_ewma;
-  out->stream_cwnd = con->cc.stream_cwnd;
+  out->smoothed_rtt = con->stats.smoothed_rtt;
+  out->delivery_ewma = con->stats.cc.delivery_ewma;
+  out->stream_cwnd = con->stats.cc.stream_cwnd;
   if (con->tx_buffer) {
     ANB_SlabIter_t iter = {0};
     size_t item_size;
@@ -40,6 +40,14 @@ void test_con_view(const YAWT_Q_Context_t *con, TestConView *out) {
   out->peer_fc = con->peer_fc;
   out->fc_rx_bytes = con->stats.fc_rx_bytes;
   out->fc_tx_bytes = con->stats.fc_tx_bytes;
+  out->max_data_tx = con->stats.max_data_tx;
+  out->max_data_rx = con->stats.max_data_rx;
+  out->max_stream_data_tx = con->stats.max_stream_data_tx;
+  out->max_stream_data_rx = con->stats.max_stream_data_rx;
+  out->rx_ooo_pkts = con->stats.rx_ooo_pkts;
+  out->rx_dup_pkts = con->stats.rx_dup_pkts;
+  out->rx_ooo_stream_frames = con->stats.rx_ooo_stream_frames;
+  out->tx_retransmit_frames = con->stats.tx_retransmit_frames;
 
   out->next_local_stream_id_bidi = con->streams.next_local_stream_id_bidi;
   out->next_local_stream_id_uni = con->streams.next_local_stream_id_uni;
@@ -102,7 +110,7 @@ void test_set_local_max_streams_bidi(YAWT_Q_Context_t *con, uint64_t max) {
 
 void test_set_smoothed_rtt(YAWT_Q_Context_t *con, double rtt) {
   if (!con) return;
-  con->smoothed_rtt = rtt;
+  con->stats.smoothed_rtt = rtt;
 }
 
 void test_set_stream_close_time(YAWT_Q_Context_t *con, uint64_t stream_id,

@@ -128,37 +128,70 @@ typedef struct {
 
 /**
  * @ingroup QUIC_Connection
- * @brief Connection-level counters and packet number tracking.
+ * @brief STREAM-frame congestion-control state.
+ * @note Not flow control. `stream_cwnd` is the maximum number of STREAM frames
+ *       with `last_sent != 0`; it starts at 10, grows by one per RTT on
+ *       delivery, and halves per RTT on loss. `delivery_ewma` is 4/5 old +
+ *       1/5 new over ACK (1.0) and timeout (0.0) samples; it is a memory of
+ *       recent delivery, not an input to the window. No pacing, ECN, or
+ *       ACK-gap loss detection.
  */
 typedef struct {
-  // Connection flow-control meter (RFC 9000 §4.5/§19.9): stream body credit
-  // ONLY — the MAX_DATA/initial_max_data limit is defined on the sum of
-  // stream final sizes. CRYPTO bytes, packet headers, and padding never
-  // enter these fields; §4 names the crypto layer's own buffering regime
-  // (§7.5) as the control for handshake data. Ungated and never zeroed: a
-  // STREAM frame counts whenever it is processed, including 1-RTT data that
-  // overtakes the local handshake-completion signal (§19.9 "remembered
-  // limits in Early Data" makes the validation seam irrelevant).
-  // fc_rx_bytes counts the largest offset received per stream, plus the gap
-  // between that high-water and the final size carried by RESET_STREAM.
-  // fc_tx_bytes is the sum of per-stream sent high-water offsets
-  // (tx_sent_offset). It advances when a STREAM frame is placed in a packet, so
-  // retransmits add nothing and queued-but-unsent bytes do not consume credit.
-  uint64_t fc_rx_bytes;  // stream body credit consumed: largest offset received plus RESET_STREAM final-size gaps
-  uint64_t fc_tx_bytes;  // sum of per-stream highest offsets placed in packets
-  // RFC 9000 Section 12.3 - Counters for each space, indexed by YAWT_Q_Encryption_Level_t
-  uint64_t next_pkt_num_tx[4];   // per encryption level: next TX packet number to send
-  uint64_t next_pkt_num_rx[4];   // per encryption level: high-water RX PN + 1 (drives PN reconstruction, RFC 9000 App. A); monotonic
-  // RFC 9000 §12.3 anti-replay / reorder window per space: a 128-PN bitmap across two words,
-  // anchored at rx_pn_win_base[level] (the PN of bit0 of rx_pn_win_a). A reordered PN within
-  // the window is accepted once; duplicates and PNs below the window are discarded.
+  double delivery_ewma;     // 1 = recent STREAM frames delivered, 0 = recent timeouts
+  uint32_t stream_cwnd;     // max STREAM frames with last_sent != 0
+  uint32_t stream_in_flight;  // STREAM frames sent, not yet ACKed
+  double last_grow;         // clock at the last window increase; 0 = never
+  double last_cut;          // clock at the last window halving; 0 = never
+} YAWT_Q_Congestion_t;
+
+/**
+ * @ingroup QUIC_Connection
+ * @brief Monotonic per-connection counters, RTT, and congestion state.
+ * @note Byte meters cover stream body credit only (RFC 9000 §4.5): CRYPTO,
+ *       packet headers, and padding never enter them. MAX_* counters count
+ *       limit updates: TX counts one per raise queued (retransmits do not
+ *       double-count), RX counts every frame processed (retransmits included).
+ *       Timestamps use the caller's clock and are 0 until set.
+ */
+typedef struct {
+  // Flow-control byte meters. fc_rx counts the per-stream highest offset plus
+  // the gap to a RESET_STREAM final size; fc_tx counts bytes placed in packets.
+  uint64_t fc_rx_bytes;
+  uint64_t fc_tx_bytes;
+
+  // Flow-control update counters. TX is one per limit raise queued; RX counts
+  // every MAX_DATA / MAX_STREAM_DATA frame processed, including no-ops.
+  uint64_t max_data_tx;
+  uint64_t max_data_rx;
+  uint64_t max_stream_data_tx;
+  uint64_t max_stream_data_rx;
+
+  // Reordering and retransmission diagnostics.
+  uint64_t rx_ooo_pkts;           // fresh PNs accepted below the RX high-water
+  uint64_t rx_dup_pkts;           // PNs rejected as duplicate or below the replay window
+  uint64_t rx_ooo_stream_frames;  // STREAM frames buffered past rx_next_offset
+  uint64_t tx_retransmit_frames;  // frames re-queued by the retransmit timer
+
+  // RFC 9002 §5.3 smoothed RTT, one estimate for the connection. ACK delay is
+  // not removed; 0 means no sample yet.
+  double smoothed_rtt;
+
+  // STREAM-frame congestion control (not flow control).
+  YAWT_Q_Congestion_t cc;
+
+  // RFC 9000 §12.3 packet-number state, indexed by YAWT_Q_Encryption_Level_t.
+  uint64_t next_pkt_num_tx[4];   // next TX packet number to send
+  uint64_t next_pkt_num_rx[4];   // high-water RX PN + 1; drives PN reconstruction
+  // Anti-replay / reorder window: a 128-PN bitmap anchored at rx_pn_win_base.
+  // A reordered PN inside the window is accepted once; duplicates and PNs
+  // below the window are discarded.
   uint64_t rx_pn_win_a[4];       // bitmap for PNs [base .. base+63]
   uint64_t rx_pn_win_b[4];       // bitmap for PNs [base+64 .. base+127]
   uint64_t rx_pn_win_base[4];    // PN represented by bit0 of rx_pn_win_a[level]
   uint64_t cid_seq_num;     // highest NEW_CONNECTION_ID seq_num seen
-  double last_rx;           // ev_now() timestamp of last packet received
-  double last_tx;           // ev_now() timestamp of last packet sent
-  double closing_at;        // 0 = not closing, else timestamp when close period started
+  double last_rx;           // clock of last packet received
+  double last_tx;           // clock of last packet sent
+  double closing_at;        // 0 = not closing, else clock when close period started
 } YAWT_Q_ConnectionStats_t;
 
 /**

@@ -23,8 +23,8 @@ typedef struct {
   uint32_t state_flags;
   uint64_t close_code;
   double smoothed_rtt;
-  double delivery_ewma;          /* 1 = no recent loss; copy of cc.delivery_ewma */
-  uint32_t stream_cwnd;          /* max unacked STREAM frames; copy of cc.stream_cwnd */
+  double delivery_ewma;          /* 1 = no recent loss; copy of stats.cc.delivery_ewma */
+  uint32_t stream_cwnd;          /* max unacked STREAM frames; copy of stats.cc.stream_cwnd */
   size_t stream_frames_in_flight; /* STREAM frames with last_sent != 0 */
   double last_rx;
   double last_tx;
@@ -34,6 +34,14 @@ typedef struct {
   YAWT_Q_FlowControl_t peer_fc;
   uint64_t fc_rx_bytes;
   uint64_t fc_tx_bytes;
+  uint64_t max_data_tx;
+  uint64_t max_data_rx;
+  uint64_t max_stream_data_tx;
+  uint64_t max_stream_data_rx;
+  uint64_t rx_ooo_pkts;
+  uint64_t rx_dup_pkts;
+  uint64_t rx_ooo_stream_frames;
+  uint64_t tx_retransmit_frames;
 
   uint64_t next_local_stream_id_bidi;
   uint64_t next_local_stream_id_uni;

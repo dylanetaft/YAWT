@@ -200,12 +200,12 @@ static int _frame_is_ack_eliciting(YAWT_Q_Frame_Type_t type) {
 // marks it unsent.
 static void _cc_stream_frame_gone(YAWT_Q_Context_t *con, const YAWT_Q_WireFrame_t *f) {
   if (f->type != YAWT_Q_FRAME_STREAM) return;
-  if (f->last_sent != 0 && con->cc.stream_in_flight > 0) con->cc.stream_in_flight--;
+  if (f->last_sent != 0 && con->stats.cc.stream_in_flight > 0) con->stats.cc.stream_in_flight--;
 }
 
 static void _cc_stream_frame_unsent(YAWT_Q_Context_t *con, const YAWT_Q_WireFrame_t *f) {
   if (f->type != YAWT_Q_FRAME_STREAM) return;
-  if (f->last_sent != 0 && con->cc.stream_in_flight > 0) con->cc.stream_in_flight--;
+  if (f->last_sent != 0 && con->stats.cc.stream_in_flight > 0) con->stats.cc.stream_in_flight--;
 }
 
 // Remove ACK'd frames from tx_buffer.
@@ -253,13 +253,13 @@ static int _process_ack(YAWT_Q_Context_t *con, uint8_t level,
       /* 0 means no estimate yet, so the sample stands. Later: 7/8 old + 1/8 new.
        * Ack delay is not removed. Done before the delivery notes so a grow
        * in this ACK sees the round trip just measured. */
-      double prev_rtt = con->smoothed_rtt;
+      double prev_rtt = con->stats.smoothed_rtt;
       double sample = now - sent;
       double smoothed = prev_rtt == 0.0 ? sample : (prev_rtt * 7.0 + sample) / 8.0;
-      if (smoothed != con->smoothed_rtt) {
-        con->smoothed_rtt = smoothed;
+      if (smoothed != con->stats.smoothed_rtt) {
+        con->stats.smoothed_rtt = smoothed;
         YAWT_LOG(YAWT_LOG_DEBUG, "srtt: smoothed=%.6f largest=%lu level=%u",
-                 con->smoothed_rtt, ack->largest_ack, level);
+                 con->stats.smoothed_rtt, ack->largest_ack, level);
       }
     }
   }
@@ -525,8 +525,8 @@ YAWT_Q_Context_t *YAWT_q_con_create(YAWT_Q_Con_Create_Info_t *info, double now) 
   // packet (e.g. inert retried Initial or blackholed peer) is still reaped.
   con->stats.last_rx = now;
   /* calloc leaves both at 0. 0 ewma is "total loss"; 0 cwnd sends no STREAM. */
-  con->cc.delivery_ewma = 1.0;
-  con->cc.stream_cwnd = _cc_cwnd_init;
+  con->stats.cc.delivery_ewma = 1.0;
+  con->stats.cc.stream_cwnd = _cc_cwnd_init;
   con->recv_buffer = ANB_slab_create(4096);
   con->tx_buffer = ANB_slab_create(4096);
   con->stream_rx = ANB_slab_create(4096);
@@ -632,10 +632,10 @@ static YAWT_Q_MaintenanceConfig_t _maint_cfg = {
 // change. 0 means never, so a repeat is last_cut == now only after a stamp.
 // Callers pass the connection clock (ev_now or CLOCK_MONOTONIC), not 0.
 static void _cc_note(YAWT_Q_Context_t *con, double sample, double now) {
-  YAWT_Q_Congestion_t *cc = &con->cc;
+  YAWT_Q_Congestion_t *cc = &con->stats.cc;
   cc->delivery_ewma = cc->delivery_ewma * _cc_ewma_old + sample * _cc_ewma_new;
 
-  double base = con->smoothed_rtt;
+  double base = con->stats.smoothed_rtt;
   if (base == 0.0) base = _maint_cfg.retransmit_initial;
 
   if (sample == 0.0) {
@@ -1521,6 +1521,7 @@ static YAWT_Err_t _handle_frames(YAWT_Q_Context_t *con,
             buf->frame = frame.stream;
             memcpy(buf->data, frame.stream.data, frame.stream.data_len);
             buf->frame.data = buf->data;   // the stored frame owns its pointer
+            con->stats.rx_ooo_stream_frames++;
             goto RXDRAIN;
           }
         }
@@ -1544,6 +1545,7 @@ static YAWT_Err_t _handle_frames(YAWT_Q_Context_t *con,
       }
 
       case YAWT_Q_FRAME_MAX_DATA:
+        con->stats.max_data_rx++;
         if (frame.max_data.max_data > con->peer_fc.max_data) {
           con->peer_fc.max_data = frame.max_data.max_data;
           con->data_blocked = false;
@@ -1554,6 +1556,7 @@ static YAWT_Err_t _handle_frames(YAWT_Q_Context_t *con,
         }
         break;
       case YAWT_Q_FRAME_MAX_STREAM_DATA: {
+        con->stats.max_stream_data_rx++;
         YAWT_Q_StreamUserData_t *sud = NULL;
         if (_stream_rx_open(con, frame.max_stream_data.stream_id,
                             YAWT_Q_FRAME_MAX_STREAM_DATA, &sud) != YAWT_Q_OK)
@@ -2350,10 +2353,16 @@ YAWT_Err_t YAWT_q_con_rx(const YAWT_Q_Endpoint_t *ep, uint8_t *data, size_t len,
     if (YAWT_q_pn_duplicate_window_check(&con->stats.rx_pn_win_a[level],
                                &con->stats.rx_pn_win_b[level],
                                &con->stats.rx_pn_win_base[level], full_pn)) {
+      con->stats.rx_dup_pkts++;
       YAWT_LOG(YAWT_LOG_INFO, "discarding duplicate/old PN %lu (win base %lu) at level %d",
                full_pn, con->stats.rx_pn_win_base[level], level);
       continue;
     }
+
+    // A fresh PN below the high-water is a genuine reorder: the replay window
+    // accepted it, so it will be processed. Count it before the high-water moves.
+    if (full_pn < con->stats.next_pkt_num_rx[level])
+      con->stats.rx_ooo_pkts++;
 
     // Keep the high-water mark for PN reconstruction (RFC 9000 App. A); only advances.
     // RFC 9000 §17.4: the spin bit moves only when this 1-RTT packet raises that
@@ -2462,7 +2471,7 @@ static void _drain_tx(YAWT_Q_Context_t *con, double now) {
 
   if (ANB_slab_item_count(con->tx_buffer) == 0) goto out;
 
-  uint32_t stream_in_flight = con->cc.stream_in_flight;
+  uint32_t stream_in_flight = con->stats.cc.stream_in_flight;
 
   for (int lvl = 0; lvl < 4; lvl++) {
     // Send all queued packets for this level
@@ -2533,7 +2542,7 @@ static void _drain_tx(YAWT_Q_Context_t *con, double now) {
         // queued. continue, not break: ACK and other frames in this packet still go.
         // One slot per STREAM frame. A full chunk already fills one packet.
         if (f->type == YAWT_Q_FRAME_STREAM &&
-            stream_in_flight >= con->cc.stream_cwnd)
+            stream_in_flight >= con->stats.cc.stream_cwnd)
           continue;
 
         // RFC 9000 §4.1: gate each STREAM frame on its own end offset. A frame
@@ -2587,7 +2596,7 @@ static void _drain_tx(YAWT_Q_Context_t *con, double now) {
         f->packet_num = pn;
         if (f->type == YAWT_Q_FRAME_STREAM) {
           stream_in_flight++;
-          con->cc.stream_in_flight++;
+          con->stats.cc.stream_in_flight++;
         }
         if (f->type == YAWT_Q_FRAME_STREAM && _stream_commit_sent(con, f, m)) {
           _fc_stream_tx_threshold_check(con, sud);
@@ -2766,7 +2775,11 @@ YAWT_Err_t YAWT_q_con_send_stream(YAWT_Q_Context_t *con, uint64_t stream_id,
 }
 
 uint32_t YAWT_q_con_stream_frames_in_flight(YAWT_Q_Context_t *con) {
-  return con ? con->cc.stream_in_flight : 0;
+  return con ? con->stats.cc.stream_in_flight : 0;
+}
+
+const YAWT_Q_ConnectionStats_t *YAWT_q_con_get_stats(const YAWT_Q_Context_t *con) {
+  return con ? &con->stats : NULL;
 }
 
 YAWT_Err_t YAWT_q_con_reset_stream(YAWT_Q_Context_t *con, uint64_t stream_id,
@@ -2834,7 +2847,8 @@ void YAWT_q_con_set_stream_rx_limit(YAWT_Q_Context_t *con, uint64_t stream_id, u
   if (new_limit > ceiling) new_limit = ceiling;
   if (new_limit > m->fc.rx_max_data) {
     m->fc.rx_max_data = new_limit;
-    YAWT_q_enqueue_frame_max_stream_data(con, stream_id, new_limit);
+    if (YAWT_q_enqueue_frame_max_stream_data(con, stream_id, new_limit) == YAWT_Q_OK)
+      con->stats.max_stream_data_tx++;
   }
 }
 
@@ -2844,7 +2858,8 @@ void YAWT_q_con_set_conn_rx_limit(YAWT_Q_Context_t *con, uint64_t new_limit) {
   if (new_limit > ceiling) new_limit = ceiling;
   if (new_limit > con->local_fc.max_data) {
     con->local_fc.max_data = new_limit;
-    YAWT_q_enqueue_frame_max_data(con, new_limit);
+    if (YAWT_q_enqueue_frame_max_data(con, new_limit) == YAWT_Q_OK)
+      con->stats.max_data_tx++;
   }
 }
 
@@ -2949,7 +2964,7 @@ static void _maint_retransmit(YAWT_Q_Context_t *con, double now) {
       continue;
     }
 
-    double base = con->smoothed_rtt;
+    double base = con->stats.smoothed_rtt;
     if (base == 0.0) base = _maint_cfg.retransmit_initial;
     double timeout = 4.0 * base * (double)(f->retransmit_count + 1);
     if (_maint_cfg.retransmit_min > 0.0 && timeout < _maint_cfg.retransmit_min)
@@ -2968,6 +2983,7 @@ static void _maint_retransmit(YAWT_Q_Context_t *con, double now) {
       /* 0.0 for this send. The window halves once per round trip, not per frame. */
       if (f->type == YAWT_Q_FRAME_STREAM) _cc_note(con, 0.0, now);
       _cc_stream_frame_unsent(con, f);
+      con->stats.tx_retransmit_frames++;
       f->last_sent = 0;
       f->retransmit_count++;
     }
@@ -3059,7 +3075,7 @@ static void _maint_retire_streams(YAWT_Q_Context_t *con, double now) {
   // double-counting connection flow control.
   double grace = (double)YAWT_q_security_get()->stream_close_grace_ms / 1000.0;
   if (grace <= 0.0) grace = 10.0;
-  double rtt_floor = 2.0 * con->smoothed_rtt;
+  double rtt_floor = 2.0 * con->stats.smoothed_rtt;
   if (rtt_floor > grace) grace = rtt_floor;
 
   uint64_t granted_bidi = 0;
