@@ -1,4 +1,5 @@
 #include <string.h>
+#include <stdlib.h>
 #include "quic.h"
 #include "quic_connection.h"
 #include "crypt.h"
@@ -907,7 +908,10 @@ YAWT_Err_t YAWT_q_enqueue_frame_crypto(YAWT_Q_Context_t *con, uint8_t level,
   return YAWT_Q_OK;
 }
 
-YAWT_Err_t YAWT_q_enqueue_frame_ack(YAWT_Q_Context_t *con, uint8_t level, uint64_t largest_ack) {
+// One contiguous ACK range, range count 0. first_range 0 is a single packet
+// (largest only). A varint 0 is the same one byte the old encoder wrote.
+static YAWT_Err_t _enqueue_ack_span(YAWT_Q_Context_t *con, uint8_t level,
+                                    uint64_t largest_ack, uint64_t first_range) {
   ANB_Slab_t *queue = con->tx_buffer;
   YAWT_Q_WireFrame_t f;
   memset(&f, 0, sizeof(f));
@@ -927,20 +931,82 @@ YAWT_Err_t YAWT_q_enqueue_frame_ack(YAWT_Q_Context_t *con, uint8_t level, uint64
   // ACK Delay (varint) = 0
   f.wire_data[cursor++] = 0x00;
 
-  // ACK Range Count (varint) = 0
+  // ACK Range Count (varint) = 0. Gaps are separate ACK frames, not Gap fields.
   f.wire_data[cursor++] = 0x00;
 
-  // First ACK Range = 0 (acknowledges 1 packet: just largest_ack)
-  err = YAWT_q_varint_encode(0, f.wire_data + cursor, YAWT_Q_MAX_PKT_SIZE - cursor, &n);
+  // First ACK Range. 0 acknowledges just largest_ack.
+  err = YAWT_q_varint_encode(first_range, f.wire_data + cursor, YAWT_Q_MAX_PKT_SIZE - cursor, &n);
   if (err != YAWT_Q_OK) return err;
   cursor += n;
 
   f.type = YAWT_Q_FRAME_ACK;
   f.level = level;
   f.wire_len = cursor;
-  YAWT_LOG(YAWT_LOG_DEBUG, "Enqueue ACK frame: level:%i largest_ack=%llu", level, (unsigned long long)largest_ack);
+  YAWT_LOG(YAWT_LOG_DEBUG, "Enqueue ACK frame: level:%i largest_ack=%llu first_range=%llu",
+           level, (unsigned long long)largest_ack, (unsigned long long)first_range);
   ANB_slab_push_item(queue, (const uint8_t *)&f, sizeof(f));
   return YAWT_Q_OK;
+}
+
+YAWT_Err_t YAWT_q_enqueue_frame_ack(YAWT_Q_Context_t *con, uint8_t level, uint64_t largest_ack) {
+  return _enqueue_ack_span(con, level, largest_ack, 0);
+}
+
+static int _ack_pn_cmp(const void *a, const void *b) {
+  uint64_t x = *(const uint64_t *)a;
+  uint64_t y = *(const uint64_t *)b;
+  return (x > y) - (x < y);
+}
+
+// Sort one level's recorded PNs and enqueue one ACK per contiguous run.
+// A run of one uses the single-packet encoder. On failure the unsent tail
+// stays in the slot so a later call can retry it.
+static YAWT_Err_t _enqueue_ackbuf(YAWT_Q_Context_t *con, uint8_t level, YAWT_Q_ACKBuf_t *buf) {
+  if (!buf || buf->num_pkts == 0) return YAWT_Q_OK;
+
+  uint32_t count = buf->num_pkts;
+  if (count > YAWT_Q_MAX_BUFFER_ACK) count = YAWT_Q_MAX_BUFFER_ACK;
+  qsort(buf->pktnums, count, sizeof(buf->pktnums[0]), _ack_pn_cmp);
+
+  uint32_t n = 0;
+  for (uint32_t i = 0; i < count; i++) {
+    if (n == 0 || buf->pktnums[i] != buf->pktnums[n - 1])
+      buf->pktnums[n++] = buf->pktnums[i];
+  }
+
+  uint32_t i = 0;
+  while (i < n) {
+    uint32_t j = i;
+    while (j + 1 < n && buf->pktnums[j] != UINT64_MAX &&
+           buf->pktnums[j + 1] == buf->pktnums[j] + 1)
+      j++;
+    YAWT_Err_t err;
+    if (j == i)
+      err = YAWT_q_enqueue_frame_ack(con, level, buf->pktnums[i]);
+    else
+      err = _enqueue_ack_span(con, level, buf->pktnums[j],
+                              buf->pktnums[j] - buf->pktnums[i]);
+    if (err != YAWT_Q_OK) {
+      uint32_t left = n - i;
+      memmove(buf->pktnums, buf->pktnums + i, left * sizeof(buf->pktnums[0]));
+      buf->num_pkts = left;
+      return err;
+    }
+    i = j + 1;
+  }
+  buf->num_pkts = 0;
+  return YAWT_Q_OK;
+}
+
+YAWT_Err_t YAWT_q_enqueue_frame_ack2(YAWT_Q_Context_t *con) {
+  if (!con) return YAWT_Q_ERR_INVALID_PARAM;
+  YAWT_Err_t err = YAWT_Q_OK;
+  for (uint8_t level = 0; level < 4; level++) {
+    YAWT_Err_t slot = _enqueue_ackbuf(con, level, &con->ackbuf[level]);
+    if (slot != YAWT_Q_OK && err == YAWT_Q_OK)
+      err = slot;
+  }
+  return err;
 }
 
 YAWT_Err_t YAWT_q_enqueue_frame_stream(YAWT_Q_Context_t *con,

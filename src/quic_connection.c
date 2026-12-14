@@ -1218,9 +1218,11 @@ static int _frame_allowed_in_packet(YAWT_Q_Frame_Type_t frame, YAWT_Q_Packet_Typ
 }
 
 // This function parses and dispatches rx quic frames.
-// An ack-eliciting frame queues one ACK for the packet, on success only.
+// An ack-eliciting frame is reported to the caller, on success only. The
+// caller records the packet number; this function does not enqueue an ACK.
 static YAWT_Err_t _handle_frames(YAWT_Q_Context_t *con,
-                                 YAWT_Q_Packet_t *pkt, double now) {
+                                 YAWT_Q_Packet_t *pkt, double now,
+                                 int *ack_eliciting) {
   YAWT_Err_t err = YAWT_Q_OK;
   int requires_ack = 0;
   YAWT_Q_ReadCursor_t frc = { .data = pkt->payload, .len = pkt->payload_len, .cursor = 0, .err = YAWT_Q_OK };
@@ -1247,7 +1249,7 @@ static YAWT_Err_t _handle_frames(YAWT_Q_Context_t *con,
       return YAWT_Q_ERR_INVALID_PACKET;
     }
 
-    // RFC 9000 §13.2. One packet, one ACK, enqueued on the success return.
+    // RFC 9000 §13.2. One packet, one record. The caller stores the PN.
     if (_frame_is_ack_eliciting(frame.type))
       requires_ack = 1;
 
@@ -1851,8 +1853,8 @@ static YAWT_Err_t _handle_frames(YAWT_Q_Context_t *con,
     YAWT_LOG(YAWT_LOG_WARN, "PROTOCOL_VIOLATION: empty packet (no frames)");
     err = YAWT_Q_ERR_INVALID_PACKET;
   }
-  if (err == YAWT_Q_OK && requires_ack)
-    YAWT_q_enqueue_frame_ack(con, YAWT_q_pkt_type_to_level(pkt->type), pkt->packet_num);
+  if (ack_eliciting)
+    *ack_eliciting = (err == YAWT_Q_OK && requires_ack);
   return err;
 }
 
@@ -2079,8 +2081,44 @@ static void _handle_client_retry(YAWT_Q_Context_t *con, const YAWT_Q_Packet_t *p
   _drain_tx(con, now);
 }
 
-YAWT_Err_t YAWT_q_con_rx(const YAWT_Q_Endpoint_t *ep, uint8_t *data, size_t len,
-                         const YAWT_Q_PeerAddr_t *peer_addr, double now) {
+// Record an accepted, ack-eliciting PN on the connection's level slot.
+// A full slot is enqueued into tx_buffer (not sent) so the number is not dropped.
+// If that enqueue cannot free a slot, fall back to a single-packet ACK frame.
+static void _ackbuf_push(YAWT_Q_Context_t *con, uint8_t level, uint64_t pn) {
+  if (level >= 4) {
+    YAWT_q_enqueue_frame_ack(con, level, pn);
+    return;
+  }
+  YAWT_Q_ACKBuf_t *b = &con->ackbuf[level];
+  if (b->num_pkts >= YAWT_Q_MAX_BUFFER_ACK) {
+    YAWT_q_enqueue_frame_ack2(con);
+    if (b->num_pkts >= YAWT_Q_MAX_BUFFER_ACK) {
+      YAWT_q_enqueue_frame_ack(con, level, pn);
+      return;
+    }
+  }
+  b->pktnums[b->num_pkts++] = pn;
+}
+
+// Non-held receive drains at the end of the datagram, not after each packet.
+// A datagram is one connection in practice. If a later packet belongs to a
+// different connection, flush the previous one now — the caller only drains
+// the last. flush_out NULL is the held path: record, do not send.
+static void _note_flush(YAWT_Q_Context_t **flush_out, YAWT_Q_Context_t *con, double now) {
+  if (!flush_out || !con) return;
+  if (*flush_out && *flush_out != con) {
+    YAWT_q_enqueue_frame_ack2(*flush_out);
+    _drain_tx(*flush_out, now);
+  }
+  *flush_out = con;
+}
+
+// flush_out is set by the caller to NULL. Non-NULL means "drain before return":
+// this writes the connection to flush, and flushes an earlier one if the
+// datagram changes connection. NULL means hold: ACKs stay on con->ackbuf[].
+static YAWT_Err_t _con_rx(const YAWT_Q_Endpoint_t *ep, uint8_t *data, size_t len,
+                          const YAWT_Q_PeerAddr_t *peer_addr, double now,
+                          YAWT_Q_Context_t **flush_out) {
   if (!ep || (ep->role != YAWT_Q_ROLE_CLIENT && ep->role != YAWT_Q_ROLE_SERVER)) {
     YAWT_LOG(YAWT_LOG_ERROR, "con_rx: valid endpoint (client or server) is required; dropping datagram");
     return YAWT_Q_ERR_INVALID_PARAM;
@@ -2344,12 +2382,12 @@ YAWT_Err_t YAWT_q_con_rx(const YAWT_Q_Endpoint_t *ep, uint8_t *data, size_t len,
 
     // RFC 9000 §12.3: "A receiver MUST discard a newly unprotected packet unless it is
     // certain that it has not processed another packet with the same packet number."
-    // A 128-PN sliding-window bitmap (_chk_pkt_received) tracks recently-seen PNs, so a
-    // reordered PN we have not processed is accepted (and gets its own single-PN ACK below,
-    // sparing the peer a retransmit) while true duplicates and PNs below the window are
-    // discarded. QUIC frames are idempotent by mandate, and stream data is reassembled by
-    // offset, so processing PNs out of order is safe. Our ACKs cover exactly one PN each
-    // (ACK Range Count 0), so no false contiguous range is ever claimed.
+    // A 128-PN sliding-window bitmap tracks recently-seen PNs, so a reorder we have not
+    // processed is accepted (and recorded for ACK below, sparing the peer a retransmit)
+    // while true duplicates and PNs below the window are discarded and not recorded.
+    // QUIC frames are idempotent by mandate, and stream data is reassembled by offset,
+    // so processing PNs out of order is safe. YAWT_q_enqueue_frame_ack2 ranges only
+    // recorded numbers; a gap is a separate ACK, never a hole claimed as received.
     if (YAWT_q_pn_duplicate_window_check(&con->stats.rx_pn_win_a[level],
                                &con->stats.rx_pn_win_b[level],
                                &con->stats.rx_pn_win_base[level], full_pn)) {
@@ -2385,20 +2423,42 @@ YAWT_Err_t YAWT_q_con_rx(const YAWT_Q_Endpoint_t *ep, uint8_t *data, size_t len,
     // NEW_CONNECTION_ID (§5.1; the peer proved its keys, so closing is safe).
     // FRAME_ENCODING_ERROR never arrives, because _handle_frames closed with
     // it already and YAWT_q_con_close is a no-op once _is_closing(con).
-    // An ack-eliciting packet has already queued its ACK.
-    if (_handle_frames(con, &pkt, now) != YAWT_Q_OK) {
+    // An ack-eliciting packet is recorded below. The ACK frame is built when
+    // the datagram is flushed (or later, on the held path).
+    int ack_eliciting = 0;
+    if (_handle_frames(con, &pkt, now, &ack_eliciting) != YAWT_Q_OK) {
       YAWT_q_con_close(con, YAWT_Q_ERR_PROTOCOL_VIOLATION);
       continue;
     }
-
-    // Flush queued frames immediately (handshake replies, ACKs, etc.)
-    _drain_tx(con, now);
+    if (ack_eliciting)
+      _ackbuf_push(con, (uint8_t)level, full_pn);
+    // Held path passes NULL and leaves the record in con->ackbuf[level].
+    // Closing-state and Retry already drained above; they do not come through here.
+    _note_flush(flush_out, con, now);
   }
   if (rc.err != YAWT_Q_OK) {
     YAWT_LOG(YAWT_LOG_ERROR, "Packet parse error: %s (%d) at cursor %zu",
              YAWT_err_str(rc.err), rc.err, rc.cursor);
   }
   return rc.err;
+}
+
+YAWT_Err_t YAWT_q_con_rx(const YAWT_Q_Endpoint_t *ep, uint8_t *data, size_t len,
+                         const YAWT_Q_PeerAddr_t *peer_addr, double now) {
+  YAWT_Q_Context_t *flush = NULL;
+  YAWT_Err_t err = _con_rx(ep, data, len, peer_addr, now, &flush);
+  if (flush) {
+    YAWT_Err_t ack_err = YAWT_q_enqueue_frame_ack2(flush);
+    _drain_tx(flush, now);
+    if (err == YAWT_Q_OK)
+      err = ack_err;
+  }
+  return err;
+}
+
+YAWT_Err_t YAWT_q_con_rx_held(const YAWT_Q_Endpoint_t *ep, uint8_t *data, size_t len,
+                              const YAWT_Q_PeerAddr_t *peer_addr, double now) {
+  return _con_rx(ep, data, len, peer_addr, now, NULL);
 }
 
 // --- Packet packer ---

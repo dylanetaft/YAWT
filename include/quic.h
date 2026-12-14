@@ -40,6 +40,8 @@
  *          YAWT_q_con_flush_tx() sends one connection's queued frames without
  *          waiting for that timer. con_rx() already flushes before it returns,
  *          so flush is for sends made outside con_rx().
+ *          YAWT_q_con_rx_held() is the same ingress but does not send. Call
+ *          YAWT_q_enqueue_frame_ack2() and then flush_tx() after the batch.
  */
 
 /**

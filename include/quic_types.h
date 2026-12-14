@@ -32,6 +32,20 @@ typedef struct YAWT_Q_StreamUserData_t YAWT_Q_StreamUserData_t;
 
 #define YAWT_Q_MAX_PKT_SIZE 1350  /**< Maximum QUIC packet size */
 #define YAWT_Q_CID_LEN 20  /**< Maximum Connection ID length */
+#define YAWT_Q_MAX_BUFFER_ACK 64  /**< Held ACK packet numbers per encryption level */
+
+/**
+ * @ingroup QUIC_Connection
+ * @brief Packet numbers accepted but not yet turned into an ACK frame.
+ * @note One encryption level. The connection carries four of these, index 0..3.
+ *       Not caller-allocated. con_rx() and con_rx_held() append here;
+ *       YAWT_q_enqueue_frame_ack2() sorts, enqueues, and clears. num_pkts is 0
+ *       when the slot is empty.
+ */
+typedef struct YAWT_Q_ACKBuf_t {
+  uint64_t pktnums[YAWT_Q_MAX_BUFFER_ACK];
+  uint32_t num_pkts;
+} YAWT_Q_ACKBuf_t;
 
 #define YAWT_Q_LONG_HDR_OVERHEAD  69  /**< Worst-case long header overhead (header + PN + AEAD tag) */
 #define YAWT_Q_SHORT_HDR_OVERHEAD 41  /**< Worst-case short header overhead (header + PN + AEAD tag) */

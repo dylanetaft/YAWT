@@ -26,11 +26,13 @@
  *   producer ---- stdin / --bytes generated ----> send_stream ---->
  *   receiver counts [/ writes stdout] --rx-delay--> ACK back to sender
  *
- * The receiver sleep (--rx-delay-ms) sits in the EVT_STREAM handler, so it
- * delays that packet's ACK and every following packet, exactly like a
- * struggling consumer application. The peer is a separate process, so its
- * retransmit/maintenance timers keep running in real time while this side
- * sleeps -- the sender is not frozen the way a single-process harness is.
+ * The receiver sleep (--rx-delay-ms) sits in the EVT_STREAM handler. UDP is
+ * nonblocking: one readable turn drains every pending datagram, and the ACK
+ * for that burst is sent only after the drain. The sleep therefore delays
+ * this packet's ACK and the next recv, like a struggling consumer. The peer
+ * is a separate process, so its retransmit/maintenance timers keep running
+ * in real time while this side sleeps -- the sender is not frozen the way a
+ * single-process harness is.
  *
  * Received stream bytes go to stdout in pipe mode, so all diagnostics and
  * the machine-parseable FINAL lines go to stderr.
@@ -413,9 +415,9 @@ static void _ensure_source_started(void) {
 
 /*
  * Completion check -- deliberately NOT called from inside the EVT_STREAM
- * handler (the library still has to enqueue this packet's ACK and flush it
- * after the handler returns). Callers invoke it after con_rx returns, after
- * con_maintain returns, and after a stdin send.
+ * handler. The readable turn still has to enqueue this burst's ACKs and
+ * flush them after the handler returns. Callers invoke it after that flush,
+ * after con_maintain returns, and after a stdin send.
  */
 static void _maybe_finish(double now) {
   if (!g_con || g_close_started || g_final_printed) return;
@@ -494,9 +496,9 @@ static void _on_event(YAWT_Q_Context_t *con,
           g_had_error = true;
         }
       }
-      /* The slow-receiver stall: this packet's ACK is only enqueued after
-       * this handler returns, and the next packet is not read until the
-       * loop turns, so sleeping here delays both. */
+      /* Slow-receiver stall. This burst's ACK is sent only after the
+       * readable turn finishes draining the socket, and the next datagram
+       * is not read until this sleep returns, so the delay hits both. */
       _sleep_ms(g_rx_delay_ms);
       break;
     }
@@ -514,20 +516,45 @@ static void _on_event(YAWT_Q_Context_t *con,
   }
 }
 
+/* Send what this readable turn held. g_con is published by EVT_CONNECTED,
+ * which is after the handshake, so the server's first flight has no pointer
+ * here. maintain drains every connection's tx buffer. It does not build
+ * ACKs; those stay held until a later turn has g_con and calls ack2.
+ * now is the flush clock, not the receive timestamp: the handler may have
+ * slept, and last_sent must not already be in the past. */
+static void _flush_held(double now) {
+  if (!g_con) {
+    YAWT_q_con_maintain(now);
+    return;
+  }
+  YAWT_q_enqueue_frame_ack2(g_con);
+  YAWT_q_con_flush_tx(g_con, now);
+}
+
 static void _udp_read_cb(EV_P_ ev_io *w, int revents) {
   (void)w;
   (void)revents;
-  struct sockaddr_storage from_addr;
-  socklen_t from_len = sizeof(from_addr);
-  ssize_t nread = recvfrom(g_sockfd, g_recv_buf, sizeof(g_recv_buf), 0,
-                           (struct sockaddr *)&from_addr, &from_len);
-  if (nread < 0) {
-    if (errno != EINTR) perror("quic_cat: recvfrom");
-    return;
-  }
-  YAWT_Q_PeerAddr_t peer = { .addr = &from_addr, .len = from_len };
+  /* One timestamp for the burst. Packets already queued are one ACK. */
   double now = ev_now(loop);
-  YAWT_q_con_rx(&g_ep, g_recv_buf, (size_t)nread, &peer, now);
+  bool got = false;
+  for (;;) {
+    struct sockaddr_storage from_addr;
+    socklen_t from_len = sizeof(from_addr);
+    ssize_t nread = recvfrom(g_sockfd, g_recv_buf, sizeof(g_recv_buf),
+                             MSG_DONTWAIT,
+                             (struct sockaddr *)&from_addr, &from_len);
+    if (nread < 0) {
+      if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+      perror("quic_cat: recvfrom");
+      break;
+    }
+    YAWT_Q_PeerAddr_t peer = { .addr = &from_addr, .len = from_len };
+    YAWT_q_con_rx_held(&g_ep, g_recv_buf, (size_t)nread, &peer, now);
+    got = true;
+  }
+  if (!got) return;
+  _flush_held(ev_now(loop));
   _ensure_source_started(); /* server may have just learned the stream id */
   _resume_source();         /* ACKs may have freed library queue room */
   _maybe_finish(ev_now(loop));
@@ -872,6 +899,14 @@ int main(int argc, char *argv[]) {
     g_ep = (YAWT_Q_Endpoint_t){ .role = YAWT_Q_ROLE_CLIENT, .cred = g_cred };
   }
   fflush(stderr);
+
+  /* Drain until EAGAIN in the readable callback. MSG_DONTWAIT covers the
+   * same case if this fcntl is ever dropped. */
+  int fl = fcntl(g_sockfd, F_GETFL, 0);
+  if (fl < 0 || fcntl(g_sockfd, F_SETFL, fl | O_NONBLOCK) != 0) {
+    perror("quic_cat: O_NONBLOCK");
+    return 1;
+  }
 
   ev_io_init(&g_udp_watcher, _udp_read_cb, g_sockfd, EV_READ);
   ev_io_start(g_loop, &g_udp_watcher);

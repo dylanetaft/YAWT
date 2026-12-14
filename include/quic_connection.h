@@ -151,9 +151,48 @@ YAWT_Q_Context_t *YAWT_q_con_find_by_cid(const YAWT_Q_Cid_t *cid);
  *         not be framed.
  * @note Looks up/creates the connection, parses, decrypts in-place, and handles frames.
  *       May synchronously emit EVT_CONNECTED / EVT_STREAM / EVT_DATAGRAM.
+ *       Before returning, enqueues recorded ACKs and drains each connection this
+ *       datagram touched, including ACKs a previous YAWT_q_con_rx_held() left
+ *       there. A coalesced datagram is drained once, not once per packet.
  */
 YAWT_Err_t YAWT_q_con_rx(const YAWT_Q_Endpoint_t *ep, uint8_t *data, size_t len,
                          const YAWT_Q_PeerAddr_t *peer_addr, double now);
+
+/**
+ * @ingroup QUIC_Drive
+ * @brief Receive one datagram without sending.
+ * @param ep Endpoint configuration for the receiving socket (required).
+ *        Same role as YAWT_q_con_rx().
+ * @param data The datagram payload (borrowed for the call). NULL is legal
+ *        only when @p len is 0.
+ * @param len The datagram length.
+ * @param peer_addr The peer's address, required. Same rules as YAWT_q_con_rx().
+ * @param now Current time (e.g., from ev_now()).
+ * @return Same as YAWT_q_con_rx().
+ * @note Same processing as YAWT_q_con_rx(), but ack-eliciting packet numbers are
+ *       recorded on the connection (one buffer per encryption level) and nothing
+ *       is sent. Closing-state CONNECTION_CLOSE and an accepted Retry still go
+ *       out; those are not held ACKs. Call YAWT_q_enqueue_frame_ack2() then
+ *       YAWT_q_con_flush_tx() to release the batch. A later YAWT_q_con_rx() on
+ *       a connection this call touched also releases what was held.
+ */
+YAWT_Err_t YAWT_q_con_rx_held(const YAWT_Q_Endpoint_t *ep, uint8_t *data, size_t len,
+                              const YAWT_Q_PeerAddr_t *peer_addr, double now);
+
+/**
+ * @ingroup QUIC_Drive
+ * @brief Turn recorded packet numbers into ACK frames.
+ * @param con The connection whose held ACKs should be enqueued.
+ * @return YAWT_Q_OK, or YAWT_Q_ERR_INVALID_PARAM if @p con is NULL. The first
+ *        enqueue error otherwise. A slot that fails keeps the packet numbers
+ *        not yet enqueued, so a later call retries them.
+ * @note Walks the four per-level buffers on @p con. Sorts each, emits one ACK
+ *       per contiguous run (range count 0, first ACK range covers the run), and
+ *       the existing single-packet ACK for a run of one. Does not send. Call
+ *       YAWT_q_con_flush_tx() after. An empty connection is a no-op. Does not
+ *       clear a slot it did not finish.
+ */
+YAWT_Err_t YAWT_q_enqueue_frame_ack2(YAWT_Q_Context_t *con);
 
 /**
  * @ingroup QUIC_Connection
@@ -367,6 +406,8 @@ const YAWT_Q_MaintenanceConfig_t *YAWT_q_con_get_maint_config(void);
  *       or if a drain is already active (an EVT_TX handler). Unnecessary from
  *       a handler running under con_rx(): that path drains after the handler
  *       returns, and an early flush sends before this packet's ACK is queued.
+ *       con_rx_held() does not drain; enqueue with YAWT_q_enqueue_frame_ack2()
+ *       and then flush after the batch.
  */
 void YAWT_q_con_flush_tx(YAWT_Q_Context_t *con, double now);
 

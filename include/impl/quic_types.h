@@ -80,6 +80,10 @@ struct YAWT_Q_Context_t {
    * packet (PN 0) is not a sample; a later higher PN is. A reorder does
    * not move it. */
   uint64_t largest_acked[4];
+  /* Packet numbers accepted but not yet ACKed, one slot per encryption level.
+   * Indexed like largest_acked. con_rx flushes these before it returns;
+   * con_rx_held leaves them until YAWT_q_enqueue_frame_ack2(). calloc'd empty. */
+  YAWT_Q_ACKBuf_t ackbuf[4];
   YAWT_Q_ConnectionStats_t stats;   // counters, timers, RTT, and congestion state
   void *user_data[YAWT_UD_COUNT];   // opaque per-slot state; QUIC never dereferences
   uint64_t close_code;              // recorded by close triggers, emitted once by con_free
