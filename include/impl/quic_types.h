@@ -84,6 +84,11 @@ struct YAWT_Q_Context_t {
    * Indexed like largest_acked. con_rx flushes these before it returns;
    * con_rx_held leaves them until YAWT_q_con_flush_tx(). calloc'd empty. */
   YAWT_Q_ACKBuf_t ackbuf[4];
+  /* True when this level may have a frame with last_sent == 0. Set on
+   * enqueue and when a sent frame is re-armed. _drain_tx skips a clear
+   * level and clears the flag only after a scan that leaves no unsent
+   * frame behind. calloc'd false. */
+  bool tx_level_dirty[4];
   YAWT_Q_ConnectionStats_t stats;   // counters, timers, RTT, and congestion state
   void *user_data[YAWT_UD_COUNT];   // opaque per-slot state; QUIC never dereferences
   uint64_t close_code;              // recorded by close triggers, emitted once by con_free

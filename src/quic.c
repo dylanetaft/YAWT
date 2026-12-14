@@ -903,6 +903,7 @@ YAWT_Err_t YAWT_q_enqueue_frame_crypto(YAWT_Q_Context_t *con, uint8_t level,
   f.level = level;
   f.wire_len = cursor;
 
+  if (f.level < 4) con->tx_level_dirty[f.level] = true;
   ANB_slab_push_item(queue, (const uint8_t *)&f, sizeof(f));
 
   return YAWT_Q_OK;
@@ -944,6 +945,7 @@ static YAWT_Err_t _enqueue_ack_span(YAWT_Q_Context_t *con, uint8_t level,
   f.wire_len = cursor;
   YAWT_LOG(YAWT_LOG_DEBUG, "Enqueue ACK frame: level:%i largest_ack=%llu first_range=%llu",
            level, (unsigned long long)largest_ack, (unsigned long long)first_range);
+  if (f.level < 4) con->tx_level_dirty[f.level] = true;
   ANB_slab_push_item(queue, (const uint8_t *)&f, sizeof(f));
   return YAWT_Q_OK;
 }
@@ -1045,6 +1047,7 @@ YAWT_Err_t YAWT_q_enqueue_frame_stream(YAWT_Q_Context_t *con,
   f.stream_end = f_in->offset + f_in->data_len;
   f.wire_len = cursor;
 
+  if (f.level < 4) con->tx_level_dirty[f.level] = true;
   ANB_slab_push_item(queue, (const uint8_t *)&f, sizeof(f));
   return YAWT_Q_OK;
 }
@@ -1059,6 +1062,7 @@ YAWT_Err_t YAWT_q_enqueue_frame_ping(YAWT_Q_Context_t *con) {
   f.level = 3;  // APPLICATION level — 1-RTT only
   f.wire_len = 1;
 
+  if (f.level < 4) con->tx_level_dirty[f.level] = true;
   ANB_slab_push_item(queue, (const uint8_t *)&f, sizeof(f));
   return YAWT_Q_OK;
 }
@@ -1093,6 +1097,7 @@ YAWT_Err_t YAWT_q_enqueue_frame_connection_close(YAWT_Q_Context_t *con, uint8_t 
   f.level = level;
   f.wire_len = cursor;
 
+  if (f.level < 4) con->tx_level_dirty[f.level] = true;
   ANB_slab_push_item(queue, (const uint8_t *)&f, sizeof(f));
   return YAWT_Q_OK;
 }
@@ -1109,6 +1114,7 @@ YAWT_Err_t YAWT_q_enqueue_frame_path_response(YAWT_Q_Context_t *con, const uint8
   f.level = 3;  // APPLICATION level — 1-RTT only
   f.wire_len = 9;
 
+  if (f.level < 4) con->tx_level_dirty[f.level] = true;
   ANB_slab_push_item(queue, (const uint8_t *)&f, sizeof(f));
   return YAWT_Q_OK;
 }
@@ -1146,6 +1152,7 @@ YAWT_Err_t YAWT_q_enqueue_frame_datagram(YAWT_Q_Context_t *con,
   uint64_t max_size = (max_p_size > YAWT_Q_MAX_FRAME_PAYLOAD_SHORT) ? YAWT_Q_MAX_FRAME_PAYLOAD_SHORT : max_p_size;
   if (f.wire_len > max_size) return YAWT_Q_ERR_FRAME_TOO_LARGE;
 
+  if (f.level < 4) con->tx_level_dirty[f.level] = true;
   ANB_slab_push_item(queue, (const uint8_t *)&f, sizeof(f));
   return YAWT_Q_OK;
 }
@@ -1160,6 +1167,7 @@ YAWT_Err_t YAWT_q_enqueue_frame_handshake_done(YAWT_Q_Context_t *con) {
   f.level = YAWT_Q_LEVEL_APPLICATION;
   f.wire_len = 1;
 
+  if (f.level < 4) con->tx_level_dirty[f.level] = true;
   ANB_slab_push_item(queue, (const uint8_t *)&f, sizeof(f));
   return YAWT_Q_OK;
 }
@@ -1196,6 +1204,7 @@ YAWT_Err_t YAWT_q_enqueue_frame_reset_stream(YAWT_Q_Context_t *con,
   f.stream_id = stream_id;
   f.wire_len = cursor;
 
+  if (f.level < 4) con->tx_level_dirty[f.level] = true;
   ANB_slab_push_item(queue, (const uint8_t *)&f, sizeof(f));
   return YAWT_Q_OK;
 }
@@ -1227,6 +1236,7 @@ YAWT_Err_t YAWT_q_enqueue_frame_stop_sending(YAWT_Q_Context_t *con,
   f.stream_id = stream_id;
   f.wire_len = cursor;
 
+  if (f.level < 4) con->tx_level_dirty[f.level] = true;
   ANB_slab_push_item(queue, (const uint8_t *)&f, sizeof(f));
   return YAWT_Q_OK;
 }
@@ -1251,6 +1261,7 @@ YAWT_Err_t YAWT_q_enqueue_frame_data_blocked(YAWT_Q_Context_t *con, uint64_t max
   f.level = YAWT_Q_LEVEL_APPLICATION;
   f.wire_len = cursor;
 
+  if (f.level < 4) con->tx_level_dirty[f.level] = true;
   ANB_slab_push_item(queue, (const uint8_t *)&f, sizeof(f));
   return YAWT_Q_OK;
 }
@@ -1275,6 +1286,7 @@ YAWT_Err_t YAWT_q_enqueue_frame_max_data(YAWT_Q_Context_t *con, uint64_t max_dat
   f.level = YAWT_Q_LEVEL_APPLICATION;
   f.wire_len = cursor;
 
+  if (f.level < 4) con->tx_level_dirty[f.level] = true;
   ANB_slab_push_item(queue, (const uint8_t *)&f, sizeof(f));
   return YAWT_Q_OK;
 }
@@ -1299,6 +1311,7 @@ YAWT_Err_t YAWT_q_enqueue_frame_max_streams(YAWT_Q_Context_t *con, int bidi, uin
   f.level = YAWT_Q_LEVEL_APPLICATION;
   f.wire_len = cursor;
 
+  if (f.level < 4) con->tx_level_dirty[f.level] = true;
   ANB_slab_push_item(queue, (const uint8_t *)&f, sizeof(f));
   return YAWT_Q_OK;
 }
@@ -1329,6 +1342,7 @@ YAWT_Err_t YAWT_q_enqueue_frame_stream_data_blocked(YAWT_Q_Context_t *con,
   f.level = YAWT_Q_LEVEL_APPLICATION;
   f.wire_len = cursor;
 
+  if (f.level < 4) con->tx_level_dirty[f.level] = true;
   ANB_slab_push_item(queue, (const uint8_t *)&f, sizeof(f));
   return YAWT_Q_OK;
 }
@@ -1359,6 +1373,7 @@ YAWT_Err_t YAWT_q_enqueue_frame_max_stream_data(YAWT_Q_Context_t *con,
   f.level = YAWT_Q_LEVEL_APPLICATION;
   f.wire_len = cursor;
 
+  if (f.level < 4) con->tx_level_dirty[f.level] = true;
   ANB_slab_push_item(queue, (const uint8_t *)&f, sizeof(f));
   return YAWT_Q_OK;
 }

@@ -2074,6 +2074,7 @@ static void _handle_client_retry(YAWT_Q_Context_t *con, const YAWT_Q_Packet_t *p
     if (f->level == YAWT_Q_LEVEL_INITIAL && f->type == YAWT_Q_FRAME_CRYPTO) {
       f->last_sent = 0;
       f->retransmit_count = 0;
+      con->tx_level_dirty[YAWT_Q_LEVEL_INITIAL] = true;
     }
   }
   YAWT_LOG(YAWT_LOG_INFO, "Client: Retry accepted, address validated, resending Initial to CID=%s",
@@ -2529,6 +2530,9 @@ static void _drain_tx(YAWT_Q_Context_t *con, double now) {
   uint32_t stream_in_flight = con->stats.cc.stream_in_flight;
 
   for (int lvl = 0; lvl < 4; lvl++) {
+    // A clear level has no frame with last_sent == 0. In-flight frames do not
+    // keep the flag set, so this is not a walk.
+    if (!con->tx_level_dirty[lvl]) continue;
     // Send all queued packets for this level
     while (1) {
       // RFC 9000 §8.1 anti-amplification is met structurally: a server
@@ -2557,6 +2561,7 @@ static void _drain_tx(YAWT_Q_Context_t *con, double now) {
       uint8_t payload[YAWT_Q_MAX_PKT_SIZE];
       size_t payload_len = 0;
       int found = 0;
+      int held = 0;
       uint64_t pn = 0;
       int have_pn = 0;
 
@@ -2597,8 +2602,10 @@ static void _drain_tx(YAWT_Q_Context_t *con, double now) {
         // queued. continue, not break: ACK and other frames in this packet still go.
         // One slot per STREAM frame. A full chunk already fills one packet.
         if (f->type == YAWT_Q_FRAME_STREAM &&
-            stream_in_flight >= con->stats.cc.stream_cwnd)
+            stream_in_flight >= con->stats.cc.stream_cwnd) {
+          held = 1;
           continue;
+        }
 
         // RFC 9000 §4.1: gate each STREAM frame on its own end offset. A frame
         // that straddles the remaining window waits whole for the next
@@ -2611,15 +2618,22 @@ static void _drain_tx(YAWT_Q_Context_t *con, double now) {
           if (!_stream_frame_admit(con, f, m, &stream_blocked, &conn_blocked)) {
             if (conn_blocked) _conn_fc_block(con);
             if (stream_blocked) _stream_fc_block(con, f->stream_id, m);
+            held = 1;
             continue;
           }
         }
 
-        if (payload_len + f->wire_len > max_payload) break;
+        if (payload_len + f->wire_len > max_payload) {
+          held = 1;
+          break;
+        }
 
         // Allocate the packet number only once a frame is actually going in.
         if (!have_pn) {
-          if (!YAWT_q_crypto_key_level_available(con->crypto, lvl)) break;
+          if (!YAWT_q_crypto_key_level_available(con->crypto, lvl)) {
+            held = 1;
+            break;
+          }
 
           // RFC 9000 §12.3: If sending packet number reaches 2^62-1, sender MUST
           // close without CONNECTION_CLOSE or further packets.
@@ -2658,6 +2672,13 @@ static void _drain_tx(YAWT_Q_Context_t *con, double now) {
           _fc_conn_tx_threshold_check(con);
         }
       }
+
+      // The scan reached the end and every unsent frame of this level was
+      // taken or dropped. Clear before send: an EVT_TX handler may enqueue
+      // and set the flag, and the next pass of this loop will see it. A
+      // break above (full packet, no keys, cwnd, flow control) leaves it set.
+      if (!held)
+        con->tx_level_dirty[lvl] = false;
 
       if (!found) break;
 
@@ -3041,6 +3062,7 @@ static void _maint_retransmit(YAWT_Q_Context_t *con, double now) {
       con->stats.tx_retransmit_frames++;
       f->last_sent = 0;
       f->retransmit_count++;
+      if (f->level < 4) con->tx_level_dirty[f->level] = true;
     }
   }
 }
