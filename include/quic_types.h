@@ -39,7 +39,7 @@ typedef struct YAWT_Q_StreamUserData_t YAWT_Q_StreamUserData_t;
  * @brief Packet numbers accepted but not yet turned into an ACK frame.
  * @note One encryption level. The connection carries four of these, index 0..3.
  *       Not caller-allocated. con_rx() and con_rx_held() append here;
- *       YAWT_q_enqueue_frame_ack2() sorts, enqueues, and clears. num_pkts is 0
+ *       YAWT_q_con_flush_tx() sorts, enqueues, and clears. num_pkts is 0
  *       when the slot is empty.
  */
 typedef struct YAWT_Q_ACKBuf_t {

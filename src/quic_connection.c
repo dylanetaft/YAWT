@@ -2082,18 +2082,17 @@ static void _handle_client_retry(YAWT_Q_Context_t *con, const YAWT_Q_Packet_t *p
 }
 
 // Record an accepted, ack-eliciting PN on the connection's level slot.
-// A full slot is enqueued into tx_buffer (not sent) so the number is not dropped.
-// If that enqueue cannot free a slot, fall back to a single-packet ACK frame.
+// A full slot is turned into ACK frames in tx_buffer (not sent) so the number
+// is not dropped. Encode failure is the only way a slot stays full; that PN
+// cannot be represented either, so it is dropped rather than overflowing.
 static void _ackbuf_push(YAWT_Q_Context_t *con, uint8_t level, uint64_t pn) {
-  if (level >= 4) {
-    YAWT_q_enqueue_frame_ack(con, level, pn);
-    return;
-  }
+  if (level >= 4) return;
   YAWT_Q_ACKBuf_t *b = &con->ackbuf[level];
   if (b->num_pkts >= YAWT_Q_MAX_BUFFER_ACK) {
-    YAWT_q_enqueue_frame_ack2(con);
+    YAWT_q_enqueue_frame_ack(con);
     if (b->num_pkts >= YAWT_Q_MAX_BUFFER_ACK) {
-      YAWT_q_enqueue_frame_ack(con, level, pn);
+      YAWT_LOG(YAWT_LOG_ERROR, "ACK slot full; dropping PN %llu",
+               (unsigned long long)pn);
       return;
     }
   }
@@ -2106,10 +2105,8 @@ static void _ackbuf_push(YAWT_Q_Context_t *con, uint8_t level, uint64_t pn) {
 // the last. flush_out NULL is the held path: record, do not send.
 static void _note_flush(YAWT_Q_Context_t **flush_out, YAWT_Q_Context_t *con, double now) {
   if (!flush_out || !con) return;
-  if (*flush_out && *flush_out != con) {
-    YAWT_q_enqueue_frame_ack2(*flush_out);
-    _drain_tx(*flush_out, now);
-  }
+  if (*flush_out && *flush_out != con)
+    YAWT_q_con_flush_tx(*flush_out, now);
   *flush_out = con;
 }
 
@@ -2386,8 +2383,8 @@ static YAWT_Err_t _con_rx(const YAWT_Q_Endpoint_t *ep, uint8_t *data, size_t len
     // processed is accepted (and recorded for ACK below, sparing the peer a retransmit)
     // while true duplicates and PNs below the window are discarded and not recorded.
     // QUIC frames are idempotent by mandate, and stream data is reassembled by offset,
-    // so processing PNs out of order is safe. YAWT_q_enqueue_frame_ack2 ranges only
-    // recorded numbers; a gap is a separate ACK, never a hole claimed as received.
+    // so processing PNs out of order is safe. flush ranges only recorded
+    // numbers; a gap is a separate ACK, never a hole claimed as received.
     if (YAWT_q_pn_duplicate_window_check(&con->stats.rx_pn_win_a[level],
                                &con->stats.rx_pn_win_b[level],
                                &con->stats.rx_pn_win_base[level], full_pn)) {
@@ -2447,12 +2444,10 @@ YAWT_Err_t YAWT_q_con_rx(const YAWT_Q_Endpoint_t *ep, uint8_t *data, size_t len,
                          const YAWT_Q_PeerAddr_t *peer_addr, double now) {
   YAWT_Q_Context_t *flush = NULL;
   YAWT_Err_t err = _con_rx(ep, data, len, peer_addr, now, &flush);
-  if (flush) {
-    YAWT_Err_t ack_err = YAWT_q_enqueue_frame_ack2(flush);
-    _drain_tx(flush, now);
-    if (err == YAWT_Q_OK)
-      err = ack_err;
-  }
+  // One datagram is usually one recorded PN. flush builds that ACK the same
+  // way it builds a longer run, then sends.
+  if (flush)
+    YAWT_q_con_flush_tx(flush, now);
   return err;
 }
 
@@ -3212,8 +3207,12 @@ static void _maint_retire_streams(YAWT_Q_Context_t *con, double now) {
 void YAWT_q_con_flush_tx(YAWT_Q_Context_t *con, double now) {
   if (!con) return;
   // RFC 9000 §10.2.2: a draining connection sends nothing. Self-close still
-  // flushes, so CONNECTION_CLOSE does not wait for maintain.
+  // flushes, so CONNECTION_CLOSE does not wait for maintain. A drain already
+  // in progress (an EVT_TX handler) must not build ACKs the outer drain has
+  // already walked past; the outer flush sends them.
   if (con->state & YAWT_Q_STATE_PEER_CLOSE_DRAINING) return;
+  if (con->guard_tx_draining) return;
+  YAWT_q_enqueue_frame_ack(con);
   _drain_tx(con, now);
 }
 

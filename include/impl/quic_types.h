@@ -82,7 +82,7 @@ struct YAWT_Q_Context_t {
   uint64_t largest_acked[4];
   /* Packet numbers accepted but not yet ACKed, one slot per encryption level.
    * Indexed like largest_acked. con_rx flushes these before it returns;
-   * con_rx_held leaves them until YAWT_q_enqueue_frame_ack2(). calloc'd empty. */
+   * con_rx_held leaves them until YAWT_q_con_flush_tx(). calloc'd empty. */
   YAWT_Q_ACKBuf_t ackbuf[4];
   YAWT_Q_ConnectionStats_t stats;   // counters, timers, RTT, and congestion state
   void *user_data[YAWT_UD_COUNT];   // opaque per-slot state; QUIC never dereferences

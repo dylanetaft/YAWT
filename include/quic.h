@@ -41,7 +41,7 @@
  *          waiting for that timer. con_rx() already flushes before it returns,
  *          so flush is for sends made outside con_rx().
  *          YAWT_q_con_rx_held() is the same ingress but does not send. Call
- *          YAWT_q_enqueue_frame_ack2() and then flush_tx() after the batch.
+ *          YAWT_q_con_flush_tx() after the batch; that builds the ACKs.
  */
 
 /**
@@ -251,13 +251,16 @@ YAWT_Err_t YAWT_q_enqueue_frame_crypto(YAWT_Q_Context_t *con, uint8_t level,
 /**
  * @internal
  * @ingroup QUIC_Internal
- * @brief Encode an ACK frame and push to tx_buffer.
- * @param con The QUIC connection.
- * @param level Encryption level.
- * @param largest_ack Largest acknowledged packet number.
- * @return YAWT_ERR_OK on success, or an error code.
+ * @brief Turn recorded packet numbers into ACK frames.
+ * @param con The connection. NULL is an error.
+ * @return YAWT_Q_OK, or YAWT_Q_ERR_INVALID_PARAM if @p con is NULL. The first
+ *         enqueue error otherwise. A slot that fails keeps its unsent tail.
+ * @note Walks the four per-level buffers on @p con. Sorts each and emits one
+ *       ACK per contiguous run. A single packet is that same frame with the
+ *       first ACK range 0. Does not send. YAWT_q_con_flush_tx() calls this,
+ *       and YAWT_q_con_rx() flushes, so callers do not.
  */
-YAWT_Err_t YAWT_q_enqueue_frame_ack(YAWT_Q_Context_t *con, uint8_t level, uint64_t largest_ack);
+YAWT_Err_t YAWT_q_enqueue_frame_ack(YAWT_Q_Context_t *con);
 
 /**
  * @internal

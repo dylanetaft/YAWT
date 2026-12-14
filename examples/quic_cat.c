@@ -516,18 +516,17 @@ static void _on_event(YAWT_Q_Context_t *con,
   }
 }
 
-/* Send what this readable turn held. g_con is published by EVT_CONNECTED,
- * which is after the handshake, so the server's first flight has no pointer
- * here. maintain drains every connection's tx buffer. It does not build
- * ACKs; those stay held until a later turn has g_con and calls ack2.
- * now is the flush clock, not the receive timestamp: the handler may have
- * slept, and last_sent must not already be in the past. */
+/* Send what this readable turn held. flush_tx builds the ACK frames.
+ * g_con is published by EVT_CONNECTED, which is after the handshake, so the
+ * server's first flight has no pointer here. maintain drains every
+ * connection's tx buffer. It does not build ACKs; those stay held until a
+ * later turn has g_con. now is the flush clock, not the receive timestamp:
+ * the handler may have slept, and last_sent must not already be in the past. */
 static void _flush_held(double now) {
   if (!g_con) {
     YAWT_q_con_maintain(now);
     return;
   }
-  YAWT_q_enqueue_frame_ack2(g_con);
   YAWT_q_con_flush_tx(g_con, now);
 }
 
