@@ -228,8 +228,8 @@ static int _process_ack(YAWT_Q_Context_t *con, uint8_t level,
   size_t item_size;
   uint8_t *item;
   while ((item = ANB_slab_peek_item_iter(con->tx_buffer, &iter, &item_size)) != NULL) {
-    if (item_size < sizeof(YAWT_Q_WireFrame_t)) continue;
-    YAWT_Q_WireFrame_t *f = (YAWT_Q_WireFrame_t *)item;
+    YAWT_Q_WireFrame_t *f = NULL;
+    if (!YAWT_q_wire_item(item, item_size, &f, NULL)) continue;
     if (f->level != level) continue;
     /* Never sent (both zero): packet_num is the placeholder 0, not a real
      * send. A timed-out frame has retransmit_count > 0 and keeps a real
@@ -514,6 +514,7 @@ YAWT_Q_Context_t *YAWT_q_con_create(YAWT_Q_Con_Create_Info_t *info, double now) 
   }
   YAWT_Q_Context_t *con = calloc(1, sizeof(YAWT_Q_Context_t));
   if (!con) return NULL;
+  con->tx_pkt_size = YAWT_Q_DEFAULT_PKT_SIZE;
   // Must be set before crypto_init, which copies it as our_cid for the transport
   // params. On Retry this is the SCID we advertised, so the retried Initial lands here.
   con->cid = local_cid;
@@ -1069,6 +1070,20 @@ static YAWT_Err_t _check_final_size(YAWT_Q_StreamUserData_t *sud, uint64_t offse
   return YAWT_Q_OK;
 }
 
+// stream_rx item: YAWT_Q_Frame_Stream_t, then data_len payload bytes.
+// The stored data pointer is not usable. The slab moves items. A view
+// always points data at the bytes after the header of the item just peeked.
+// Payload ceiling is the datagram we advertise (YAWT_Q_MAX_RX_PKT_SIZE).
+// A conforming frame is smaller than that datagram.
+
+static int _rx_reorder_view(uint8_t *item, size_t item_size, YAWT_Q_Frame_Stream_t *view) {
+  if (!item || item_size < sizeof(*view)) return 0;
+  memcpy(view, item, sizeof(*view));
+  if (view->data_len > item_size - sizeof(*view)) return 0;
+  view->data = item + sizeof(*view);
+  return 1;
+}
+
 // Drain contiguous stream frames from rx buffer for a given stream.
 // RFC 9000 §2.2: endpoints MUST deliver stream data as an ordered byte stream,
 // requiring buffering of out-of-order data up to the flow control limit.
@@ -1082,48 +1097,59 @@ static YAWT_Err_t _drain_stream_rx(YAWT_Q_Context_t *con, YAWT_Q_StreamUserData_
   for (;;) {
     item = ANB_slab_peek_item_iter(con->stream_rx, &iter, &item_size);
     if (item == NULL) break;
-    YAWT_Q_Frame_BufferedStream_t *bf = (YAWT_Q_Frame_BufferedStream_t *)item;
-    YAWT_Q_Frame_Stream_t *f = &bf->frame;
-    if (f->stream_id != SUD_META(sud)->stream_id) continue;
+    YAWT_Q_Frame_Stream_t view;
+    if (!_rx_reorder_view(item, item_size, &view)) {
+      YAWT_LOG(YAWT_LOG_ERROR, "discarding undersized stream reorder item (%zu)", item_size);
+      ANB_slab_pop_item(con->stream_rx, &iter);
+      continue;
+    }
+    if (view.stream_id != SUD_META(sud)->stream_id) continue;
 
-    uint64_t end = f->offset + f->data_len;
+    uint64_t end = view.offset + view.data_len;
 
     // Real gap: chunk starts beyond the cursor — leave buffered, scan forward.
-    if (f->offset > SUD_META(sud)->rx_next_offset) continue;
+    if (view.offset > SUD_META(sud)->rx_next_offset) continue;
 
     // Remove duplicates, except for fin with 0 len
     // This will be processed normally
     if (end <= SUD_META(sud)->rx_next_offset &&
-        !(f->fin && f->data_len == 0 &&
-          f->offset == SUD_META(sud)->rx_next_offset)) {
+        !(view.fin && view.data_len == 0 &&
+          view.offset == SUD_META(sud)->rx_next_offset)) {
       ANB_slab_pop_item(con->stream_rx, &iter);
       continue;
     }
 
-    // Straddle or exact (f->offset <= rx_next_offset < end): an overlapping
-    // retransmit may cover the cursor. Trim the already-received prefix so
-    // delivery begins exactly at rx_next_offset. (skip == 0 for the exact case.)
-    uint64_t skip = SUD_META(sud)->rx_next_offset - f->offset;
-    f->data      = bf->data + skip; // point past consumed prefix into slab copy
-    f->data_len -= skip;
-    f->offset    = SUD_META(sud)->rx_next_offset;
+    // Straddle or exact (offset <= rx_next_offset < end): an overlapping
+    // retransmit may cover the cursor. Slide the unseen suffix to the front
+    // of the payload so a later peek, which always points data at that front,
+    // does not redeliver the prefix. skip == 0 for the exact case.
+    uint64_t skip = SUD_META(sud)->rx_next_offset - view.offset;
+    if (skip > 0) {
+      memmove(view.data, view.data + skip, (size_t)(view.data_len - skip));
+      view.data_len -= skip;
+      view.offset = SUD_META(sud)->rx_next_offset;
+      YAWT_Q_Frame_Stream_t *stored = (YAWT_Q_Frame_Stream_t *)item;
+      stored->offset = view.offset;
+      stored->data_len = view.data_len;
+      stored->data = NULL;
+    }
 
     // RFC 9000 §4.5: Validate buffered data against known final size
-    YAWT_Err_t fs_err = _check_final_size(sud, f->offset, f->data_len, f->fin);
+    YAWT_Err_t fs_err = _check_final_size(sud, view.offset, view.data_len, view.fin);
     if (fs_err != YAWT_Q_OK) return fs_err;
 
     YAWT_LOG(YAWT_LOG_DEBUG, "Stream %lu: delivered %lu bytes at offset %lu",
-              SUD_META(sud)->stream_id, f->data_len, f->offset);
-    SUD_META(sud)->rx_next_offset += f->data_len;
+              SUD_META(sud)->stream_id, view.data_len, view.offset);
+    SUD_META(sud)->rx_next_offset += view.data_len;
 
-    if (f->fin) {
+    if (view.fin) {
       SUD_META(sud)->state |= YAWT_Q_STREAM_FIN_RECEIVED;
       YAWT_LOG(YAWT_LOG_INFO, "Stream %lu: RX finalized (buffered FIN drained at offset %lu)",
-               SUD_META(sud)->stream_id, f->offset + f->data_len);
+               SUD_META(sud)->stream_id, view.offset + view.data_len);
     }
 
     YAWT_Q_EventParam_t param;
-    param.P_EVT_STREAM.frame = f;
+    param.P_EVT_STREAM.frame = &view;
     param.P_EVT_STREAM.stream_ud = sud;
     _event_handler(con, YAWT_Q_EVT_STREAM, param);
 
@@ -1151,10 +1177,20 @@ static YAWT_Err_t _drain_stream_rx(YAWT_Q_Context_t *con, YAWT_Q_StreamUserData_
 // session tickets disabled, no post-handshake client auth) — so per-call offsets
 // starting at 0 are correct.
 //
-// Chunk size budget: long-header packet payload (1281) minus CRYPTO frame header overhead
-// (1 type byte + up to 4-byte offset varint + up to 4-byte length varint = 9 worst case).
+// CRYPTO frame header: 1 type byte + up to 4-byte offset varint + up to
+// 4-byte length varint. The live chunk follows the packet we will send,
+// not this constant. Levels 0-2 use the handshake ceiling; level 3 uses
+// the 1-RTT ceiling. At the 1350 default the handshake chunk is 1272.
 #define YAWT_Q_CRYPTO_FRAME_HDR_MAX 9
-#define YAWT_Q_CRYPTO_CHUNK_MAX (YAWT_Q_MAX_FRAME_PAYLOAD_LONG - YAWT_Q_CRYPTO_FRAME_HDR_MAX)
+
+static size_t _crypto_chunk_max(const YAWT_Q_Context_t *con, int lvl) {
+  int handshake = lvl <= YAWT_Q_LEVEL_HANDSHAKE;
+  size_t pkt = _calc_tx_udp_payload_size(con, handshake);
+  size_t overhead = handshake ? (size_t)YAWT_Q_LONG_HDR_OVERHEAD
+                              : (size_t)YAWT_Q_SHORT_HDR_OVERHEAD;
+  if (pkt <= overhead + YAWT_Q_CRYPTO_FRAME_HDR_MAX) return 0;
+  return pkt - overhead - YAWT_Q_CRYPTO_FRAME_HDR_MAX;
+}
 
 static void _push_crypto_frames(YAWT_Q_Context_t *con) {
   for (int lvl = 0; lvl < 4; lvl++) {
@@ -1162,10 +1198,16 @@ static void _push_crypto_frames(YAWT_Q_Context_t *con) {
     const uint8_t *data = YAWT_q_crypto_pop_tx(con->crypto, lvl, &data_len);
     if (!data) continue;
 
+    size_t chunk_max = _crypto_chunk_max(con, lvl);
+    if (chunk_max == 0) {
+      YAWT_LOG(YAWT_LOG_ERROR, "CRYPTO chunk budget is 0 at level %d", lvl);
+      continue;
+    }
+
     uint64_t off = 0;
     while (off < data_len) {
       size_t chunk = data_len - off;
-      if (chunk > YAWT_Q_CRYPTO_CHUNK_MAX) chunk = YAWT_Q_CRYPTO_CHUNK_MAX;
+      if (chunk > chunk_max) chunk = chunk_max;
 
       YAWT_Q_Frame_Crypto_t cf = { .offset = off, .len = chunk, .data = (uint8_t *)data + off };
       YAWT_Err_t err = YAWT_q_enqueue_frame_crypto(con, lvl, &cf);
@@ -1482,15 +1524,13 @@ static YAWT_Err_t _handle_frames(YAWT_Q_Context_t *con,
         } else {
           // RFC 9000 §21.7: stream fragmentation attack mitigation.
           // We already ACKed these packets, so we cannot simply drop frames — the peer
-          // will not retransmit. Each buffered frame occupies a fixed slot
-          // (YAWT_Q_Frame_BufferedStream_t, data[YAWT_Q_MAX_PKT_SIZE]), so the cap
-          // is the slab's own byte count, not the payload length. Credit is a
-          // different meter: fc_rx_bytes / rx_highest_offset, each offset once.
-          size_t slot_cap = sizeof(((YAWT_Q_Frame_BufferedStream_t *)0)->data);
-          if (frame.stream.data_len > slot_cap) {
+          // will not retransmit. The item is the frame header plus the payload bytes,
+          // not a fixed slot. Credit is a different meter: fc_rx_bytes /
+          // rx_highest_offset, each offset once.
+          if (frame.stream.data_len > YAWT_Q_MAX_RX_PKT_SIZE) {
             YAWT_LOG(YAWT_LOG_ERROR,
-                     "Stream %lu: RX reorder frame of %lu bytes exceeds slot (%zu), closing connection",
-                     SUD_META(sud)->stream_id, frame.stream.data_len, slot_cap);
+                     "Stream %lu: RX reorder frame of %lu bytes exceeds %u, closing connection",
+                     SUD_META(sud)->stream_id, frame.stream.data_len, YAWT_Q_MAX_RX_PKT_SIZE);
             _send_connection_close(con, YAWT_Q_ERR_PROTOCOL_VIOLATION, YAWT_Q_FRAME_STREAM);
             _record_close(con, YAWT_Q_ERR_PROTOCOL_VIOLATION, "stream rx reorder frame too large",
                           sizeof("stream rx reorder frame too large") - 1,
@@ -1500,7 +1540,8 @@ static YAWT_Err_t _handle_frames(YAWT_Q_Context_t *con,
 
           uint64_t cap = YAWT_q_security_get()->max_conn_rx_buffer_bytes;
           size_t buffered = ANB_slab_size(con->stream_rx);
-          size_t incoming = sizeof(YAWT_Q_Frame_BufferedStream_t);
+          size_t incoming = sizeof(YAWT_Q_Frame_Stream_t) + (size_t)frame.stream.data_len;
+          // alloc pads; one admit can pass the cap by < max_align. Fine: DDoS bound, not cumulative.
           if (cap > 0 && buffered + incoming > cap) {
             YAWT_LOG(YAWT_LOG_ERROR, "Stream %lu: RX reorder buffer exceeded (%zu + %zu > %lu), closing connection",
                      SUD_META(sud)->stream_id, buffered, incoming, cap);
@@ -1516,13 +1557,15 @@ static YAWT_Err_t _handle_frames(YAWT_Q_Context_t *con,
           YAWT_LOG(YAWT_LOG_INFO, "Stream %lu: buffering %lu bytes at offset %lu (expected %lu)",
                     SUD_META(sud)->stream_id, frame.stream.data_len, frame.stream.offset, SUD_META(sud)->rx_next_offset);
 
-          uint8_t *slot = ANB_slab_alloc_item(con->stream_rx, sizeof(YAWT_Q_Frame_BufferedStream_t));
+          uint8_t *slot = ANB_slab_alloc_item(con->stream_rx, incoming);
           if (slot) {
-            YAWT_Q_Frame_BufferedStream_t *buf = (YAWT_Q_Frame_BufferedStream_t *)slot;
-
-            buf->frame = frame.stream;
-            memcpy(buf->data, frame.stream.data, frame.stream.data_len);
-            buf->frame.data = buf->data;   // the stored frame owns its pointer
+            YAWT_Q_Frame_Stream_t *hdr = (YAWT_Q_Frame_Stream_t *)slot;
+            *hdr = frame.stream;
+            hdr->data = NULL;
+            if (frame.stream.data_len > 0) {
+              if (!frame.stream.data) return YAWT_Q_ERR_INVALID_PACKET;
+              memcpy(slot + sizeof(*hdr), frame.stream.data, (size_t)frame.stream.data_len);
+            }
             con->stats.rx_ooo_stream_frames++;
             goto RXDRAIN;
           }
@@ -1905,7 +1948,7 @@ static int _send_retry_packet(const YAWT_Q_Packet_t *pkt, const YAWT_Q_Endpoint_
   (void)YAWT_q_cid_set(&tok.odcid, pkt->dest_cid.id, pkt->dest_cid.len);   // client's original DCID
   tok.scid = scid;
 
-  uint8_t token[YAWT_Q_MAX_PKT_SIZE];
+  uint8_t token[YAWT_Q_DEFAULT_PKT_SIZE];
   size_t token_len = sizeof(token);
   // peer_addr is required by con_rx; an empty address would seal an unbound token.
   if (YAWT_q_crypto_retry_token_seal(&tok, peer_addr->addr, peer_addr->len, now, token, &token_len) < 0)
@@ -1921,13 +1964,13 @@ static int _send_retry_packet(const YAWT_Q_Packet_t *pkt, const YAWT_Q_Endpoint_
   retry.extra.retry.token = token;
   retry.extra.retry.token_len = token_len;
 
-  const uint8_t *wire = NULL;
-  int n = YAWT_q_encode_packet(&retry, NULL, &wire);
-  if (n <= 0 || !wire) return -1;
+  uint8_t wire_buf[YAWT_Q_DEFAULT_PKT_SIZE];
+  int n = YAWT_q_encode_packet(&retry, NULL, wire_buf, sizeof(wire_buf));
+  if (n <= 0) return -1;
 
   YAWT_Q_EventParam_t param;
   memset(&param, 0, sizeof(param));
-  param.P_EVT_TX.buf = wire;
+  param.P_EVT_TX.buf = wire_buf;
   param.P_EVT_TX.len = (size_t)n;
   param.P_EVT_TX.peer = peer_addr;
   param.P_EVT_TX.endpoint_user_data = ep->user_data;
@@ -1984,14 +2027,14 @@ static int _send_invalid_token(const YAWT_Q_Packet_t *pkt, const YAWT_Q_Endpoint
   out.extra.initial.omit_min_padding = 1;
   // Token stays empty (server Initials carry none).
 
-  const uint8_t *wire = NULL;
-  int wlen = YAWT_q_encode_packet(&out, tmp, &wire);
+  uint8_t wire_buf[YAWT_Q_DEFAULT_PKT_SIZE];
+  int wlen = YAWT_q_encode_packet(&out, tmp, wire_buf, sizeof(wire_buf));
   YAWT_q_crypto_free(tmp);
-  if (wlen <= 0 || !wire) return -1;
+  if (wlen <= 0) return -1;
 
   YAWT_Q_EventParam_t param;
   memset(&param, 0, sizeof(param));
-  param.P_EVT_TX.buf = wire;
+  param.P_EVT_TX.buf = wire_buf;
   param.P_EVT_TX.len = (size_t)wlen;
   param.P_EVT_TX.peer = peer_addr;
   param.P_EVT_TX.endpoint_user_data = ep->user_data;
@@ -2069,8 +2112,8 @@ static void _handle_client_retry(YAWT_Q_Context_t *con, const YAWT_Q_Packet_t *p
   size_t item_size;
   uint8_t *item;
   while ((item = ANB_slab_peek_item_iter(con->tx_buffer, &iter, &item_size)) != NULL) {
-    if (item_size < sizeof(YAWT_Q_WireFrame_t)) continue;
-    YAWT_Q_WireFrame_t *f = (YAWT_Q_WireFrame_t *)item;
+    YAWT_Q_WireFrame_t *f = NULL;
+    if (!YAWT_q_wire_item(item, item_size, &f, NULL)) continue;
     if (f->level == YAWT_Q_LEVEL_INITIAL && f->type == YAWT_Q_FRAME_CRYPTO) {
       f->last_sent = 0;
       f->retransmit_count = 0;
@@ -2131,6 +2174,14 @@ static YAWT_Err_t _con_rx(const YAWT_Q_Endpoint_t *ep, uint8_t *data, size_t len
   if (!data && len > 0) {
     YAWT_LOG(YAWT_LOG_ERROR, "con_rx: data is NULL with len %zu; dropping datagram", len);
     return YAWT_Q_ERR_INVALID_PARAM;
+  }
+  // RFC 9000 §18.2: a datagram larger than the UDP payload we accept is not
+  // processed. §14: the size is unauthenticated, so discard and do not close.
+  if (len > YAWT_Q_MAX_RX_PKT_SIZE) {
+    YAWT_LOG(YAWT_LOG_WARN,
+             "discarding datagram larger than %u bytes (%zu)",
+             YAWT_Q_MAX_RX_PKT_SIZE, len);
+    return YAWT_Q_OK;
   }
   YAWT_corpus_emit(1, data, len);
   YAWT_Q_ReadCursor_t rc = { .data = data, .len = len, .cursor = 0, .err = YAWT_Q_OK };
@@ -2541,13 +2592,15 @@ static void _drain_tx(YAWT_Q_Context_t *con, double now) {
       // an unvalidated peer. The sole pre-validation server output is the
       // stateless Retry datagram, bounded by the single Initial it answers.
 
-      size_t max_payload = (lvl <= YAWT_Q_LEVEL_HANDSHAKE)
-          ? YAWT_Q_MAX_FRAME_PAYLOAD_LONG
-          : YAWT_Q_MAX_FRAME_PAYLOAD_SHORT;
+      int handshake = lvl <= YAWT_Q_LEVEL_HANDSHAKE;
+      size_t pkt_n = _calc_tx_udp_payload_size(con, handshake);
+      size_t hdr_overhead = handshake ? (size_t)YAWT_Q_LONG_HDR_OVERHEAD
+                                      : (size_t)YAWT_Q_SHORT_HDR_OVERHEAD;
+      size_t max_payload = pkt_n > hdr_overhead ? pkt_n - hdr_overhead : 0;
       if (lvl == YAWT_Q_LEVEL_INITIAL && con->retry_token && con->retry_token_len > 0) {
         // Deduct the Retry token and its varint length overhead so frame
-        // packing stays within YAWT_Q_MAX_PKT_SIZE (+1 covers the 70-byte
-        // worst-case Initial header vs 69-byte YAWT_Q_LONG_HDR_OVERHEAD).
+        // packing stays within pkt_n (+1 covers the 70-byte worst-case
+        // Initial header vs 69-byte YAWT_Q_LONG_HDR_OVERHEAD).
         size_t tok_varint_extra = (con->retry_token_len < 64) ? 0
                                 : (con->retry_token_len < 16384) ? 1 : 3;
         size_t tok_extra = con->retry_token_len + tok_varint_extra + 1;
@@ -2558,7 +2611,10 @@ static void _drain_tx(YAWT_Q_Context_t *con, double now) {
         }
         max_payload -= tok_extra;
       }
-      uint8_t payload[YAWT_Q_MAX_PKT_SIZE];
+      size_t buf_n = pkt_n;
+      if (buf_n == 0) break;
+      uint8_t payload[buf_n];
+      uint8_t pkt_out[buf_n];
       size_t payload_len = 0;
       int found = 0;
       int held = 0;
@@ -2570,12 +2626,12 @@ static void _drain_tx(YAWT_Q_Context_t *con, double now) {
       uint8_t *item;
 
       while ((item = ANB_slab_peek_item_iter(con->tx_buffer, &iter, &item_size)) != NULL) {
-        if (item_size != sizeof(YAWT_Q_WireFrame_t))  { //defensive check, should never happen
-          YAWT_LOG(YAWT_LOG_ERROR, "invalid item in tx_buffer: size %zu (expected %zu), skipping",
-                   item_size, sizeof(YAWT_Q_WireFrame_t));
+        YAWT_Q_WireFrame_t *f = NULL;
+        uint8_t *frame_bytes = NULL;
+        if (!YAWT_q_wire_item(item, item_size, &f, &frame_bytes)) {
+          YAWT_LOG(YAWT_LOG_ERROR, "invalid item in tx_buffer: size %zu, aborting", item_size);
           abort();
         }
-        YAWT_Q_WireFrame_t *f = (YAWT_Q_WireFrame_t *)item;
 
         //see process_ack - this removes frames from tx_buffer
         if (f->level != lvl || f->last_sent != 0) continue;
@@ -2650,7 +2706,7 @@ static void _drain_tx(YAWT_Q_Context_t *con, double now) {
           have_pn = 1;
         }
 
-        memcpy(payload + payload_len, f->wire_data, f->wire_len);
+        memcpy(payload + payload_len, frame_bytes, f->wire_len);
         payload_len += f->wire_len;
         found = 1;
 
@@ -2712,8 +2768,7 @@ static void _drain_tx(YAWT_Q_Context_t *con, double now) {
         pkt.extra.one_rtt.spin_bit = con->spin_bit;
       }
 
-      const uint8_t *wire_data;
-      int wire_len = YAWT_q_encode_packet(&pkt, con->crypto, &wire_data);
+      int wire_len = YAWT_q_encode_packet(&pkt, con->crypto, pkt_out, buf_n);
       if (wire_len < 0) {
         // Frames are already marked sent and accounted; there is no clean
         // rollback. Treat an encode failure as fatal for this connection.
@@ -2727,7 +2782,7 @@ static void _drain_tx(YAWT_Q_Context_t *con, double now) {
       size_t send_size = (size_t)wire_len;
       YAWT_Q_EventParam_t param;
       memset(&param, 0, sizeof(param));
-      param.P_EVT_TX.buf = wire_data;
+      param.P_EVT_TX.buf = pkt_out;
       param.P_EVT_TX.len = send_size;
       param.P_EVT_TX.peer = &con->peer_addr;
       param.P_EVT_TX.endpoint_user_data = con->endpoint_user_data;
@@ -2743,7 +2798,6 @@ out:
 
 // STREAM frame overhead: 1 type + 8 stream_id + 8 offset + 8 length = 25 bytes max
 #define YAWT_Q_STREAM_FRAME_OVERHEAD 25
-#define YAWT_Q_STREAM_CHUNK_MAX (YAWT_Q_MAX_FRAME_PAYLOAD_SHORT - YAWT_Q_STREAM_FRAME_OVERHEAD) // 1284
 
 // Shared TX-side setup for send_stream and reset_stream: validate the stream's
 // direction and the peer's stream limit, allocate metadata for this ID on
@@ -2821,19 +2875,25 @@ YAWT_Err_t YAWT_q_con_send_stream(YAWT_Q_Context_t *con, uint64_t stream_id,
   }
 
   /* The offset of iov[0] byte 0, i.e. the base of this whole write. The encoder
-   * adds iov_offset to it (src/quic.c:811), so it must NOT be the advancing
-   * tx_next_offset: that already contains the chunks queued so far, which put
-   * chunk k on the wire at 2*k*CHUNK and left gaps no retransmission fills.
+   * adds iov_offset to it, so it must NOT be the advancing tx_next_offset:
+   * that already contains the chunks queued so far, which put chunk k on the
+   * wire at 2*k*CHUNK and left gaps no retransmission fills.
    * C_BUGS_ADDRESSED.md #38; tests/test_fc_limits.c holds it. */
   uint64_t stream_base = SUD_META(sud)->tx_next_offset;
   size_t iov_pos = 0;
   while (iov_pos < total_len || (total_len == 0 && fin)) {
-    YAWT_Q_Frame_BufferedStream_t sf = {0};
+    size_t pkt = _calc_tx_udp_payload_size(con, 0);
+    if (pkt <= YAWT_Q_SHORT_HDR_OVERHEAD + YAWT_Q_STREAM_FRAME_OVERHEAD)
+      return YAWT_Q_ERR_INVALID_PARAM;
+    size_t chunk_max = pkt - YAWT_Q_SHORT_HDR_OVERHEAD - YAWT_Q_STREAM_FRAME_OVERHEAD;
+    uint8_t chunk_buf[chunk_max];
+    YAWT_Q_Frame_Stream_t sf;
     size_t new_iov_pos = 0;
     YAWT_Err_t err = YAWT_q_encode_frame_stream(iov, iov_count, iov_pos,
-                                                       YAWT_Q_STREAM_CHUNK_MAX,
+                                                       chunk_max,
                                                        stream_id, stream_base,
-                                                       fin, &sf, &new_iov_pos);
+                                                       fin, &sf, chunk_buf, sizeof(chunk_buf),
+                                                       &new_iov_pos);
     if (err != YAWT_Q_OK) return err;
 
     err = YAWT_q_enqueue_frame_stream(con, &sf);
@@ -2852,6 +2912,11 @@ YAWT_Err_t YAWT_q_con_send_stream(YAWT_Q_Context_t *con, uint64_t stream_id,
 
 uint32_t YAWT_q_con_stream_frames_in_flight(YAWT_Q_Context_t *con) {
   return con ? con->stats.cc.stream_in_flight : 0;
+}
+
+size_t YAWT_q_con_tx_frames_in_queue(YAWT_Q_Context_t *con) {
+  ANB_Slab_t *slab = con ? con->tx_buffer : NULL;
+  return slab ? ANB_slab_item_count(slab) : 0;
 }
 
 const YAWT_Q_ConnectionStats_t *YAWT_q_con_get_stats(const YAWT_Q_Context_t *con) {
@@ -3023,8 +3088,8 @@ static void _maint_retransmit(YAWT_Q_Context_t *con, double now) {
   uint8_t *item;
 
   while ((item = ANB_slab_peek_item_iter(con->tx_buffer, &iter, &item_size)) != NULL) {
-    if (item_size < sizeof(YAWT_Q_WireFrame_t)) continue;
-    YAWT_Q_WireFrame_t *f = (YAWT_Q_WireFrame_t *)item;
+    YAWT_Q_WireFrame_t *f = NULL;
+    if (!YAWT_q_wire_item(item, item_size, &f, NULL)) continue;
     if (f->last_sent == 0) continue; //only consider frames currently in flight
 
     // RFC 9001 §4.9.2: After handshake completion, endpoints discard Handshake keys.
@@ -3075,7 +3140,8 @@ static bool _stream_tx_pending(YAWT_Q_Context_t *con, uint64_t stream_id) {
   size_t item_size;
   uint8_t *item;
   while ((item = ANB_slab_peek_item_iter(con->tx_buffer, &iter, &item_size)) != NULL) {
-    YAWT_Q_WireFrame_t *f = (YAWT_Q_WireFrame_t *)item;
+    YAWT_Q_WireFrame_t *f = NULL;
+    if (!YAWT_q_wire_item(item, item_size, &f, NULL)) continue;
     if (f->stream_id != stream_id) continue;
     if (f->type == YAWT_Q_FRAME_STREAM || f->type == YAWT_Q_FRAME_RESET_STREAM) return true;
   }
@@ -3091,10 +3157,13 @@ static void _maint_drop_dead_rx(YAWT_Q_Context_t *con) {
   size_t item_size;
   uint8_t *item;
   while ((item = ANB_slab_peek_item_iter(con->stream_rx, &iter, &item_size)) != NULL) {
-    if (item_size != sizeof(YAWT_Q_Frame_BufferedStream_t)) continue;
-    YAWT_Q_Frame_BufferedStream_t *bf = (YAWT_Q_Frame_BufferedStream_t *)item;
+    YAWT_Q_Frame_Stream_t hdr;
+    if (!_rx_reorder_view(item, item_size, &hdr)) {
+      ANB_slab_pop_item(con->stream_rx, &iter);
+      continue;
+    }
     YAWT_Q_StreamUserData_t *sud =
-        _stream_meta_find(con->streams.userdata, bf->frame.stream_id);
+        _stream_meta_find(con->streams.userdata, hdr.stream_id);
     YAWT_Q_Stream_t *m = sud ? SUD_META(sud) : NULL;
     if (!m || m->close_time >= 0.0 || !_stream_should_rx(m)) {
       ANB_slab_pop_item(con->stream_rx, &iter);
@@ -3112,8 +3181,8 @@ static void _maint_drop_dead_tx(YAWT_Q_Context_t *con) {
   size_t item_size;
   uint8_t *item;
   while ((item = ANB_slab_peek_item_iter(con->tx_buffer, &iter, &item_size)) != NULL) {
-    if (item_size != sizeof(YAWT_Q_WireFrame_t)) continue;
-    YAWT_Q_WireFrame_t *f = (YAWT_Q_WireFrame_t *)item;
+    YAWT_Q_WireFrame_t *f = NULL;
+    if (!YAWT_q_wire_item(item, item_size, &f, NULL)) continue;
     if (f->type != YAWT_Q_FRAME_STREAM &&
         f->type != YAWT_Q_FRAME_STREAM_DATA_BLOCKED) continue;
     YAWT_Q_StreamUserData_t *sud =

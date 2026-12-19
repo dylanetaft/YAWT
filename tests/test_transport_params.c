@@ -116,6 +116,7 @@ static void test_tp_accepts_valid_client_params(void) {
   TEST_ASSERT_EQUAL_UINT64(8, fc.max_streams_uni);
   TEST_ASSERT_TRUE(fc.disable_active_migration);
   TEST_ASSERT_EQUAL_UINT64(1200, fc.max_datagram_frame_size);
+  TEST_ASSERT_EQUAL_UINT64(0, fc.max_udp_payload_size);
 }
 
 static void test_tp_accepts_valid_server_params(void) {
@@ -216,6 +217,14 @@ static void assert_u64_range(uint64_t id, uint64_t valid, uint64_t invalid) {
 
 static void test_tp_range_max_udp_payload_size(void) {
   assert_u64_range(TP_MAX_UDP_PAYLOAD_SIZE, 1200, 1199);
+
+  YAWT_Q_TpContext_t ctx = make_ctx(YAWT_Q_ROLE_CLIENT, false);
+  uint8_t buf[256];
+  size_t off = add_u64(buf, add_cid_base(buf, 0, &ctx), TP_MAX_UDP_PAYLOAD_SIZE, 1200);
+  YAWT_Q_FlowControl_t fc;
+  TEST_ASSERT_EQUAL_INT(YAWT_Q_OK,
+                        YAWT_q_crypto_decode_transport_params(buf, off, &ctx, &fc));
+  TEST_ASSERT_EQUAL_UINT64(1200, fc.max_udp_payload_size);
 }
 
 static void test_tp_range_ack_delay_exponent(void) {

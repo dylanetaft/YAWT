@@ -207,12 +207,30 @@ YAWT_Err_t YAWT_q_con_send_stream(YAWT_Q_Context_t *con, uint64_t stream_id,
  * @brief STREAM frames sent and not yet ACKed on this connection.
  * @param con The QUIC connection.
  * @return In-flight STREAM frame count, or 0 if @p con is NULL.
- * @note Usable as a backpressure signal: send_stream() always queues
- *       immediately, so a producer faster than the peer's ACK clock should
- *       pause queueing while this count is high. The count falls as ACKs
+ * @note ACK-clock signal, not a slab bound. send_stream() always queues
+ *       the whole write immediately. This count is STREAM frames with
+ *       last_sent != 0; it does not include frames the congestion window
+ *       or flow control is still holding. Pausing only while this count
+ *       is high does not bound the TX slab. Use
+ *       YAWT_q_con_tx_frames_in_queue() for that. The count falls as ACKs
  *       retire frames.
  */
 uint32_t YAWT_q_con_stream_frames_in_flight(YAWT_Q_Context_t *con);
+
+/**
+ * @ingroup QUIC_Connection
+ * @brief Live frames occupying this connection's TX slab.
+ * @param con The QUIC connection.
+ * @return Number of frames in the TX slab, or 0 if @p con is NULL.
+ * @note Occupancy signal, distinct from YAWT_q_con_stream_frames_in_flight().
+ *       Counts every live tx_buffer item: unsent frames and frames sent but
+ *       not yet ACKed, of every type. ACK frames are removed at send and are
+ *       not counted. The count falls when a frame is retired (ACK, one-shot
+ *       pop, or a dead-frame drop), not when it is put on the wire.
+ *       send_stream() does not consult this and still queues the whole write.
+ *       A producer bounds the slab by pausing while this count is high.
+ */
+size_t YAWT_q_con_tx_frames_in_queue(YAWT_Q_Context_t *con);
 
 /**
  * @ingroup QUIC_Connection

@@ -101,13 +101,15 @@ typedef struct {
 /**
  * @ingroup QUIC_Wire
  * @brief Generic frame struct for tx_buffer — wire-ready, self-contained.
- * @note Lifetime: produced by the YAWT_q_enqueue_frame_* encoders, which push a
- *       copy into con->tx_buffer (a slab). con_rx(), flush_tx(), and
- *       con_maintain() pack these into packets and send them (EVT_TX);
- *       con_maintain() retransmits and expires them. Owned by the
- *       slab for its lifetime; the enqueuing caller keeps no reference.
- *       Ownership: `wire_data` is a complete, self-contained copy of the encoded
- *       frame — no pointers into caller memory survive here.
+ * @note Lifetime: produced by the YAWT_q_enqueue_frame_* encoders. The slab item
+ *       is this header followed by wire_len encoded bytes. con_rx(), flush_tx(),
+ *       and con_maintain() pack those bytes into packets and send them (EVT_TX);
+ *       con_maintain() retransmits and expires the item. Owned by the slab for
+ *       its lifetime; the enqueuing caller keeps no reference.
+ *       Ownership: `wire_data` is borrowed while the enqueue call encodes into a
+ *       caller buffer. The copy stored in the slab is not a pointer: the slab
+ *       moves items. A reader points at the bytes after the header of the item
+ *       it just peeked, and does not follow the stored pointer.
  */
 typedef struct {
   YAWT_Q_Frame_Type_t type;
@@ -127,10 +129,29 @@ typedef struct {
   double last_sent;                 // ev_now() timestamp of last send (0 = needs (re)sending)
   uint32_t retransmit_count;        // retransmits so far; next wait is 4 * SRTT * (count + 1)
 
-  // Wire-encoded frame data
+  // Wire-encoded frame data. In a slab item the bytes follow this header.
   size_t wire_len;
-  uint8_t wire_data[YAWT_Q_MAX_PKT_SIZE];
+  uint8_t *wire_data;
 } YAWT_Q_WireFrame_t;
+
+/**
+ * @internal
+ * @brief Header of a tx_buffer item, and the encoded bytes that follow it.
+ * @param item Slab item from a peek.
+ * @param item_size Size returned with that peek.
+ * @param hdr Receives a pointer at the in-place header. May be NULL.
+ * @param bytes Receives item + sizeof(header). May be NULL. Not the stored pointer.
+ * @return 1 if the item is a header plus wire_len bytes, else 0.
+ */
+static inline int YAWT_q_wire_item(uint8_t *item, size_t item_size,
+                                   YAWT_Q_WireFrame_t **hdr, uint8_t **bytes) {
+  if (!item || item_size < sizeof(YAWT_Q_WireFrame_t)) return 0;
+  YAWT_Q_WireFrame_t *f = (YAWT_Q_WireFrame_t *)item;
+  if (f->wire_len > item_size - sizeof(*f)) return 0;
+  if (hdr) *hdr = f;
+  if (bytes) *bytes = item + sizeof(*f);
+  return 1;
+}
 
 /**
  * @ingroup QUIC_Connection
@@ -215,24 +236,28 @@ int YAWT_q_encode_frame_padding(uint8_t *buf, size_t buf_len, size_t pad_len);
 /**
  * @internal
  * @ingroup QUIC_Internal
- * @brief Encode a STREAM frame from scatter/gather buffers into a BufferedStream.
+ * @brief Copy one STREAM chunk out of scatter/gather buffers.
  * @param iov Scatter/gather buffer array.
  * @param iov_count Number of elements in iov.
  * @param iov_offset Current byte index into the iov array.
- * @param max_chunk_size Maximum bytes to copy into this frame.
+ * @param max_chunk_size Maximum bytes to copy into this frame. Must be <= @p out_data_cap.
  * @param stream_id The target stream ID.
  * @param initial_stream_offset The stream offset corresponding to iov[0] byte 0.
  * @param set_fin If nonzero, set FIN on the last chunk (when iov_offset + chunk_len reaches end of iov).
- * @param out Output buffered stream frame. All frame fields and data are populated.
+ * @param out Output frame. Fields are filled. @c data points at @p out_data.
+ * @param out_data Caller storage for the chunk bytes. May be NULL only when the chunk is empty.
+ * @param out_data_cap Bytes available at @p out_data.
  * @param out_iov_offset Receives the updated iov byte index after copying.
  * @return YAWT_Q_OK on success, or an error code.
  * @note Does NOT touch tx_buffer. Caller is responsible for enqueueing the result.
+ *       @p out->data is borrowed from @p out_data for the caller's lifetime of that buffer.
  */
 YAWT_Err_t YAWT_q_encode_frame_stream(const YAWT_Q_IoVec_t *iov, int iov_count,
                                              size_t iov_offset, size_t max_chunk_size,
                                              uint64_t stream_id, uint64_t initial_stream_offset,
                                              int set_fin,
-                                             YAWT_Q_Frame_BufferedStream_t *out,
+                                             YAWT_Q_Frame_Stream_t *out,
+                                             uint8_t *out_data, size_t out_data_cap,
                                              size_t *out_iov_offset);
 
 /**
@@ -267,12 +292,12 @@ YAWT_Err_t YAWT_q_enqueue_frame_ack(YAWT_Q_Context_t *con);
  * @ingroup QUIC_Internal
  * @brief Encode a STREAM frame and push to tx_buffer.
  * @param con The QUIC connection.
- * @param frame The STREAM frame to encode.
+ * @param frame The STREAM frame to encode. @c data is borrowed for the call.
  * @return YAWT_ERR_OK on success, or an error code.
  * @note Level: APPLICATION only. Ownership: copies frame->data into the queued WireFrame.
  */
 YAWT_Err_t YAWT_q_enqueue_frame_stream(YAWT_Q_Context_t *con,
-                                             const YAWT_Q_Frame_BufferedStream_t *frame);
+                                             const YAWT_Q_Frame_Stream_t *frame);
 
 /**
  * @internal
@@ -430,15 +455,16 @@ typedef struct YAWT_Q_Crypto_t YAWT_Q_Crypto_t;
  * @ingroup QUIC_Internal
  * @brief Encode + encrypt a packet.
  * @param pkt The packet to encode.
- * @param crypto The crypto context.
- * @param out_buf Pointer to receive the output buffer.
+ * @param crypto The crypto context. NULL for Retry, which is not encrypted.
+ * @param out Caller buffer for the datagram. Overwritten. Not retained.
+ * @param out_cap Bytes available at @p out.
  * @return Total wire bytes (including AEAD tag), or negative on error.
- * @warning Transience: *out_buf points to a STATIC internal buffer, overwritten by the
- *          next encode call. Consume/copy it before encoding again.
+ * @warning Transience: @p out is the caller's. An EVT_TX handler must send or
+ *          copy it before returning; the next packet in the same drain reuses it.
  */
 int YAWT_q_encode_packet(YAWT_Q_Packet_t *pkt,
                           YAWT_Q_Crypto_t *crypto,
-                          const uint8_t **out_buf);
+                          uint8_t *out, size_t out_cap);
 
 /**
  * @ingroup QUIC_Wire

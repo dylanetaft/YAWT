@@ -6,8 +6,6 @@
 #include "corpus.h"
 #include "impl/quic_types.h"
 
-static uint8_t _encode_buf[YAWT_Q_MAX_PKT_SIZE];
-
 void YAWT_q_varint_decode(YAWT_Q_ReadCursor_t *rc, uint64_t *out) {
   if (rc->err != YAWT_Q_OK) return;
   if (rc->cursor >= rc->len) { rc->err = YAWT_Q_ERR_SHORT_BUFFER; return; }
@@ -302,36 +300,36 @@ static void _parse_pkt_1rtt(YAWT_Q_ReadCursor_t *rc, YAWT_Q_Packet_t *pkt) {
   _parse_common(rc, pkt, pkt_start, rc->len);
 }
 
-// --- Encode helpers (write into file-static _encode_buf) ---
+// --- Encode helpers (write into the caller buffer) ---
 
-static int _encode_long_header(const YAWT_Q_Packet_t *pkt, uint8_t long_packet_type,
-                                uint8_t type_bits, size_t *cursor) {
+static int _encode_long_header(uint8_t *buf, size_t cap, const YAWT_Q_Packet_t *pkt,
+                                uint8_t long_packet_type, uint8_t type_bits, size_t *cursor) {
   size_t c = *cursor;
 
   // Byte 0
-  if (c + 1 > YAWT_Q_MAX_PKT_SIZE) return -1;
-  _encode_buf[c++] = (1 << 7) | (1 << 6) |
-                     (long_packet_type << 4) | (type_bits & 0x0f);
+  if (c + 1 > cap) return -1;
+  buf[c++] = (1 << 7) | (1 << 6) |
+             (long_packet_type << 4) | (type_bits & 0x0f);
 
   // Version (4 bytes big-endian)
-  if (c + 4 > YAWT_Q_MAX_PKT_SIZE) return -1;
-  _encode_buf[c++] = (uint8_t)(pkt->version >> 24);
-  _encode_buf[c++] = (uint8_t)(pkt->version >> 16);
-  _encode_buf[c++] = (uint8_t)(pkt->version >> 8);
-  _encode_buf[c++] = (uint8_t)(pkt->version);
+  if (c + 4 > cap) return -1;
+  buf[c++] = (uint8_t)(pkt->version >> 24);
+  buf[c++] = (uint8_t)(pkt->version >> 16);
+  buf[c++] = (uint8_t)(pkt->version >> 8);
+  buf[c++] = (uint8_t)(pkt->version);
 
   // DCID
   if (pkt->dest_cid.len > sizeof(pkt->dest_cid.id)) return -1;
-  if (c + 1 + pkt->dest_cid.len > YAWT_Q_MAX_PKT_SIZE) return -1;
-  _encode_buf[c++] = pkt->dest_cid.len;
-  memcpy(_encode_buf + c, pkt->dest_cid.id, pkt->dest_cid.len);
+  if (c + 1 + pkt->dest_cid.len > cap) return -1;
+  buf[c++] = pkt->dest_cid.len;
+  memcpy(buf + c, pkt->dest_cid.id, pkt->dest_cid.len);
   c += pkt->dest_cid.len;
 
   // SCID
   if (pkt->src_cid.len > sizeof(pkt->src_cid.id)) return -1;
-  if (c + 1 + pkt->src_cid.len > YAWT_Q_MAX_PKT_SIZE) return -1;
-  _encode_buf[c++] = pkt->src_cid.len;
-  memcpy(_encode_buf + c, pkt->src_cid.id, pkt->src_cid.len);
+  if (c + 1 + pkt->src_cid.len > cap) return -1;
+  buf[c++] = pkt->src_cid.len;
+  memcpy(buf + c, pkt->src_cid.id, pkt->src_cid.len);
   c += pkt->src_cid.len;
 
   *cursor = c;
@@ -341,24 +339,25 @@ static int _encode_long_header(const YAWT_Q_Packet_t *pkt, uint8_t long_packet_t
 /* pad_to_1200: client Initials, and server Initials that are ack-eliciting, must
  * fill the datagram to 1200 (RFC 9000 §14.1). A server Initial whose only frame
  * is CONNECTION_CLOSE is not ack-eliciting, so the caller passes 0. */
-static int _encode_pkt_initial(YAWT_Q_Packet_t *pkt, size_t *written, int pad_to_1200) {
+static int _encode_pkt_initial(YAWT_Q_Packet_t *pkt, uint8_t *buf, size_t cap,
+                               size_t *written, int pad_to_1200) {
   size_t cursor = 0;
   uint64_t n;
   YAWT_Err_t err;
 
   uint8_t type_bits = (pkt->reserved << 2) | ((pkt->packet_number_length - 1) & 3);
-  if (_encode_long_header(pkt, YAWT_Q_PKT_INITIAL, type_bits, &cursor) < 0) return -1;
+  if (_encode_long_header(buf, cap, pkt, YAWT_Q_PKT_INITIAL, type_bits, &cursor) < 0) return -1;
 
   // Token Length (varint)
-  err = YAWT_q_varint_encode(pkt->extra.initial.token_len, _encode_buf + cursor,
-                       YAWT_Q_MAX_PKT_SIZE - cursor, &n);
+  err = YAWT_q_varint_encode(pkt->extra.initial.token_len, buf + cursor,
+                       cap - cursor, &n);
   if (err != YAWT_Q_OK) return -1;
   cursor += n;
 
   // Token
   if (pkt->extra.initial.token_len > 0) {
-    if (cursor + pkt->extra.initial.token_len > YAWT_Q_MAX_PKT_SIZE) return -1;
-    memcpy(_encode_buf + cursor, pkt->extra.initial.token, pkt->extra.initial.token_len);
+    if (cursor + pkt->extra.initial.token_len > cap) return -1;
+    memcpy(buf + cursor, pkt->extra.initial.token, pkt->extra.initial.token_len);
     cursor += pkt->extra.initial.token_len;
   }
 
@@ -372,171 +371,171 @@ static int _encode_pkt_initial(YAWT_Q_Packet_t *pkt, size_t *written, int pad_to
 
   // Length (varint): pkt_num_len + payload_len + padding + 16 (AEAD tag)
   uint64_t wire_len = pkt->packet_number_length + pkt->payload_len + padding_len + 16;
-  err = YAWT_q_varint_encode(wire_len, _encode_buf + cursor, YAWT_Q_MAX_PKT_SIZE - cursor, &n);
+  err = YAWT_q_varint_encode(wire_len, buf + cursor, cap - cursor, &n);
   if (err != YAWT_Q_OK) return -1;
   cursor += n;
 
   pkt->pn_offset = cursor;
 
   // Packet Number (big-endian)
-  if (cursor + pkt->packet_number_length > YAWT_Q_MAX_PKT_SIZE) return -1;
+  if (cursor + pkt->packet_number_length > cap) return -1;
   for (uint8_t i = 0; i < pkt->packet_number_length; i++) {
-    _encode_buf[cursor + i] = (uint8_t)(pkt->packet_num >> (8 * (pkt->packet_number_length - 1 - i)));
+    buf[cursor + i] = (uint8_t)(pkt->packet_num >> (8 * (pkt->packet_number_length - 1 - i)));
   }
   cursor += pkt->packet_number_length;
 
   // Payload
   if (pkt->payload_len > 0) {
-    if (cursor + pkt->payload_len > YAWT_Q_MAX_PKT_SIZE) return -1;
-    memcpy(_encode_buf + cursor, pkt->payload, pkt->payload_len);
+    if (cursor + pkt->payload_len > cap) return -1;
+    memcpy(buf + cursor, pkt->payload, pkt->payload_len);
     cursor += pkt->payload_len;
   }
 
   // PADDING frames
   if (padding_len > 0) {
-    int pad = YAWT_q_encode_frame_padding(_encode_buf + cursor,
-                                           YAWT_Q_MAX_PKT_SIZE - cursor, padding_len);
+    int pad = YAWT_q_encode_frame_padding(buf + cursor, cap - cursor, padding_len);
     if (pad < 0) return -1;
     cursor += pad;
   }
 
   // AEAD tag space
-  if (cursor + 16 > YAWT_Q_MAX_PKT_SIZE) return -1;
-  memset(_encode_buf + cursor, 0, 16);
+  if (cursor + 16 > cap) return -1;
+  memset(buf + cursor, 0, 16);
   cursor += 16;
 
   *written = cursor;
   return 0;
 }
 
-static int _encode_pkt_0rtt(YAWT_Q_Packet_t *pkt, size_t *written) {
+static int _encode_pkt_0rtt(YAWT_Q_Packet_t *pkt, uint8_t *buf, size_t cap, size_t *written) {
   size_t cursor = 0;
   uint64_t n;
   YAWT_Err_t err;
 
   uint8_t type_bits = (pkt->reserved << 2) | ((pkt->packet_number_length - 1) & 3);
-  if (_encode_long_header(pkt, YAWT_Q_PKT_0RTT, type_bits, &cursor) < 0) return -1;
+  if (_encode_long_header(buf, cap, pkt, YAWT_Q_PKT_0RTT, type_bits, &cursor) < 0) return -1;
 
   // Length (varint): pkt_num_len + payload_len + 16 (AEAD tag)
   uint64_t wire_len = pkt->packet_number_length + pkt->payload_len + 16;
-  err = YAWT_q_varint_encode(wire_len, _encode_buf + cursor, YAWT_Q_MAX_PKT_SIZE - cursor, &n);
+  err = YAWT_q_varint_encode(wire_len, buf + cursor, cap - cursor, &n);
   if (err != YAWT_Q_OK) return -1;
   cursor += n;
 
   pkt->pn_offset = cursor;
 
   // Packet Number (big-endian)
-  if (cursor + pkt->packet_number_length > YAWT_Q_MAX_PKT_SIZE) return -1;
+  if (cursor + pkt->packet_number_length > cap) return -1;
   for (uint8_t i = 0; i < pkt->packet_number_length; i++) {
-    _encode_buf[cursor + i] = (uint8_t)(pkt->packet_num >> (8 * (pkt->packet_number_length - 1 - i)));
+    buf[cursor + i] = (uint8_t)(pkt->packet_num >> (8 * (pkt->packet_number_length - 1 - i)));
   }
   cursor += pkt->packet_number_length;
 
   // Payload + AEAD tag space
-  if (cursor + pkt->payload_len + 16 > YAWT_Q_MAX_PKT_SIZE) return -1;
+  if (cursor + pkt->payload_len + 16 > cap) return -1;
   if (pkt->payload_len > 0) {
-    memcpy(_encode_buf + cursor, pkt->payload, pkt->payload_len);
+    memcpy(buf + cursor, pkt->payload, pkt->payload_len);
     cursor += pkt->payload_len;
   }
-  memset(_encode_buf + cursor, 0, 16);
+  memset(buf + cursor, 0, 16);
   cursor += 16;
 
   *written = cursor;
   return 0;
 }
 
-static int _encode_pkt_handshake(YAWT_Q_Packet_t *pkt, size_t *written) {
+static int _encode_pkt_handshake(YAWT_Q_Packet_t *pkt, uint8_t *buf, size_t cap, size_t *written) {
   size_t cursor = 0;
   uint64_t n;
   YAWT_Err_t err;
 
   uint8_t type_bits = (pkt->reserved << 2) | ((pkt->packet_number_length - 1) & 3);
-  if (_encode_long_header(pkt, YAWT_Q_PKT_HANDSHAKE, type_bits, &cursor) < 0) return -1;
+  if (_encode_long_header(buf, cap, pkt, YAWT_Q_PKT_HANDSHAKE, type_bits, &cursor) < 0) return -1;
 
   // Length (varint): pkt_num_len + payload_len + 16 (AEAD tag)
   uint64_t wire_len = pkt->packet_number_length + pkt->payload_len + 16;
-  err = YAWT_q_varint_encode(wire_len, _encode_buf + cursor, YAWT_Q_MAX_PKT_SIZE - cursor, &n);
+  err = YAWT_q_varint_encode(wire_len, buf + cursor, cap - cursor, &n);
   if (err != YAWT_Q_OK) return -1;
   cursor += n;
 
   pkt->pn_offset = cursor;
 
   // Packet Number (big-endian)
-  if (cursor + pkt->packet_number_length > YAWT_Q_MAX_PKT_SIZE) return -1;
+  if (cursor + pkt->packet_number_length > cap) return -1;
   for (uint8_t i = 0; i < pkt->packet_number_length; i++) {
-    _encode_buf[cursor + i] = (uint8_t)(pkt->packet_num >> (8 * (pkt->packet_number_length - 1 - i)));
+    buf[cursor + i] = (uint8_t)(pkt->packet_num >> (8 * (pkt->packet_number_length - 1 - i)));
   }
   cursor += pkt->packet_number_length;
 
   // Payload + AEAD tag space
-  if (cursor + pkt->payload_len + 16 > YAWT_Q_MAX_PKT_SIZE) return -1;
+  if (cursor + pkt->payload_len + 16 > cap) return -1;
   if (pkt->payload_len > 0) {
-    memcpy(_encode_buf + cursor, pkt->payload, pkt->payload_len);
+    memcpy(buf + cursor, pkt->payload, pkt->payload_len);
     cursor += pkt->payload_len;
   }
-  memset(_encode_buf + cursor, 0, 16);
+  memset(buf + cursor, 0, 16);
   cursor += 16;
 
   *written = cursor;
   return 0;
 }
 
-static int _encode_pkt_retry(const YAWT_Q_Packet_t *pkt, size_t *written) {
+static int _encode_pkt_retry(const YAWT_Q_Packet_t *pkt, uint8_t *buf, size_t cap,
+                             size_t *written) {
   size_t cursor = 0;
 
   uint8_t type_bits = pkt->reserved & 0x0f;
-  if (_encode_long_header(pkt, YAWT_Q_PKT_RETRY, type_bits, &cursor) < 0) return -1;
+  if (_encode_long_header(buf, cap, pkt, YAWT_Q_PKT_RETRY, type_bits, &cursor) < 0) return -1;
 
   // Token. The integrity tag covers these bytes, so it is computed after
   // they are written, not copied from the caller. odcid is send-only.
   if (pkt->extra.retry.token_len > 0) {
     if (!pkt->extra.retry.token) return -1;
-    if (cursor + pkt->extra.retry.token_len > YAWT_Q_MAX_PKT_SIZE) return -1;
-    memcpy(_encode_buf + cursor, pkt->extra.retry.token, pkt->extra.retry.token_len);
+    if (cursor + pkt->extra.retry.token_len > cap) return -1;
+    memcpy(buf + cursor, pkt->extra.retry.token, pkt->extra.retry.token_len);
     cursor += pkt->extra.retry.token_len;
   }
 
-  if (cursor + 16 > YAWT_Q_MAX_PKT_SIZE) return -1;
+  if (cursor + 16 > cap) return -1;
   uint8_t tag[16];
-  if (YAWT_q_crypto_retry_integrity_tag(_encode_buf, cursor, &pkt->extra.retry.odcid, tag) < 0)
+  if (YAWT_q_crypto_retry_integrity_tag(buf, cursor, &pkt->extra.retry.odcid, tag) < 0)
     return -1;
-  memcpy(_encode_buf + cursor, tag, 16);
+  memcpy(buf + cursor, tag, 16);
   cursor += 16;
 
   *written = cursor;
   return 0;
 }
 
-static int _encode_pkt_1rtt(YAWT_Q_Packet_t *pkt, size_t *written) {
+static int _encode_pkt_1rtt(YAWT_Q_Packet_t *pkt, uint8_t *buf, size_t cap, size_t *written) {
   size_t cursor = 0;
 
   // Byte 0
-  if (cursor + 1 > YAWT_Q_MAX_PKT_SIZE) return -1;
-  _encode_buf[cursor++] = (0 << 7) | (1 << 6) | (pkt->extra.one_rtt.spin_bit << 5) |
-                           (pkt->reserved << 3) | (pkt->extra.one_rtt.key_phase << 2) |
-                           ((pkt->packet_number_length - 1) & 3);
+  if (cursor + 1 > cap) return -1;
+  buf[cursor++] = (0 << 7) | (1 << 6) | (pkt->extra.one_rtt.spin_bit << 5) |
+                  (pkt->reserved << 3) | (pkt->extra.one_rtt.key_phase << 2) |
+                  ((pkt->packet_number_length - 1) & 3);
 
   // DCID
-  if (cursor + pkt->dest_cid.len > YAWT_Q_MAX_PKT_SIZE) return -1;
-  memcpy(_encode_buf + cursor, pkt->dest_cid.id, pkt->dest_cid.len);
+  if (cursor + pkt->dest_cid.len > cap) return -1;
+  memcpy(buf + cursor, pkt->dest_cid.id, pkt->dest_cid.len);
   cursor += pkt->dest_cid.len;
 
   pkt->pn_offset = cursor;
 
   // Packet Number (big-endian)
-  if (cursor + pkt->packet_number_length > YAWT_Q_MAX_PKT_SIZE) return -1;
+  if (cursor + pkt->packet_number_length > cap) return -1;
   for (uint8_t i = 0; i < pkt->packet_number_length; i++) {
-    _encode_buf[cursor + i] = (uint8_t)(pkt->packet_num >> (8 * (pkt->packet_number_length - 1 - i)));
+    buf[cursor + i] = (uint8_t)(pkt->packet_num >> (8 * (pkt->packet_number_length - 1 - i)));
   }
   cursor += pkt->packet_number_length;
 
   // Payload + AEAD tag space
-  if (cursor + pkt->payload_len + 16 > YAWT_Q_MAX_PKT_SIZE) return -1;
+  if (cursor + pkt->payload_len + 16 > cap) return -1;
   if (pkt->payload_len > 0) {
-    memcpy(_encode_buf + cursor, pkt->payload, pkt->payload_len);
+    memcpy(buf + cursor, pkt->payload, pkt->payload_len);
     cursor += pkt->payload_len;
   }
-  memset(_encode_buf + cursor, 0, 16);
+  memset(buf + cursor, 0, 16);
   cursor += 16;
 
   *written = cursor;
@@ -804,13 +803,15 @@ YAWT_Err_t YAWT_q_encode_frame_stream(const YAWT_Q_IoVec_t *iov, int iov_count,
                                              size_t iov_offset, size_t max_chunk_size,
                                              uint64_t stream_id, uint64_t initial_stream_offset,
                                              int set_fin,
-                                             YAWT_Q_Frame_BufferedStream_t *out,
+                                             YAWT_Q_Frame_Stream_t *out,
+                                             uint8_t *out_data, size_t out_data_cap,
                                              size_t *out_iov_offset) {
   if (!iov && iov_count > 0) return YAWT_Q_ERR_INVALID_PARAM;
   if (iov_count < 0) return YAWT_Q_ERR_INVALID_PARAM;
   if (!out) return YAWT_Q_ERR_INVALID_PARAM;
   if (!out_iov_offset) return YAWT_Q_ERR_INVALID_PARAM;
-  if (max_chunk_size > YAWT_Q_MAX_PKT_SIZE) return YAWT_Q_ERR_INVALID_PARAM;
+  if (max_chunk_size > out_data_cap) return YAWT_Q_ERR_INVALID_PARAM;
+  if (max_chunk_size > 0 && !out_data) return YAWT_Q_ERR_INVALID_PARAM;
 
   size_t total_len = 0;
   for (int i = 0; i < iov_count; i++) {
@@ -825,16 +826,16 @@ YAWT_Err_t YAWT_q_encode_frame_stream(const YAWT_Q_IoVec_t *iov, int iov_count,
 
   memset(out, 0, sizeof(*out));
 
-  out->frame.stream_id = stream_id;
+  out->stream_id = stream_id;
 
-  // c_bidi: 0x00, s_bidi: 0x01, c_uni: 0x02, s_uni: 0x03 
-  out->frame.stream_type = (YAWT_Q_Stream_Type_t)(stream_id & 0x03);
+  // c_bidi: 0x00, s_bidi: 0x01, c_uni: 0x02, s_uni: 0x03
+  out->stream_type = (YAWT_Q_Stream_Type_t)(stream_id & 0x03);
   uint64_t stream_offset = initial_stream_offset + iov_offset;
-  out->frame.offset = stream_offset;
-  out->frame.off = (stream_offset > 0) ? 1 : 0;
-  out->frame.len_present = 1;
-  out->frame.data_len = chunk_len;
-  out->frame.fin = (set_fin && (iov_offset + chunk_len >= total_len)) ? 1 : 0;
+  out->offset = stream_offset;
+  out->off = (stream_offset > 0) ? 1 : 0;
+  out->len_present = 1;
+  out->data_len = chunk_len;
+  out->fin = (set_fin && (iov_offset + chunk_len >= total_len)) ? 1 : 0;
 
   size_t dst_off = 0;
   size_t cur_iov_idx = 0;
@@ -854,7 +855,7 @@ YAWT_Err_t YAWT_q_encode_frame_stream(const YAWT_Q_IoVec_t *iov, int iov_count,
     size_t avail = iov[cur_iov_idx].len - cur_iov_off;
     size_t need = chunk_len - dst_off;
     size_t copy = (avail < need) ? avail : need;
-    memcpy(out->data + dst_off, iov[cur_iov_idx].buf + cur_iov_off, copy);
+    memcpy(out_data + dst_off, iov[cur_iov_idx].buf + cur_iov_off, copy);
     dst_off += copy;
     cur_iov_off += copy;
     if (cur_iov_off >= iov[cur_iov_idx].len) {
@@ -863,80 +864,102 @@ YAWT_Err_t YAWT_q_encode_frame_stream(const YAWT_Q_IoVec_t *iov, int iov_count,
     }
   }
 
-  out->frame.data = out->data;
+  out->data = out_data;
 
   *out_iov_offset = iov_offset + chunk_len;
 
   return YAWT_Q_OK;
 }
 
+/* Control frames are a type byte plus a few varints. 32 covers the worst of those. */
+#define YAWT_Q_CTRL_WIRE_MAX 32
+
+static YAWT_Err_t _tx_push(YAWT_Q_Context_t *con, const YAWT_Q_WireFrame_t *f) {
+  if (!con || !con->tx_buffer || !f) return YAWT_Q_ERR_INVALID_PARAM;
+  if (f->wire_len > 0 && !f->wire_data) return YAWT_Q_ERR_INVALID_PARAM;
+  size_t n = sizeof(*f) + f->wire_len;
+  uint8_t *slot = ANB_slab_alloc_item(con->tx_buffer, n);
+  if (!slot) return YAWT_Q_ERR_ALLOC;
+  YAWT_Q_WireFrame_t *hdr = (YAWT_Q_WireFrame_t *)slot;
+  *hdr = *f;
+  hdr->wire_data = NULL;
+  if (f->wire_len > 0)
+    memcpy(slot + sizeof(*hdr), f->wire_data, f->wire_len);
+  if (f->level < 4) con->tx_level_dirty[f->level] = true;
+  return YAWT_Q_OK;
+}
+
 YAWT_Err_t YAWT_q_enqueue_frame_crypto(YAWT_Q_Context_t *con, uint8_t level,
                                              const YAWT_Q_Frame_Crypto_t *frame) {
-  ANB_Slab_t *queue = con->tx_buffer;
-  YAWT_Q_WireFrame_t f;
-  memset(&f, 0, sizeof(f));
+  if (!con || !frame) return YAWT_Q_ERR_INVALID_PARAM;
+  /* Handshake chunks stay inside this constant. A 1-RTT chunk at the
+   * 1350 tx_pkt_size also fits. A later raise of tx_pkt_size must widen
+   * this buffer before level-3 CRYPTO is chunked to that size. */
+  uint8_t raw[YAWT_Q_DEFAULT_PKT_SIZE];
+  YAWT_Q_WireFrame_t f = {0};
+  f.wire_data = raw;
+  size_t cap = sizeof(raw);
 
   size_t cursor = 0;
   uint64_t n;
   YAWT_Err_t err;
 
   // Frame type 0x06
-  if (cursor + 1 > YAWT_Q_MAX_PKT_SIZE) return YAWT_Q_ERR_SHORT_BUFFER;
-  f.wire_data[cursor++] = 0x06;
+  if (cursor + 1 > cap) return YAWT_Q_ERR_SHORT_BUFFER;
+  raw[cursor++] = 0x06;
 
   // Offset (varint)
-  err = YAWT_q_varint_encode(frame->offset, f.wire_data + cursor, YAWT_Q_MAX_PKT_SIZE - cursor, &n);
+  err = YAWT_q_varint_encode(frame->offset, raw + cursor, cap - cursor, &n);
   if (err != YAWT_Q_OK) return err;
   cursor += n;
 
   // Length (varint)
-  err = YAWT_q_varint_encode(frame->len, f.wire_data + cursor, YAWT_Q_MAX_PKT_SIZE - cursor, &n);
+  err = YAWT_q_varint_encode(frame->len, raw + cursor, cap - cursor, &n);
   if (err != YAWT_Q_OK) return err;
   cursor += n;
 
   // Data
-  if (cursor + frame->len > YAWT_Q_MAX_PKT_SIZE) return YAWT_Q_ERR_SHORT_BUFFER;
-  memcpy(f.wire_data + cursor, frame->data, frame->len);
+  if (cursor + frame->len > cap) return YAWT_Q_ERR_SHORT_BUFFER;
+  if (frame->len > 0 && !frame->data) return YAWT_Q_ERR_INVALID_PARAM;
+  if (frame->len > 0)
+    memcpy(raw + cursor, frame->data, frame->len);
   cursor += frame->len;
 
   f.type = YAWT_Q_FRAME_CRYPTO;
   f.level = level;
   f.wire_len = cursor;
-
-  if (f.level < 4) con->tx_level_dirty[f.level] = true;
-  ANB_slab_push_item(queue, (const uint8_t *)&f, sizeof(f));
-
-  return YAWT_Q_OK;
+  return _tx_push(con, &f);
 }
 
 // One contiguous ACK range, range count 0. first_range 0 is a single packet
 // (largest only). A varint 0 is the same one byte the old encoder wrote.
 static YAWT_Err_t _enqueue_ack_span(YAWT_Q_Context_t *con, uint8_t level,
                                     uint64_t largest_ack, uint64_t first_range) {
-  ANB_Slab_t *queue = con->tx_buffer;
-  YAWT_Q_WireFrame_t f;
-  memset(&f, 0, sizeof(f));
+  uint8_t raw[YAWT_Q_CTRL_WIRE_MAX];
+  YAWT_Q_WireFrame_t f = {0};
+  f.wire_data = raw;
+  size_t cap = sizeof(raw);
 
   size_t cursor = 0;
   uint64_t n;
   YAWT_Err_t err;
 
   // Frame type 0x02
-  f.wire_data[cursor++] = 0x02;
+  raw[cursor++] = 0x02;
 
   // Largest Acknowledged (varint)
-  err = YAWT_q_varint_encode(largest_ack, f.wire_data + cursor, YAWT_Q_MAX_PKT_SIZE - cursor, &n);
+  err = YAWT_q_varint_encode(largest_ack, raw + cursor, cap - cursor, &n);
   if (err != YAWT_Q_OK) return err;
   cursor += n;
 
   // ACK Delay (varint) = 0
-  f.wire_data[cursor++] = 0x00;
+  raw[cursor++] = 0x00;
 
   // ACK Range Count (varint) = 0. Gaps are separate ACK frames, not Gap fields.
-  f.wire_data[cursor++] = 0x00;
+  raw[cursor++] = 0x00;
 
   // First ACK Range. 0 acknowledges just largest_ack.
-  err = YAWT_q_varint_encode(first_range, f.wire_data + cursor, YAWT_Q_MAX_PKT_SIZE - cursor, &n);
+  err = YAWT_q_varint_encode(first_range, raw + cursor, cap - cursor, &n);
   if (err != YAWT_Q_OK) return err;
   cursor += n;
 
@@ -945,9 +968,7 @@ static YAWT_Err_t _enqueue_ack_span(YAWT_Q_Context_t *con, uint8_t level,
   f.wire_len = cursor;
   YAWT_LOG(YAWT_LOG_DEBUG, "Enqueue ACK frame: level:%i largest_ack=%llu first_range=%llu",
            level, (unsigned long long)largest_ack, (unsigned long long)first_range);
-  if (f.level < 4) con->tx_level_dirty[f.level] = true;
-  ANB_slab_push_item(queue, (const uint8_t *)&f, sizeof(f));
-  return YAWT_Q_OK;
+  return _tx_push(con, &f);
 }
 
 static int _ack_pn_cmp(const void *a, const void *b) {
@@ -999,11 +1020,14 @@ YAWT_Err_t YAWT_q_enqueue_frame_ack(YAWT_Q_Context_t *con) {
 }
 
 YAWT_Err_t YAWT_q_enqueue_frame_stream(YAWT_Q_Context_t *con,
-                                             const YAWT_Q_Frame_BufferedStream_t *frame) {
-  ANB_Slab_t *queue = con->tx_buffer;
-  const YAWT_Q_Frame_Stream_t *f_in = &frame->frame;
-  YAWT_Q_WireFrame_t f;
-  memset(&f, 0, sizeof(f));
+                                             const YAWT_Q_Frame_Stream_t *frame) {
+  if (!con || !frame) return YAWT_Q_ERR_INVALID_PARAM;
+  size_t cap = _calc_tx_udp_payload_size(con, 0);
+  if (cap == 0) return YAWT_Q_ERR_INVALID_PARAM;
+  const YAWT_Q_Frame_Stream_t *f_in = frame;
+  uint8_t raw[cap];
+  YAWT_Q_WireFrame_t f = {0};
+  f.wire_data = raw;
 
   size_t cursor = 0;
   uint64_t n;
@@ -1014,31 +1038,33 @@ YAWT_Err_t YAWT_q_enqueue_frame_stream(YAWT_Q_Context_t *con,
   if (f_in->off) type_byte |= 0x04;
   if (f_in->len_present) type_byte |= 0x02;
   if (f_in->fin) type_byte |= 0x01;
-  if (cursor + 1 > YAWT_Q_MAX_PKT_SIZE) return YAWT_Q_ERR_SHORT_BUFFER;
-  f.wire_data[cursor++] = type_byte;
+  if (cursor + 1 > cap) return YAWT_Q_ERR_SHORT_BUFFER;
+  raw[cursor++] = type_byte;
 
   // Stream ID (varint)
-  err = YAWT_q_varint_encode(f_in->stream_id, f.wire_data + cursor, YAWT_Q_MAX_PKT_SIZE - cursor, &n);
+  err = YAWT_q_varint_encode(f_in->stream_id, raw + cursor, cap - cursor, &n);
   if (err != YAWT_Q_OK) return err;
   cursor += n;
 
   // Offset (varint, if OFF bit set)
   if (f_in->off) {
-    err = YAWT_q_varint_encode(f_in->offset, f.wire_data + cursor, YAWT_Q_MAX_PKT_SIZE - cursor, &n);
+    err = YAWT_q_varint_encode(f_in->offset, raw + cursor, cap - cursor, &n);
     if (err != YAWT_Q_OK) return err;
     cursor += n;
   }
 
   // Length (varint, if LEN bit set)
   if (f_in->len_present) {
-    err = YAWT_q_varint_encode(f_in->data_len, f.wire_data + cursor, YAWT_Q_MAX_PKT_SIZE - cursor, &n);
+    err = YAWT_q_varint_encode(f_in->data_len, raw + cursor, cap - cursor, &n);
     if (err != YAWT_Q_OK) return err;
     cursor += n;
   }
 
   // Data
-  if (cursor + f_in->data_len > YAWT_Q_MAX_PKT_SIZE) return YAWT_Q_ERR_SHORT_BUFFER;
-  memcpy(f.wire_data + cursor, frame->data, f_in->data_len);
+  if (cursor + f_in->data_len > cap) return YAWT_Q_ERR_SHORT_BUFFER;
+  if (f_in->data_len > 0 && !f_in->data) return YAWT_Q_ERR_INVALID_PARAM;
+  if (f_in->data_len > 0)
+    memcpy(raw + cursor, f_in->data, f_in->data_len);
   cursor += f_in->data_len;
 
   f.type = YAWT_Q_FRAME_STREAM;
@@ -1046,101 +1072,91 @@ YAWT_Err_t YAWT_q_enqueue_frame_stream(YAWT_Q_Context_t *con,
   f.stream_id = f_in->stream_id;
   f.stream_end = f_in->offset + f_in->data_len;
   f.wire_len = cursor;
-
-  if (f.level < 4) con->tx_level_dirty[f.level] = true;
-  ANB_slab_push_item(queue, (const uint8_t *)&f, sizeof(f));
-  return YAWT_Q_OK;
+  return _tx_push(con, &f);
 }
 
 YAWT_Err_t YAWT_q_enqueue_frame_ping(YAWT_Q_Context_t *con) {
-  ANB_Slab_t *queue = con->tx_buffer;
-  YAWT_Q_WireFrame_t f;
-  memset(&f, 0, sizeof(f));
-
-  f.wire_data[0] = 0x01;  // PING
+  uint8_t raw[1] = { 0x01 };  // PING
+  YAWT_Q_WireFrame_t f = {0};
+  f.wire_data = raw;
   f.type = YAWT_Q_FRAME_PING;
   f.level = 3;  // APPLICATION level — 1-RTT only
   f.wire_len = 1;
-
-  if (f.level < 4) con->tx_level_dirty[f.level] = true;
-  ANB_slab_push_item(queue, (const uint8_t *)&f, sizeof(f));
-  return YAWT_Q_OK;
+  return _tx_push(con, &f);
 }
 
 YAWT_Err_t YAWT_q_enqueue_frame_connection_close(YAWT_Q_Context_t *con, uint8_t level,
                                                       uint64_t error_code, uint64_t frame_type) {
-  ANB_Slab_t *queue = con->tx_buffer;
-  YAWT_Q_WireFrame_t f;
-  memset(&f, 0, sizeof(f));
+  uint8_t raw[YAWT_Q_CTRL_WIRE_MAX];
+  YAWT_Q_WireFrame_t f = {0};
+  f.wire_data = raw;
+  size_t cap = sizeof(raw);
 
   size_t cursor = 0;
   uint64_t n;
   YAWT_Err_t err;
 
   // Frame type 0x1c
-  f.wire_data[cursor++] = 0x1c;
+  raw[cursor++] = 0x1c;
 
   // Error code (varint)
-  err = YAWT_q_varint_encode(error_code, f.wire_data + cursor, YAWT_Q_MAX_PKT_SIZE - cursor, &n);
+  err = YAWT_q_varint_encode(error_code, raw + cursor, cap - cursor, &n);
   if (err != YAWT_Q_OK) return err;
   cursor += n;
 
   // Frame type that triggered the error (varint)
-  err = YAWT_q_varint_encode(frame_type, f.wire_data + cursor, YAWT_Q_MAX_PKT_SIZE - cursor, &n);
+  err = YAWT_q_varint_encode(frame_type, raw + cursor, cap - cursor, &n);
   if (err != YAWT_Q_OK) return err;
   cursor += n;
 
   // Reason phrase length = 0 (varint)
-  f.wire_data[cursor++] = 0x00;
+  raw[cursor++] = 0x00;
 
   f.type = YAWT_Q_FRAME_CONNECTION_CLOSE;
   f.level = level;
   f.wire_len = cursor;
-
-  if (f.level < 4) con->tx_level_dirty[f.level] = true;
-  ANB_slab_push_item(queue, (const uint8_t *)&f, sizeof(f));
-  return YAWT_Q_OK;
+  return _tx_push(con, &f);
 }
 
 YAWT_Err_t YAWT_q_enqueue_frame_path_response(YAWT_Q_Context_t *con, const uint8_t *data) {
-  ANB_Slab_t *queue = con->tx_buffer;
-  YAWT_Q_WireFrame_t f;
-  memset(&f, 0, sizeof(f));
-
-  f.wire_data[0] = 0x1b;  // PATH_RESPONSE
-  memcpy(f.wire_data + 1, data, 8);
-
+  uint8_t raw[9];
+  raw[0] = 0x1b;  // PATH_RESPONSE
+  memcpy(raw + 1, data, 8);
+  YAWT_Q_WireFrame_t f = {0};
+  f.wire_data = raw;
   f.type = YAWT_Q_FRAME_PATH_RESPONSE;
   f.level = 3;  // APPLICATION level — 1-RTT only
   f.wire_len = 9;
-
-  if (f.level < 4) con->tx_level_dirty[f.level] = true;
-  ANB_slab_push_item(queue, (const uint8_t *)&f, sizeof(f));
-  return YAWT_Q_OK;
+  return _tx_push(con, &f);
 }
 
 YAWT_Err_t YAWT_q_enqueue_frame_datagram(YAWT_Q_Context_t *con,
                                                const uint8_t *data, size_t data_len) {
-  ANB_Slab_t *queue = con->tx_buffer;
-  YAWT_Q_WireFrame_t f;
-  memset(&f, 0, sizeof(f));
+  if (!con) return YAWT_Q_ERR_INVALID_PARAM;
+  size_t cap = _calc_tx_udp_payload_size(con, 0);
+  if (cap == 0) return YAWT_Q_ERR_INVALID_PARAM;
+  uint8_t raw[cap];
+  YAWT_Q_WireFrame_t f = {0};
+  f.wire_data = raw;
 
   size_t cursor = 0;
   uint64_t n;
   YAWT_Err_t err;
 
   // Frame type 0x31 (DATAGRAM with length)
-  if (cursor + 1 > YAWT_Q_MAX_PKT_SIZE) return YAWT_Q_ERR_SHORT_BUFFER;
-  f.wire_data[cursor++] = 0x31;
+  if (cursor + 1 > cap) return YAWT_Q_ERR_SHORT_BUFFER;
+  raw[cursor++] = 0x31;
 
   // Length (varint)
-  err = YAWT_q_varint_encode(data_len, f.wire_data + cursor, YAWT_Q_MAX_PKT_SIZE - cursor, &n);
+  err = YAWT_q_varint_encode(data_len, raw + cursor, cap - cursor, &n);
   if (err != YAWT_Q_OK) return err;
   cursor += n;
 
   // Data
-  if (cursor + data_len > YAWT_Q_MAX_PKT_SIZE) return YAWT_Q_ERR_SHORT_BUFFER;
-  memcpy(f.wire_data + cursor, data, data_len);
+  if (cursor + data_len > cap) return YAWT_Q_ERR_SHORT_BUFFER;
+  if (data_len > 0 && !data) return YAWT_Q_ERR_INVALID_PARAM;
+  if (data_len > 0)
+    memcpy(raw + cursor, data, data_len);
   cursor += data_len;
 
   f.type = YAWT_Q_FRAME_DATAGRAM;
@@ -1149,53 +1165,48 @@ YAWT_Err_t YAWT_q_enqueue_frame_datagram(YAWT_Q_Context_t *con,
 
   //check against peer's max datagram frame size (RFC 9221 §3)
   uint64_t max_p_size = con->peer_fc.max_datagram_frame_size;
-  uint64_t max_size = (max_p_size > YAWT_Q_MAX_FRAME_PAYLOAD_SHORT) ? YAWT_Q_MAX_FRAME_PAYLOAD_SHORT : max_p_size;
+  size_t local = cap > YAWT_Q_SHORT_HDR_OVERHEAD
+               ? cap - YAWT_Q_SHORT_HDR_OVERHEAD : 0;
+  uint64_t max_size = max_p_size > local ? local : max_p_size;
   if (f.wire_len > max_size) return YAWT_Q_ERR_FRAME_TOO_LARGE;
-
-  if (f.level < 4) con->tx_level_dirty[f.level] = true;
-  ANB_slab_push_item(queue, (const uint8_t *)&f, sizeof(f));
-  return YAWT_Q_OK;
+  return _tx_push(con, &f);
 }
 
 YAWT_Err_t YAWT_q_enqueue_frame_handshake_done(YAWT_Q_Context_t *con) {
-  ANB_Slab_t *queue = con->tx_buffer;
-  YAWT_Q_WireFrame_t f;
-  memset(&f, 0, sizeof(f));
-
-  f.wire_data[0] = 0x1e;  // HANDSHAKE_DONE
+  uint8_t raw[1] = { 0x1e };  // HANDSHAKE_DONE
+  YAWT_Q_WireFrame_t f = {0};
+  f.wire_data = raw;
   f.type = YAWT_Q_FRAME_HANDSHAKE_DONE;
   f.level = YAWT_Q_LEVEL_APPLICATION;
   f.wire_len = 1;
-
-  if (f.level < 4) con->tx_level_dirty[f.level] = true;
-  ANB_slab_push_item(queue, (const uint8_t *)&f, sizeof(f));
-  return YAWT_Q_OK;
+  return _tx_push(con, &f);
 }
 
 YAWT_Err_t YAWT_q_enqueue_frame_reset_stream(YAWT_Q_Context_t *con,
                                                    uint64_t stream_id,
                                                    uint64_t app_error_code,
                                                    uint64_t final_size) {
-  ANB_Slab_t *queue = con->tx_buffer;
-  YAWT_Q_WireFrame_t f;
-  memset(&f, 0, sizeof(f));
+  uint8_t raw[YAWT_Q_CTRL_WIRE_MAX];
+  YAWT_Q_WireFrame_t f = {0};
+  f.wire_data = raw;
+  size_t cap = sizeof(raw);
 
   size_t cursor = 0;
   uint64_t n;
   YAWT_Err_t err;
 
-  if (cursor + 1 > YAWT_Q_MAX_PKT_SIZE) return YAWT_Q_ERR_SHORT_BUFFER;
-  f.wire_data[cursor++] = 0x04;  // RESET_STREAM
+  if (cursor + 1 > cap) return YAWT_Q_ERR_SHORT_BUFFER;
+  raw[cursor++] = 0x04;  // RESET_STREAM
 
-  err = YAWT_q_varint_encode(stream_id, f.wire_data + cursor, YAWT_Q_MAX_PKT_SIZE - cursor, &n);
+  err = YAWT_q_varint_encode(stream_id, raw + cursor, cap - cursor, &n);
   if (err != YAWT_Q_OK) return err;
   cursor += n;
 
-  err = YAWT_q_varint_encode(app_error_code, f.wire_data + cursor, YAWT_Q_MAX_PKT_SIZE - cursor, &n);
+  err = YAWT_q_varint_encode(app_error_code, raw + cursor, cap - cursor, &n);
   if (err != YAWT_Q_OK) return err;
   cursor += n;
 
-  err = YAWT_q_varint_encode(final_size, f.wire_data + cursor, YAWT_Q_MAX_PKT_SIZE - cursor, &n);
+  err = YAWT_q_varint_encode(final_size, raw + cursor, cap - cursor, &n);
   if (err != YAWT_Q_OK) return err;
   cursor += n;
 
@@ -1203,31 +1214,29 @@ YAWT_Err_t YAWT_q_enqueue_frame_reset_stream(YAWT_Q_Context_t *con,
   f.level = YAWT_Q_LEVEL_APPLICATION;
   f.stream_id = stream_id;
   f.wire_len = cursor;
-
-  if (f.level < 4) con->tx_level_dirty[f.level] = true;
-  ANB_slab_push_item(queue, (const uint8_t *)&f, sizeof(f));
-  return YAWT_Q_OK;
+  return _tx_push(con, &f);
 }
 
 YAWT_Err_t YAWT_q_enqueue_frame_stop_sending(YAWT_Q_Context_t *con,
                                                    uint64_t stream_id,
                                                    uint64_t app_error_code) {
-  ANB_Slab_t *queue = con->tx_buffer;
-  YAWT_Q_WireFrame_t f;
-  memset(&f, 0, sizeof(f));
+  uint8_t raw[YAWT_Q_CTRL_WIRE_MAX];
+  YAWT_Q_WireFrame_t f = {0};
+  f.wire_data = raw;
+  size_t cap = sizeof(raw);
 
   size_t cursor = 0;
   uint64_t n;
   YAWT_Err_t err;
 
-  if (cursor + 1 > YAWT_Q_MAX_PKT_SIZE) return YAWT_Q_ERR_SHORT_BUFFER;
-  f.wire_data[cursor++] = 0x05;  // STOP_SENDING
+  if (cursor + 1 > cap) return YAWT_Q_ERR_SHORT_BUFFER;
+  raw[cursor++] = 0x05;  // STOP_SENDING
 
-  err = YAWT_q_varint_encode(stream_id, f.wire_data + cursor, YAWT_Q_MAX_PKT_SIZE - cursor, &n);
+  err = YAWT_q_varint_encode(stream_id, raw + cursor, cap - cursor, &n);
   if (err != YAWT_Q_OK) return err;
   cursor += n;
 
-  err = YAWT_q_varint_encode(app_error_code, f.wire_data + cursor, YAWT_Q_MAX_PKT_SIZE - cursor, &n);
+  err = YAWT_q_varint_encode(app_error_code, raw + cursor, cap - cursor, &n);
   if (err != YAWT_Q_OK) return err;
   cursor += n;
 
@@ -1235,170 +1244,159 @@ YAWT_Err_t YAWT_q_enqueue_frame_stop_sending(YAWT_Q_Context_t *con,
   f.level = YAWT_Q_LEVEL_APPLICATION;
   f.stream_id = stream_id;
   f.wire_len = cursor;
-
-  if (f.level < 4) con->tx_level_dirty[f.level] = true;
-  ANB_slab_push_item(queue, (const uint8_t *)&f, sizeof(f));
-  return YAWT_Q_OK;
+  return _tx_push(con, &f);
 }
 
 YAWT_Err_t YAWT_q_enqueue_frame_data_blocked(YAWT_Q_Context_t *con, uint64_t max_data) {
-  ANB_Slab_t *queue = con->tx_buffer;
-  YAWT_Q_WireFrame_t f;
-  memset(&f, 0, sizeof(f));
+  uint8_t raw[YAWT_Q_CTRL_WIRE_MAX];
+  YAWT_Q_WireFrame_t f = {0};
+  f.wire_data = raw;
+  size_t cap = sizeof(raw);
 
   size_t cursor = 0;
   uint64_t n;
   YAWT_Err_t err;
 
-  if (cursor + 1 > YAWT_Q_MAX_PKT_SIZE) return YAWT_Q_ERR_SHORT_BUFFER;
-  f.wire_data[cursor++] = 0x14;  // DATA_BLOCKED
+  if (cursor + 1 > cap) return YAWT_Q_ERR_SHORT_BUFFER;
+  raw[cursor++] = 0x14;  // DATA_BLOCKED
 
-  err = YAWT_q_varint_encode(max_data, f.wire_data + cursor, YAWT_Q_MAX_PKT_SIZE - cursor, &n);
+  err = YAWT_q_varint_encode(max_data, raw + cursor, cap - cursor, &n);
   if (err != YAWT_Q_OK) return err;
   cursor += n;
 
   f.type = YAWT_Q_FRAME_DATA_BLOCKED;
   f.level = YAWT_Q_LEVEL_APPLICATION;
   f.wire_len = cursor;
-
-  if (f.level < 4) con->tx_level_dirty[f.level] = true;
-  ANB_slab_push_item(queue, (const uint8_t *)&f, sizeof(f));
-  return YAWT_Q_OK;
+  return _tx_push(con, &f);
 }
 
 YAWT_Err_t YAWT_q_enqueue_frame_max_data(YAWT_Q_Context_t *con, uint64_t max_data) {
-  ANB_Slab_t *queue = con->tx_buffer;
-  YAWT_Q_WireFrame_t f;
-  memset(&f, 0, sizeof(f));
+  uint8_t raw[YAWT_Q_CTRL_WIRE_MAX];
+  YAWT_Q_WireFrame_t f = {0};
+  f.wire_data = raw;
+  size_t cap = sizeof(raw);
 
   size_t cursor = 0;
   uint64_t n;
   YAWT_Err_t err;
 
-  if (cursor + 1 > YAWT_Q_MAX_PKT_SIZE) return YAWT_Q_ERR_SHORT_BUFFER;
-  f.wire_data[cursor++] = 0x10;  // MAX_DATA
+  if (cursor + 1 > cap) return YAWT_Q_ERR_SHORT_BUFFER;
+  raw[cursor++] = 0x10;  // MAX_DATA
 
-  err = YAWT_q_varint_encode(max_data, f.wire_data + cursor, YAWT_Q_MAX_PKT_SIZE - cursor, &n);
+  err = YAWT_q_varint_encode(max_data, raw + cursor, cap - cursor, &n);
   if (err != YAWT_Q_OK) return err;
   cursor += n;
 
   f.type = YAWT_Q_FRAME_MAX_DATA;
   f.level = YAWT_Q_LEVEL_APPLICATION;
   f.wire_len = cursor;
-
-  if (f.level < 4) con->tx_level_dirty[f.level] = true;
-  ANB_slab_push_item(queue, (const uint8_t *)&f, sizeof(f));
-  return YAWT_Q_OK;
+  return _tx_push(con, &f);
 }
 
 YAWT_Err_t YAWT_q_enqueue_frame_max_streams(YAWT_Q_Context_t *con, int bidi, uint64_t max_streams) {
-  ANB_Slab_t *queue = con->tx_buffer;
-  YAWT_Q_WireFrame_t f;
-  memset(&f, 0, sizeof(f));
+  uint8_t raw[YAWT_Q_CTRL_WIRE_MAX];
+  YAWT_Q_WireFrame_t f = {0};
+  f.wire_data = raw;
+  size_t cap = sizeof(raw);
 
   size_t cursor = 0;
   uint64_t n;
   YAWT_Err_t err;
 
-  if (cursor + 1 > YAWT_Q_MAX_PKT_SIZE) return YAWT_Q_ERR_SHORT_BUFFER;
-  f.wire_data[cursor++] = bidi ? 0x12 : 0x13;  // MAX_STREAMS (bidi / uni)
+  if (cursor + 1 > cap) return YAWT_Q_ERR_SHORT_BUFFER;
+  raw[cursor++] = bidi ? 0x12 : 0x13;  // MAX_STREAMS (bidi / uni)
 
-  err = YAWT_q_varint_encode(max_streams, f.wire_data + cursor, YAWT_Q_MAX_PKT_SIZE - cursor, &n);
+  err = YAWT_q_varint_encode(max_streams, raw + cursor, cap - cursor, &n);
   if (err != YAWT_Q_OK) return err;
   cursor += n;
 
   f.type = bidi ? YAWT_Q_FRAME_MAX_STREAMS_BIDI : YAWT_Q_FRAME_MAX_STREAMS_UNI;
   f.level = YAWT_Q_LEVEL_APPLICATION;
   f.wire_len = cursor;
-
-  if (f.level < 4) con->tx_level_dirty[f.level] = true;
-  ANB_slab_push_item(queue, (const uint8_t *)&f, sizeof(f));
-  return YAWT_Q_OK;
+  return _tx_push(con, &f);
 }
 
 YAWT_Err_t YAWT_q_enqueue_frame_stream_data_blocked(YAWT_Q_Context_t *con,
                                                            uint64_t stream_id,
                                                            uint64_t max_stream_data) {
-  ANB_Slab_t *queue = con->tx_buffer;
-  YAWT_Q_WireFrame_t f;
-  memset(&f, 0, sizeof(f));
+  uint8_t raw[YAWT_Q_CTRL_WIRE_MAX];
+  YAWT_Q_WireFrame_t f = {0};
+  f.wire_data = raw;
+  size_t cap = sizeof(raw);
 
   size_t cursor = 0;
   uint64_t n;
   YAWT_Err_t err;
 
-  if (cursor + 1 > YAWT_Q_MAX_PKT_SIZE) return YAWT_Q_ERR_SHORT_BUFFER;
-  f.wire_data[cursor++] = 0x15;  // STREAM_DATA_BLOCKED
+  if (cursor + 1 > cap) return YAWT_Q_ERR_SHORT_BUFFER;
+  raw[cursor++] = 0x15;  // STREAM_DATA_BLOCKED
 
-  err = YAWT_q_varint_encode(stream_id, f.wire_data + cursor, YAWT_Q_MAX_PKT_SIZE - cursor, &n);
+  err = YAWT_q_varint_encode(stream_id, raw + cursor, cap - cursor, &n);
   if (err != YAWT_Q_OK) return err;
   cursor += n;
 
-  err = YAWT_q_varint_encode(max_stream_data, f.wire_data + cursor, YAWT_Q_MAX_PKT_SIZE - cursor, &n);
+  err = YAWT_q_varint_encode(max_stream_data, raw + cursor, cap - cursor, &n);
   if (err != YAWT_Q_OK) return err;
   cursor += n;
 
   f.type = YAWT_Q_FRAME_STREAM_DATA_BLOCKED;
   f.level = YAWT_Q_LEVEL_APPLICATION;
   f.wire_len = cursor;
-
-  if (f.level < 4) con->tx_level_dirty[f.level] = true;
-  ANB_slab_push_item(queue, (const uint8_t *)&f, sizeof(f));
-  return YAWT_Q_OK;
+  return _tx_push(con, &f);
 }
 
 YAWT_Err_t YAWT_q_enqueue_frame_max_stream_data(YAWT_Q_Context_t *con,
                                                        uint64_t stream_id,
                                                        uint64_t max_stream_data) {
-  ANB_Slab_t *queue = con->tx_buffer;
-  YAWT_Q_WireFrame_t f;
-  memset(&f, 0, sizeof(f));
+  uint8_t raw[YAWT_Q_CTRL_WIRE_MAX];
+  YAWT_Q_WireFrame_t f = {0};
+  f.wire_data = raw;
+  size_t cap = sizeof(raw);
 
   size_t cursor = 0;
   uint64_t n;
   YAWT_Err_t err;
 
-  if (cursor + 1 > YAWT_Q_MAX_PKT_SIZE) return YAWT_Q_ERR_SHORT_BUFFER;
-  f.wire_data[cursor++] = 0x11;  // MAX_STREAM_DATA
+  if (cursor + 1 > cap) return YAWT_Q_ERR_SHORT_BUFFER;
+  raw[cursor++] = 0x11;  // MAX_STREAM_DATA
 
-  err = YAWT_q_varint_encode(stream_id, f.wire_data + cursor, YAWT_Q_MAX_PKT_SIZE - cursor, &n);
+  err = YAWT_q_varint_encode(stream_id, raw + cursor, cap - cursor, &n);
   if (err != YAWT_Q_OK) return err;
   cursor += n;
 
-  err = YAWT_q_varint_encode(max_stream_data, f.wire_data + cursor, YAWT_Q_MAX_PKT_SIZE - cursor, &n);
+  err = YAWT_q_varint_encode(max_stream_data, raw + cursor, cap - cursor, &n);
   if (err != YAWT_Q_OK) return err;
   cursor += n;
 
   f.type = YAWT_Q_FRAME_MAX_STREAM_DATA;
   f.level = YAWT_Q_LEVEL_APPLICATION;
+  f.stream_id = stream_id;
   f.wire_len = cursor;
-
-  if (f.level < 4) con->tx_level_dirty[f.level] = true;
-  ANB_slab_push_item(queue, (const uint8_t *)&f, sizeof(f));
-  return YAWT_Q_OK;
+  return _tx_push(con, &f);
 }
 
 int YAWT_q_encode_packet(YAWT_Q_Packet_t *pkt,
                           YAWT_Q_Crypto_t *crypto,
-                          const uint8_t **out_buf) {
+                          uint8_t *out, size_t out_cap) {
+  if (!pkt || !out || out_cap == 0) return -1;
   size_t written = 0;
   int rc;
 
   switch (pkt->type) {
     case YAWT_Q_PKT_TYPE_INITIAL:
-      rc = _encode_pkt_initial(pkt, &written, !pkt->extra.initial.omit_min_padding);
+      rc = _encode_pkt_initial(pkt, out, out_cap, &written, !pkt->extra.initial.omit_min_padding);
       break;
     case YAWT_Q_PKT_TYPE_0RTT:
-      rc = _encode_pkt_0rtt(pkt, &written);
+      rc = _encode_pkt_0rtt(pkt, out, out_cap, &written);
       break;
     case YAWT_Q_PKT_TYPE_HANDSHAKE:
-      rc = _encode_pkt_handshake(pkt, &written);
+      rc = _encode_pkt_handshake(pkt, out, out_cap, &written);
       break;
     case YAWT_Q_PKT_TYPE_RETRY:
-      rc = _encode_pkt_retry(pkt, &written);
+      rc = _encode_pkt_retry(pkt, out, out_cap, &written);
       break;
     case YAWT_Q_PKT_TYPE_1RTT:
-      rc = _encode_pkt_1rtt(pkt, &written);
+      rc = _encode_pkt_1rtt(pkt, out, out_cap, &written);
       break;
     default: return -1;
   }
@@ -1410,11 +1408,10 @@ int YAWT_q_encode_packet(YAWT_Q_Packet_t *pkt,
 
   // Encrypt (not for Retry)
   if (pkt->type != YAWT_Q_PKT_TYPE_RETRY) {
-    int ret = YAWT_q_crypto_protect_packet(_encode_buf, written, pkt, crypto);
+    int ret = YAWT_q_crypto_protect_packet(out, written, pkt, crypto);
     if (ret < 0) return ret;
   }
 
-  *out_buf = _encode_buf;
   return (int)written;
 }
 

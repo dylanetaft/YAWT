@@ -21,7 +21,7 @@
 #include "net_util.h"
 #include "udp_harness.h"
 
-#define CHUNK 1284 /* YAWT_Q_STREAM_CHUNK_MAX: one full STREAM frame, one packet */
+#define CHUNK 1284 /* one full STREAM frame at the 1350 default: 1350 - 41 - 25 */
 
 static TestCert g_cert;
 static TestUdp g_udp;

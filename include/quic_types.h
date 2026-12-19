@@ -30,7 +30,18 @@ typedef struct YAWT_Q_PeerAddr_t YAWT_Q_PeerAddr_t;
  */
 typedef struct YAWT_Q_StreamUserData_t YAWT_Q_StreamUserData_t;
 
-#define YAWT_Q_MAX_PKT_SIZE 1350  /**< Maximum QUIC packet size */
+/* UDP payload we send before path MTU, and the ceiling for Initial, 0-RTT,
+ * and Handshake packets. 1500-byte MTU minus a 150-byte outside budget.
+ * tx_pkt_size starts here. Not what we accept: that is YAWT_Q_MAX_RX_PKT_SIZE. */
+#define YAWT_Q_DEFAULT_PKT_SIZE 1350
+/* UDP payload we accept and advertise (max_udp_payload_size). 9000-byte
+ * IP MTU minus the same 150-byte outside budget. A QUIC packet is the UDP
+ * payload, so this still fits in one unfragmented jumbo datagram. Not a
+ * send size; path MTU picks that. */
+#define YAWT_Q_MAX_RX_PKT_SIZE 8850
+/* Largest UDP payload (65535 - 8). RFC 9000 §18.2 default when the peer
+ * omits max_udp_payload_size. Not what we advertise. */
+#define YAWT_Q_MAX_UDP_PAYLOAD 65527
 #define YAWT_Q_CID_LEN 20  /**< Maximum Connection ID length */
 #define YAWT_Q_MAX_BUFFER_ACK 64  /**< Held ACK packet numbers per encryption level */
 
@@ -49,9 +60,6 @@ typedef struct YAWT_Q_ACKBuf_t {
 
 #define YAWT_Q_LONG_HDR_OVERHEAD  69  /**< Worst-case long header overhead (header + PN + AEAD tag) */
 #define YAWT_Q_SHORT_HDR_OVERHEAD 41  /**< Worst-case short header overhead (header + PN + AEAD tag) */
-
-#define YAWT_Q_MAX_FRAME_PAYLOAD_LONG  (YAWT_Q_MAX_PKT_SIZE - YAWT_Q_LONG_HDR_OVERHEAD)  /**< Max frame data that can safely fit in a long header packet */
-#define YAWT_Q_MAX_FRAME_PAYLOAD_SHORT (YAWT_Q_MAX_PKT_SIZE - YAWT_Q_SHORT_HDR_OVERHEAD)  /**< Max frame data that can safely fit in a short header packet */
 
 /**
  * @ingroup QUIC_Connection
@@ -111,9 +119,9 @@ static inline const char *YAWT_q_cid_to_hex(const YAWT_Q_Cid_t *cid) {
 // * @return Pointer to a static buffer containing the hex string (not thread-safe).
  */
 static inline const char *YAWT_q_blob_to_hex(const uint8_t *data, size_t len) {
-  static char buf[YAWT_Q_MAX_PKT_SIZE * 2 + 1];
+  static char buf[YAWT_Q_DEFAULT_PKT_SIZE * 2 + 1];
   memset(buf, 0, sizeof(buf));
-  for (size_t i = 0; i < len && i < YAWT_Q_MAX_PKT_SIZE; i++) {
+  for (size_t i = 0; i < len && i < YAWT_Q_DEFAULT_PKT_SIZE; i++) {
     sprintf(buf + 2 * i, "%02x", data[i]);
   }
   return buf;
@@ -422,23 +430,13 @@ typedef struct YAWT_Q_Frame_Stream_t {
   YAWT_Q_Stream_Type_t stream_type;
   uint64_t offset;
   uint64_t data_len;
-  /** @warning Transience: ALWAYS a borrowed pointer. Into the UDP datagram buffer during parse, 
-   * or into the owning BufferedStream's data[] during delivery. Never owned, never retain 
-   * past the current call/event. To keep bytes, copy them. */
+  /** @warning Transience: ALWAYS a borrowed pointer. Into the UDP datagram during
+   * parse, into the bytes after this header in a stream_rx slab item during
+   * reorder delivery, or into a caller buffer while a send chunk is encoded.
+   * The copy stored in the slab is not a valid pointer: the slab moves items.
+   * Never owned, never retain past the current call/event. To keep bytes, copy them. */
   uint8_t *data;
 } YAWT_Q_Frame_Stream_t;
-
-/**
- * @ingroup QUIC_FRAME_TYPES
- * @brief A STREAM frame plus the storage its .frame.data points at.
- * @note Used when a frame must outlive the input datagram (out-of-order RX buffering 
- * and TX queuing). bf->data is the OWNED inline copy. bf->frame.data is the borrowed 
- * pointer, set to point at bf->data when buffered.
- */
-typedef struct YAWT_Q_Frame_BufferedStream_t {
-  YAWT_Q_Frame_Stream_t frame;
-  uint8_t data[YAWT_Q_MAX_PKT_SIZE];  // owned copy; frame.data points here when buffered
-} YAWT_Q_Frame_BufferedStream_t;
 
 /**
  * @ingroup QUIC
@@ -599,18 +597,6 @@ typedef struct {
     YAWT_Q_Frame_Streams_Blocked_t streams_blocked;  // 0x16 bidi and 0x17 uni share it
   };
 } YAWT_Q_Frame_t;
-
-/**
- * @ingroup QUIC_FRAME_TYPES
- * @brief A CRYPTO frame plus the storage its .frame.crypto.data points at.
- * @note Used when a frame must outlive the input datagram (out-of-order RX buffering).
- * bf->data is the OWNED inline copy. bf->frame.crypto.data is the borrowed pointer, set to
- * point at bf->data when buffered.
- */
-typedef struct YAWT_Q_Frame_BufferedCrypto_t {
-  YAWT_Q_Frame_t frame;  // full frame; access pkt_type via frame.pkt_type, crypto via frame.crypto
-  uint8_t data[YAWT_Q_MAX_PKT_SIZE];  // owned copy; frame.crypto.data points here when buffered
-} YAWT_Q_Frame_BufferedCrypto_t;
 
 /**
  * @ingroup QUIC

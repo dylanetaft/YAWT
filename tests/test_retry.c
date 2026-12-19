@@ -75,7 +75,7 @@ static void test_retry_integrity_rfc_vector(void) {
 }
 
 /* Encode a Retry the way the server does: fill a packet and let encode compute
- * the integrity tag from odcid. Copies out of the encoder's static buffer. */
+ * the integrity tag from odcid. The datagram is written into buf. */
 static int _encode_retry(uint8_t *buf, size_t cap,
                          const YAWT_Q_Cid_t *odcid, uint32_t version,
                          const YAWT_Q_Cid_t *dcid, const YAWT_Q_Cid_t *scid,
@@ -89,10 +89,8 @@ static int _encode_retry(uint8_t *buf, size_t cap,
   pkt.extra.retry.odcid = *odcid;
   pkt.extra.retry.token = (uint8_t *)token;
   pkt.extra.retry.token_len = token_len;
-  const uint8_t *wire = NULL;
-  int n = YAWT_q_encode_packet(&pkt, NULL, &wire);
-  if (n <= 0 || !wire || (size_t)n > cap) return -1;
-  memcpy(buf, wire, (size_t)n);
+  int n = YAWT_q_encode_packet(&pkt, NULL, buf, cap);
+  if (n <= 0) return -1;
   return n;
 }
 
@@ -107,7 +105,7 @@ static void test_retry_build_verifies_and_advertises_scid(void) {
   uint8_t token[32];
   for (size_t i = 0; i < sizeof(token); i++) token[i] = (uint8_t)i;
 
-  uint8_t buf[YAWT_Q_MAX_PKT_SIZE];
+  uint8_t buf[YAWT_Q_DEFAULT_PKT_SIZE];
   int n = _encode_retry(buf, sizeof(buf), &odcid, 0x00000001, &dcid, &scid,
                         token, sizeof(token));
   TEST_ASSERT_TRUE(n > 0);
@@ -132,7 +130,7 @@ static void test_retry_token_roundtrip(void) {
   for (int i = 0; i < 20; i++) in.scid.id[i] = (uint8_t)(0x20 + i);
 
   YAWT_Q_PeerAddr_t peer = ipv4("203.0.113.7", 44333);
-  uint8_t token[YAWT_Q_MAX_PKT_SIZE];
+  uint8_t token[YAWT_Q_DEFAULT_PKT_SIZE];
   size_t token_len = sizeof(token);
   TEST_ASSERT_EQUAL_INT(0, YAWT_q_crypto_retry_token_seal(&in, peer.addr, peer.len, 0, token, &token_len));
 
@@ -158,7 +156,7 @@ static void test_retry_token_other_and_invalid(void) {
   memset(in.odcid.id, 0xCD, 8);
 
   YAWT_Q_PeerAddr_t peer = ipv4("203.0.113.9", 40000);
-  uint8_t token[YAWT_Q_MAX_PKT_SIZE];
+  uint8_t token[YAWT_Q_DEFAULT_PKT_SIZE];
   size_t token_len = sizeof(token);
   TEST_ASSERT_EQUAL_INT(0, YAWT_q_crypto_retry_token_seal(&in, peer.addr, peer.len, 0, token, &token_len));
 
@@ -177,7 +175,7 @@ static void test_retry_token_other_and_invalid(void) {
   /* Tampered ciphertext fails the AEAD, so we cannot prove it is ours -> OTHER,
    * NOT INVALID. INVALID means "the client spent its Retry on a bad token";
    * unrecognizable means "ask again." */
-  uint8_t tampered[YAWT_Q_MAX_PKT_SIZE];
+  uint8_t tampered[YAWT_Q_DEFAULT_PKT_SIZE];
   memcpy(tampered, token, token_len);
   tampered[token_len - 1] ^= 0x01;   /* flip a ciphertext/tag byte */
   TEST_ASSERT_EQUAL_INT(YAWT_Q_RETRY_TOKEN_OTHER,
@@ -206,7 +204,7 @@ static void test_retry_token_scid_equals_odcid_rejected(void) {
   memset(in.scid.id, 0x5A, 8);
   memcpy(in.odcid.id, in.scid.id, 8);   /* equal */
   YAWT_Q_PeerAddr_t peer = ipv4("203.0.113.11", 50000);
-  uint8_t token[YAWT_Q_MAX_PKT_SIZE];
+  uint8_t token[YAWT_Q_DEFAULT_PKT_SIZE];
   size_t token_len = sizeof(token);
   TEST_ASSERT_EQUAL_INT(0, YAWT_q_crypto_retry_token_seal(&in, peer.addr, peer.len, 0, token, &token_len));
   TEST_ASSERT_EQUAL_INT(YAWT_Q_RETRY_TOKEN_INVALID,
@@ -227,7 +225,7 @@ static void test_retry_token_dcid_mismatch_rejected(void) {
   memset(in.odcid.id, 0x22, 8);
 
   YAWT_Q_PeerAddr_t peer = ipv4("203.0.113.40", 42000);
-  uint8_t token[YAWT_Q_MAX_PKT_SIZE];
+  uint8_t token[YAWT_Q_DEFAULT_PKT_SIZE];
   size_t token_len = sizeof(token);
   TEST_ASSERT_EQUAL_INT(0, YAWT_q_crypto_retry_token_seal(&in, peer.addr, peer.len, 0, token, &token_len));
 
@@ -264,7 +262,7 @@ static void test_retry_token_expiry_uses_caller_now(void) {
   memset(in.odcid.id, 0x42, 8);
 
   YAWT_Q_PeerAddr_t peer = ipv4("203.0.113.41", 41000);
-  uint8_t token[YAWT_Q_MAX_PKT_SIZE];
+  uint8_t token[YAWT_Q_DEFAULT_PKT_SIZE];
   size_t token_len = sizeof(token);
   TEST_ASSERT_EQUAL_INT(0, YAWT_q_crypto_retry_token_seal(&in, peer.addr, peer.len, 1000.0, token, &token_len));
 
@@ -291,7 +289,7 @@ static void test_retry_token_expiry_uses_caller_now(void) {
 /* ------------------------------------------------------------------ */
 
 /* Captures EVT_TX so a test can assert the Retry went out and inspect its bytes. */
-static uint8_t g_tx[YAWT_Q_MAX_PKT_SIZE];
+static uint8_t g_tx[YAWT_Q_DEFAULT_PKT_SIZE];
 static size_t  g_tx_len;
 static int     g_tx_count;
 static const YAWT_Q_PeerAddr_t *g_tx_peer;
@@ -392,7 +390,7 @@ static void test_con_rx_rejects_missing_endpoint_and_peer(void) {
   YAWT_Q_Cid_t scid = { .len = 8 };
   for (int i = 0; i < 8; i++) scid.id[i] = (uint8_t)(0xB0 + i);
 
-  uint8_t dgram[YAWT_Q_MAX_PKT_SIZE];
+  uint8_t dgram[YAWT_Q_DEFAULT_PKT_SIZE];
   size_t len = _craft_initial(dgram, sizeof(dgram), &dcid, &scid, NULL, 0);
   YAWT_Q_PeerAddr_t peer = ipv4("203.0.113.80", 63000);
   YAWT_Q_PeerAddr_t empty_addr = { .addr = NULL, .len = sizeof(struct sockaddr_in) };
@@ -435,7 +433,7 @@ static void test_con_rx_retries_tokenless_initial(void) {
   YAWT_Q_Cid_t scid = { .len = 8 };
   for (int i = 0; i < 8; i++) scid.id[i] = (uint8_t)(0x30 + i);
 
-  uint8_t dgram[YAWT_Q_MAX_PKT_SIZE];
+  uint8_t dgram[YAWT_Q_DEFAULT_PKT_SIZE];
   size_t len = _craft_initial(dgram, sizeof(dgram), &dcid, &scid, NULL, 0);
 
   g_tx_count = 0; g_tx_len = 0; g_tx_con = (YAWT_Q_Context_t *)&ep_tag; g_tx_ep_ud = NULL;
@@ -478,7 +476,7 @@ static void test_con_rx_invalid_token_gets_no_retry(void) {
   tok.odcid = odcid; tok.scid = rscid;
 
   YAWT_Q_PeerAddr_t real_peer = ipv4("203.0.113.52", 61002);
-  uint8_t token[YAWT_Q_MAX_PKT_SIZE];
+  uint8_t token[YAWT_Q_DEFAULT_PKT_SIZE];
   size_t token_len = sizeof(token);
   TEST_ASSERT_EQUAL_INT(0, YAWT_q_crypto_retry_token_seal(&tok, real_peer.addr, real_peer.len, 1.0, token, &token_len));
   free(real_peer.addr);
@@ -487,7 +485,7 @@ static void test_con_rx_invalid_token_gets_no_retry(void) {
    * INVALID_TOKEN Initial. Not a second Retry, not a 1200-byte pad (the close
    * is not ack-eliciting), and no connection. */
   YAWT_Q_PeerAddr_t spoof = ipv4("203.0.113.99", 61003);
-  uint8_t dgram[YAWT_Q_MAX_PKT_SIZE];
+  uint8_t dgram[YAWT_Q_DEFAULT_PKT_SIZE];
   size_t len = _craft_initial(dgram, sizeof(dgram), &rscid, &odcid, token, token_len);
   YAWT_Q_Crypto_Cred_t *cred = YAWT_q_crypto_cred_new(NULL, NULL, NULL);
   TEST_ASSERT_NOT_NULL(cred);
@@ -562,10 +560,8 @@ static int _server_initial(uint8_t *out, size_t cap,
   pkt.extra.initial.token = (uint8_t *)token;
   pkt.extra.initial.token_len = token_len;
 
-  const uint8_t *wire = NULL;
-  int n = YAWT_q_encode_packet(&pkt, crypto, &wire);
-  if (n > 0 && (size_t)n <= cap) memcpy(out, wire, (size_t)n);
-  else n = -1;
+  int n = YAWT_q_encode_packet(&pkt, crypto, out, cap);
+  if (n <= 0) n = -1;
   YAWT_q_crypto_free(crypto);
   YAWT_q_crypto_cred_free(&cred);
   return n;
@@ -592,7 +588,7 @@ static void test_client_adopts_server_initial_scid_after_retry(void) {
   TEST_ASSERT_FALSE(_cid_eq(&s2, &ours));
 
   uint8_t token[4] = { 0x01, 0x02, 0x03, 0x04 };
-  uint8_t dgram[YAWT_Q_MAX_PKT_SIZE];
+  uint8_t dgram[YAWT_Q_DEFAULT_PKT_SIZE];
   int n = _encode_retry(dgram, sizeof(dgram), &odcid, 1, &ours, &s2,
                         token, sizeof(token));
   TEST_ASSERT_TRUE(n > 21);
@@ -657,7 +653,7 @@ static void test_client_records_zero_length_server_initial_scid(void) {
   YAWT_Q_Cid_t s4 = _pattern_cid(0x44);
 
   uint8_t token[4] = { 0x01, 0x02, 0x03, 0x04 };
-  uint8_t dgram[YAWT_Q_MAX_PKT_SIZE];
+  uint8_t dgram[YAWT_Q_DEFAULT_PKT_SIZE];
   int n = _encode_retry(dgram, sizeof(dgram), &odcid, 1, &ours, &s2,
                         token, sizeof(token));
   TEST_ASSERT_TRUE(n > 21);
@@ -710,7 +706,7 @@ static void test_client_discards_retry_after_server_initial(void) {
   YAWT_Q_Cid_t s3 = _pattern_cid(0x33);
   YAWT_Q_Cid_t s5 = _pattern_cid(0x55);
 
-  uint8_t dgram[YAWT_Q_MAX_PKT_SIZE];
+  uint8_t dgram[YAWT_Q_DEFAULT_PKT_SIZE];
   YAWT_Q_PeerAddr_t peer = ipv4("203.0.113.62", 62002);
 
   /* No Retry involved: the client's Initial keys come from its own DCID, and
@@ -763,14 +759,14 @@ static void test_server_discards_initial_with_changed_scid(void) {
   tok.odcid = odcid;
   tok.scid = rscid;
   YAWT_Q_PeerAddr_t peer = ipv4("203.0.113.63", 62003);
-  uint8_t token[YAWT_Q_MAX_PKT_SIZE];
+  uint8_t token[YAWT_Q_DEFAULT_PKT_SIZE];
   size_t token_len = sizeof(token);
   TEST_ASSERT_EQUAL_INT(0, YAWT_q_crypto_retry_token_seal(&tok, peer.addr, peer.len, 1.0, token, &token_len));
 
   /* An inert post-Retry Initial creates the connection (the token proved the
    * address) but must not pin the SCID: AEAD fails, so the header is not
    * authentic. peer_cid stays empty. */
-  uint8_t dgram[YAWT_Q_MAX_PKT_SIZE];
+  uint8_t dgram[YAWT_Q_DEFAULT_PKT_SIZE];
   size_t len = _craft_initial(dgram, sizeof(dgram), &rscid, &c1, token, token_len);
   YAWT_q_con_rx(&ep, dgram, len, &peer, 1.0);
   YAWT_Q_Context_t *con = YAWT_q_con_find_by_cid(&rscid);
@@ -834,7 +830,7 @@ static void test_server_one_stateless_reply_per_datagram(void) {
     scid.id[i] = (uint8_t)(0x21 + i);
   }
   YAWT_Q_PeerAddr_t peer = ipv4("203.0.113.70", 62010);
-  uint8_t dgram[YAWT_Q_MAX_PKT_SIZE];
+  uint8_t dgram[YAWT_Q_DEFAULT_PKT_SIZE];
   YAWT_q_con_set_event_handler(_capture_tx);
 
   /* Leading padding, datagram well under 1200: no Retry, no connection. */
@@ -899,7 +895,7 @@ static void test_client_ignores_unknown_dcid_initial(void) {
   YAWT_Q_Cid_t stranger_dcid = _pattern_cid(0xAA);
   YAWT_Q_Cid_t stranger_scid = _pattern_cid(0xBB);
   YAWT_Q_PeerAddr_t peer = ipv4("203.0.113.71", 62011);
-  uint8_t dgram[YAWT_Q_MAX_PKT_SIZE];
+  uint8_t dgram[YAWT_Q_DEFAULT_PKT_SIZE];
 
   YAWT_q_con_set_event_handler(_capture_tx);
 
@@ -943,11 +939,11 @@ static void test_server_zombie_after_inert_retried_initial_times_out(void) {
   tok.odcid = odcid;
   tok.scid = rscid;
   YAWT_Q_PeerAddr_t peer = ipv4("203.0.113.72", 62012);
-  uint8_t token[YAWT_Q_MAX_PKT_SIZE];
+  uint8_t token[YAWT_Q_DEFAULT_PKT_SIZE];
   size_t token_len = sizeof(token);
   TEST_ASSERT_EQUAL_INT(0, YAWT_q_crypto_retry_token_seal(&tok, peer.addr, peer.len, 10.0, token, &token_len));
 
-  uint8_t dgram[YAWT_Q_MAX_PKT_SIZE];
+  uint8_t dgram[YAWT_Q_DEFAULT_PKT_SIZE];
   size_t len = _craft_initial(dgram, sizeof(dgram), &rscid, &cscid, token, token_len);
   YAWT_q_con_rx(&ep, dgram, len, &peer, 10.0);
   YAWT_Q_Context_t *con = YAWT_q_con_find_by_cid(&rscid);
@@ -977,7 +973,7 @@ static void test_client_accepts_short_retry_scid(void) {
   YAWT_Q_Cid_t short_scid = { .len = 0 };   /* legal zero-length Retry SCID */
 
   uint8_t token[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
-  uint8_t dgram[YAWT_Q_MAX_PKT_SIZE];
+  uint8_t dgram[YAWT_Q_DEFAULT_PKT_SIZE];
   int n = _encode_retry(dgram, sizeof(dgram), &odcid, 1, &ours, &short_scid,
                         token, sizeof(token));
   TEST_ASSERT_TRUE(n > 21);
@@ -1006,7 +1002,7 @@ static void test_server_rejects_short_client_odcid(void) {
 
   YAWT_Q_Cid_t short_dcid = { .len = 4, .id = { 1, 2, 3, 4 } };
   YAWT_Q_Cid_t scid = { .len = 8, .id = { 9, 8, 7, 6, 5, 4, 3, 2 } };
-  uint8_t dgram[YAWT_Q_MAX_PKT_SIZE];
+  uint8_t dgram[YAWT_Q_DEFAULT_PKT_SIZE];
   size_t len = _craft_initial(dgram, sizeof(dgram), &short_dcid, &scid, NULL, 0);
 
   g_tx_count = 0;
@@ -1021,7 +1017,7 @@ static void test_server_rejects_short_client_odcid(void) {
   memset(&tok, 0, sizeof(tok));
   tok.odcid = short_dcid;
   tok.scid = _pattern_cid(0x88);
-  uint8_t token[YAWT_Q_MAX_PKT_SIZE];
+  uint8_t token[YAWT_Q_DEFAULT_PKT_SIZE];
   size_t token_len = sizeof(token);
   TEST_ASSERT_EQUAL_INT(0, YAWT_q_crypto_retry_token_seal(&tok, peer.addr, peer.len, 1.0, token, &token_len));
   TEST_ASSERT_EQUAL_INT(YAWT_Q_RETRY_TOKEN_INVALID,

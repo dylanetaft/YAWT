@@ -21,7 +21,7 @@
 #include "security.h"
 #include "udp_harness.h"
 
-#define CHUNK     1284ULL        /* YAWT_Q_STREAM_CHUNK_MAX, src/quic_connection.c */
+#define CHUNK     1284ULL        /* one full STREAM frame at the 1350 default: 1350 - 41 - 25 */
 #define FC_LIMIT  2000ULL        /* 75% threshold lands at 1500, between the two frames */
 #define OVERSHOOT (2 * CHUNK)    /* 2568: crosses the threshold and the limit at once */
 #define NEAR      (CHUNK + 316)  /* 1600: past the threshold, inside the limit */
@@ -270,7 +270,7 @@ static void _server_send(Pair_t *p) {
   uint64_t send_bytes = p->expect_bytes;
 
   /* The #12 cases split the write into one sub-chunk per call on purpose: a single
-   * call bigger than YAWT_Q_STREAM_CHUNK_MAX hits #38 (every frame after the first
+   * call bigger than one packet hits #38 (every frame after the first
    * carries twice its intended offset), and that would answer a reassembly question
    * instead of the §4.1 ordering question these cases exist for. The #38 case asks
    * for the split to be off, and must not need it once the bug is fixed. */

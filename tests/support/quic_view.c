@@ -26,8 +26,8 @@ void test_con_view(const YAWT_Q_Context_t *con, TestConView *out) {
     size_t item_size;
     uint8_t *item;
     while ((item = ANB_slab_peek_item_iter(con->tx_buffer, &iter, &item_size)) != NULL) {
-      if (item_size != sizeof(YAWT_Q_WireFrame_t)) continue;
-      YAWT_Q_WireFrame_t *f = (YAWT_Q_WireFrame_t *)item;
+      YAWT_Q_WireFrame_t *f = NULL;
+      if (!YAWT_q_wire_item(item, item_size, &f, NULL)) continue;
       if (f->type == YAWT_Q_FRAME_STREAM && f->last_sent != 0)
         out->stream_frames_in_flight++;
     }

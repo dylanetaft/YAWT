@@ -47,11 +47,11 @@
 #define UDP_BUF_SIZE 65535
 #define DEFAULT_CHUNK_SIZE 65536
 #define MAX_CHUNK_SIZE (1u << 20)
-/* Feed a chunk only when nothing is in flight. send_stream queues
- * unconditionally, and the in-flight count does not include unsent queued
- * frames, so any nonzero threshold would let per-ACK feeding outrun the
- * drain and flood the TX slab again. Gating on zero bounds the backlog to
- * one chunk plus the congestion window. */
+/* TX slab occupancy cap, in frames, not bytes. Includes unsent frames and
+ * frames sent but not yet ACKed, of every type. send_stream queues a whole
+ * chunk before the next check, so one chunk larger than this still lands
+ * whole. At the 1350 default a 64KB chunk is about 51 STREAM frames. */
+#define TX_QUEUE_MAX 128
 
 typedef enum { SRC_NONE, SRC_STDIN, SRC_GENERATED } SourceMode;
 
@@ -371,15 +371,16 @@ static void _send_ctrls_if_needed(void) {
   }
 }
 
-/* True while no STREAM frames are in flight (sent but not yet ACKed). */
+/* True while the TX slab is under the frame cap. In-flight is a separate
+ * signal and is not this feed gate. */
 static bool _tx_room(void) {
-  return YAWT_q_con_stream_frames_in_flight(g_con) == 0;
+  return YAWT_q_con_tx_frames_in_queue(g_con) < TX_QUEUE_MAX;
 }
 
-/* Generated source: feed one chunk per call, only when nothing is in
- * flight. Callers re-invoke after ACKs are processed (UDP callback,
- * maintain tick), so feeding is ACK-clocked and the queued backlog stays
- * bounded instead of flooding the whole transfer into the TX slab. */
+/* Generated source: feed one chunk per call, only while the TX slab is
+ * under the cap. Callers re-invoke after ACKs (UDP callback) and on the
+ * maintain tick, so the slab fills toward the cap across those turns
+ * instead of in one loop. */
 static void _send_generated(void) {
   if (g_send_bytes == 0) {
     _finish_tx();
@@ -566,8 +567,8 @@ static void _stdin_watcher_stop(void) {
   }
 }
 
-/* Read+queue one stdin chunk, only when nothing is in flight, then park
- * the watcher; _resume_source() restarts it after ACKs are processed. */
+/* Read+queue one stdin chunk while the TX slab is under the cap, then park
+ * the watcher. _resume_source() restarts it after ACKs or maintain. */
 static void _pump_stdin(void) {
   if (!g_con || !g_connected || !g_have_stream_id || g_tx_done || g_had_error) return;
   if (!_tx_room()) {
@@ -580,10 +581,10 @@ static void _pump_stdin(void) {
       _stdin_watcher_stop();
       return;
     }
-    /* Nothing is in flight, so no ACK will drain this chunk. con_rx has
-     * already returned; don't wait for the maintain timer. */
+    /* Send what the congestion window will take now. con_rx has already
+     * returned; don't wait for the maintain timer. */
     YAWT_q_con_flush_tx(g_con, ev_now(g_loop));
-    _stdin_watcher_stop(); /* resume after ACKs */
+    _stdin_watcher_stop(); /* resume when the slab is under the cap */
     return;
   }
   if (n == 0) {

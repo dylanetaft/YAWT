@@ -8,10 +8,13 @@
 #include "impl/h3_types.h"
 #include "impl/quic_types.h"
 
+#define H3_FIXTURE_CHUNK 1000
+
 struct H3TestStream {
   YAWT_Q_StreamUserData_t *sud;
   YAWT_H3_Stream_t *stream;
-  YAWT_Q_Frame_BufferedStream_t last;
+  YAWT_Q_Frame_Stream_t last;
+  uint8_t last_data[H3_FIXTURE_CHUNK];
   bool has_last;
 };
 
@@ -52,27 +55,25 @@ YAWT_H3_Error_t h3_test_feed_iov(H3TestStream *s, const YAWT_Q_IoVec_t *iov,
                                  size_t *cursor) {
   if (!s || !iov || iov_count <= 0) return YAWT_H3_ERR_INVALID_PARAM;
 
-  YAWT_Q_Frame_BufferedStream_t buffered;
   size_t out_offset = 0;
-  YAWT_Err_t err = YAWT_q_encode_frame_stream(iov, iov_count, 0, 1000,
+  YAWT_Err_t err = YAWT_q_encode_frame_stream(iov, iov_count, 0, H3_FIXTURE_CHUNK,
                                               s->stream->id, offset, fin,
-                                              &buffered, &out_offset);
+                                              &s->last, s->last_data, sizeof(s->last_data),
+                                              &out_offset);
   if (err != YAWT_Q_OK) return YAWT_H3_ERR_INVALID_PARAM;
 
-  s->last = buffered;
-  if (s->last.frame.data) s->last.frame.data = s->last.data;
   s->has_last = true;
 
   size_t local_cursor = 0;
   if (!cursor) cursor = &local_cursor;
-  return YAWT_h3_parse_frame(&s->last.frame, s->stream, cursor);
+  return YAWT_h3_parse_frame(&s->last, s->stream, cursor);
 }
 
 YAWT_H3_Error_t h3_test_parse_next(H3TestStream *s, size_t *cursor) {
   if (!s || !s->has_last) return YAWT_H3_ERR_INVALID_PARAM;
   size_t local_cursor = 0;
   if (!cursor) cursor = &local_cursor;
-  return YAWT_h3_parse_frame(&s->last.frame, s->stream, cursor);
+  return YAWT_h3_parse_frame(&s->last, s->stream, cursor);
 }
 
 YAWT_H3_Error_t h3_test_feed(H3TestStream *s, const uint8_t *data, size_t len,

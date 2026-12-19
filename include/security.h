@@ -27,6 +27,7 @@ typedef struct {
   uint64_t max_streams_bidi;            /**< 0x08: max concurrent bidirectional streams */
   uint64_t max_streams_uni;             /**< 0x09: max concurrent unidirectional streams */
   uint64_t max_datagram_frame_size;     /**< 0x20: RFC 9221, 0 = datagrams not supported */
+  uint64_t max_udp_payload_size;        /**< 0x03: on peer_fc, the peer's receive limit. 0 means absent or not yet received; the send path treats that as YAWT_Q_MAX_UDP_PAYLOAD. Not what we advertise */
   bool disable_active_migration;        /**< 0x0c: true if peer sent disable_active_migration */
 } YAWT_Q_FlowControl_t;
 

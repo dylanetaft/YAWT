@@ -45,7 +45,7 @@ typedef struct YAWT_Q_Crypto_t {
   size_t out_len[4];
 
   // Inbound CRYPTO reassembly — handles out-of-order CRYPTO frames
-  ANB_Slab_t *rx_crypto_buf;              // buffered out-of-order CRYPTO frames
+  ANB_Slab_t *rx_crypto_buf;              // header, then len payload bytes
   uint64_t rx_crypto_next_offset[4];      // next expected contiguous byte offset per level
 
   int handshake_complete;
@@ -496,8 +496,11 @@ YAWT_Err_t YAWT_q_crypto_decode_transport_params(const uint8_t *data, size_t len
         break;
 
       case TP_MAX_UDP_PAYLOAD_SIZE:
-        // RFC 9000 §18.2: values below 1200 are invalid.
+        // RFC 9000 §18.2: values below 1200 are invalid. Above 65527 is not
+        // rejected; the send path caps the peer side at YAWT_Q_MAX_UDP_PAYLOAD.
+        // Absent stays 0, which means that default.
         if (!_tp_varint_value(&rc, param_end, &value) || value < 1200) goto invalid;
+        out->max_udp_payload_size = value;
         break;
 
       case TP_INITIAL_MAX_DATA:
@@ -669,12 +672,12 @@ static int _tp_recv(gnutls_session_t session, const unsigned char *data, size_t 
   *crypto->peer_fc = peer_fc;
 
   YAWT_LOG(YAWT_LOG_INFO, "Peer transport params: idle_timeout=%lums, max_data=%lu, bidi_local=%lu, "
-           "bidi_remote=%lu, uni=%lu, streams_bidi=%lu, streams_uni=%lu, max_dgram=%lu",
+           "bidi_remote=%lu, uni=%lu, streams_bidi=%lu, streams_uni=%lu, max_dgram=%lu, max_udp=%lu",
            crypto->peer_fc->max_idle_timeout,
            crypto->peer_fc->max_data, crypto->peer_fc->max_stream_data_bidi_local,
            crypto->peer_fc->max_stream_data_bidi_remote, crypto->peer_fc->max_stream_data_uni,
            crypto->peer_fc->max_streams_bidi, crypto->peer_fc->max_streams_uni,
-           crypto->peer_fc->max_datagram_frame_size);
+           crypto->peer_fc->max_datagram_frame_size, crypto->peer_fc->max_udp_payload_size);
   return 0;
 }
 
@@ -735,13 +738,10 @@ static int _tp_send(gnutls_session_t session, gnutls_buffer_t extdata) {
   YAWT_Q_FlowControl_t *lfc = crypto->local_fc;
   struct { uint8_t id; uint64_t val; } fc_params[] = {
     { 0x01, lfc->max_idle_timeout },
-    // Announce the real ingress limit, not the RFC default of 65527: an
-    // out-of-order STREAM/CRYPTO frame is copied into a slot of
-    // YAWT_Q_MAX_PKT_SIZE bytes (quic_types.h). A frame is always smaller than
-    // the datagram carrying it, so this cap keeps every conforming packet inside
-    // that slot. The length checks on the reorder copies still guard peers that
-    // ignore this parameter.
-    { 0x03, YAWT_Q_MAX_PKT_SIZE },
+    // Receive ceiling, not the send size. A conforming peer may send one
+    // STREAM or CRYPTO frame up to this datagram. The reorder checks use the
+    // same define. Path MTU picks what we send.
+    { 0x03, YAWT_Q_MAX_RX_PKT_SIZE },
     { 0x04, lfc->max_data },
     { 0x05, lfc->max_stream_data_bidi_local },
     { 0x06, lfc->max_stream_data_bidi_remote },
@@ -943,6 +943,24 @@ static int _crypto_handshake_write(YAWT_Q_Crypto_t *crypto,
   return 0;
 }
 
+// rx_crypto_buf item: header, then len payload bytes. The slab moves
+// items. A view points at the bytes after the header of the item just peeked.
+typedef struct {
+  uint8_t level;     // YAWT_Q_Encryption_Level_t
+  uint64_t offset;
+  uint64_t len;
+} _CryptoReorderHdr;
+
+static int _crypto_reorder_view(uint8_t *item, size_t item_size,
+                                  _CryptoReorderHdr *hdr, uint8_t **bytes) {
+  if (!item || !hdr || item_size < sizeof(*hdr)) return 0;
+  memcpy(hdr, item, sizeof(*hdr));
+  if (hdr->level > YAWT_Q_LEVEL_APPLICATION) return 0;
+  if (hdr->len > item_size - sizeof(*hdr)) return 0;
+  if (bytes) *bytes = item + sizeof(*hdr);
+  return 1;
+}
+
 // Drain buffered out-of-order CRYPTO frames that are now contiguous.
 //
 // Fragments can be buffered in any order (peers may fragment and reorder the
@@ -959,11 +977,18 @@ static int _drain_crypto_buf(YAWT_Q_Crypto_t *crypto) {
     size_t item_size;
     uint8_t *item;
     while ((item = ANB_slab_peek_item_iter(crypto->rx_crypto_buf, &iter, &item_size)) != NULL) {
-      YAWT_Q_Frame_BufferedCrypto_t *buffered = (YAWT_Q_Frame_BufferedCrypto_t *)item;
-      YAWT_Q_Encryption_Level_t lvl = YAWT_q_pkt_type_to_level(buffered->frame.pkt_type);
+      _CryptoReorderHdr hdr;
+      uint8_t *bytes = NULL;
+      if (!_crypto_reorder_view(item, item_size, &hdr, &bytes)) {
+        YAWT_LOG(YAWT_LOG_ERROR, "discarding undersized crypto reorder item (%zu)", item_size);
+        ANB_slab_pop_item(crypto->rx_crypto_buf, &iter);
+        progress = 1;
+        continue;
+      }
+      YAWT_Q_Encryption_Level_t lvl = (YAWT_Q_Encryption_Level_t)hdr.level;
 
-      uint64_t off = buffered->frame.crypto.offset;
-      uint64_t len = buffered->frame.crypto.len;
+      uint64_t off = hdr.offset;
+      uint64_t len = hdr.len;
       uint64_t end = off + len;
 
       // Fully duplicate data already consumed — drop it.
@@ -976,8 +1001,7 @@ static int _drain_crypto_buf(YAWT_Q_Crypto_t *crypto) {
       // Contiguous (possibly with an already-consumed prefix) — feed the tail.
       if (off <= crypto->rx_crypto_next_offset[lvl]) {
         uint64_t skip = crypto->rx_crypto_next_offset[lvl] - off;
-        int ret = _crypto_handshake_write(crypto, lvl,
-                                           buffered->data + skip, len - skip);
+        int ret = _crypto_handshake_write(crypto, lvl, bytes + skip, (size_t)(len - skip));
         if (ret < 0) return ret;
         crypto->rx_crypto_next_offset[lvl] = end;
         ANB_slab_pop_item(crypto->rx_crypto_buf, &iter);
@@ -1040,33 +1064,39 @@ YAWT_Err_t YAWT_q_crypto_feed(YAWT_Q_Crypto_t *crypto,
     return YAWT_Q_OK;
   }
 
-  // Out-of-order: buffer for later, enforcing security cap (RFC 9000 §21.6)
-  size_t slot_cap = sizeof(((YAWT_Q_Frame_BufferedCrypto_t *)0)->data);
-  if (frame->crypto.len > slot_cap) {
+  // Out-of-order: buffer for later, enforcing security cap (RFC 9000 §21.6).
+  // The per-frame ceiling is the datagram we advertise. The item is the
+  // header plus the arrived bytes, not a fixed slot.
+  if (frame->crypto.len > YAWT_Q_MAX_RX_PKT_SIZE) {
     YAWT_LOG(YAWT_LOG_ERROR,
-             "CRYPTO frame at level %d is %lu bytes, exceeds reorder slot (%zu), closing connection",
-             level, frame->crypto.len, slot_cap);
+             "CRYPTO frame at level %d is %lu bytes, exceeds %u, closing connection",
+             level, frame->crypto.len, YAWT_Q_MAX_RX_PKT_SIZE);
     return YAWT_Q_ERR_CRYPTO_BUFFER_EXCEEDED;
   }
+  if (frame->crypto.len > 0 && !frame->crypto.data) return YAWT_Q_ERR_INVALID_PACKET;
+  size_t incoming = sizeof(_CryptoReorderHdr) + (size_t)frame->crypto.len;
   uint64_t cap = YAWT_q_security_get()->max_crypto_buffer_bytes;
-  if (cap > 0 && ANB_slab_size(crypto->rx_crypto_buf) + frame->crypto.len > cap) {
-    YAWT_LOG(YAWT_LOG_WARN, "CRYPTO buffer exceeded at level %d: %zu + %lu > %lu",
-              level, ANB_slab_size(crypto->rx_crypto_buf), frame->crypto.len, cap);
+  size_t buffered = ANB_slab_size(crypto->rx_crypto_buf);
+  // alloc pads; one admit can pass the cap by < max_align. Fine: DDoS bound, not cumulative.
+  if (cap > 0 && buffered + incoming > cap) {
+    YAWT_LOG(YAWT_LOG_WARN, "CRYPTO buffer exceeded at level %d: %zu + %zu > %lu",
+              level, buffered, incoming, cap);
     return YAWT_Q_ERR_CRYPTO_BUFFER_EXCEEDED;
   }
   YAWT_LOG(YAWT_LOG_DEBUG, "CRYPTO gap at level %d: expected %lu, got offset %lu — buffering",
             level, crypto->rx_crypto_next_offset[level], offset);
-  
-  uint8_t *slot = ANB_slab_alloc_item(crypto->rx_crypto_buf, sizeof(YAWT_Q_Frame_BufferedCrypto_t));
+
+  uint8_t *slot = ANB_slab_alloc_item(crypto->rx_crypto_buf, incoming);
   if (!slot) {
     YAWT_LOG(YAWT_LOG_ERROR, "Failed to allocate CRYPTO buffer");
     return YAWT_Q_ERR_SHORT_BUFFER;
   }
-  
-  YAWT_Q_Frame_BufferedCrypto_t *buf = (YAWT_Q_Frame_BufferedCrypto_t *)slot;
-  buf->frame = *frame;
-  memcpy(buf->data, frame->crypto.data, frame->crypto.len);
-  buf->frame.crypto.data = buf->data;
+  _CryptoReorderHdr *stored = (_CryptoReorderHdr *)slot;
+  stored->level = (uint8_t)level;
+  stored->offset = offset;
+  stored->len = frame->crypto.len;
+  if (frame->crypto.len > 0)
+    memcpy(slot + sizeof(*stored), frame->crypto.data, (size_t)frame->crypto.len);
 
   // The frame we just buffered may itself bridge a gap (or another buffered
   // fragment might now be contiguous), so re-attempt the drain. Without this,
@@ -1497,7 +1527,7 @@ int YAWT_q_crypto_tp_error(const YAWT_Q_Crypto_t *crypto) {
  *   issued(IEEE 754 double, big-endian) | alen(1) | addr[alen] |
  *   odcid_len(1) | odcid | scid_len(1) | scid
  * addr is the caller's opaque peer blob. alen 0 is unbound. A one-byte alen
- * caps the blob at 255. Open refuses a token longer than YAWT_Q_MAX_PKT_SIZE
+ * caps the blob at 255. Open refuses a token longer than YAWT_Q_DEFAULT_PKT_SIZE
  * before decrypt. */
 
 #define YAWT_Q_RETRY_TOKEN_TTL   10.0
@@ -1530,9 +1560,9 @@ int YAWT_q_crypto_retry_integrity_tag(const uint8_t *body, size_t body_len,
   if (!body || !odcid || !tag || odcid->len > YAWT_Q_CID_LEN) return -1;
   /* The tag covers the body. A body we cannot buffer is not one we can validate,
    * and it must not walk off this stack. Our own encode fits in a packet. */
-  if (body_len > YAWT_Q_MAX_PKT_SIZE) return -1;
+  if (body_len > YAWT_Q_DEFAULT_PKT_SIZE) return -1;
 
-  uint8_t aad[1 + YAWT_Q_CID_LEN + YAWT_Q_MAX_PKT_SIZE];
+  uint8_t aad[1 + YAWT_Q_CID_LEN + YAWT_Q_DEFAULT_PKT_SIZE];
   size_t aad_len = 0;
   aad[aad_len++] = odcid->len;
   memcpy(aad + aad_len, odcid->id, odcid->len);
@@ -1652,7 +1682,7 @@ YAWT_Q_RetryToken_Result_t YAWT_q_crypto_retry_token_open(const uint8_t *token, 
    * This is not INVALID_TOKEN. */
   if (token[0] != RETRY_TYPE_BYTE) return YAWT_Q_RETRY_TOKEN_OTHER;
   if (len < 1 + RETRY_NONCE_LEN + RETRY_TAG_LEN) return YAWT_Q_RETRY_TOKEN_INVALID;
-  if (len > YAWT_Q_MAX_PKT_SIZE) return YAWT_Q_RETRY_TOKEN_INVALID;
+  if (len > YAWT_Q_DEFAULT_PKT_SIZE) return YAWT_Q_RETRY_TOKEN_INVALID;
 
   const uint8_t *key = _retry_token_key();
   if (!key) return YAWT_Q_RETRY_TOKEN_OTHER;
@@ -1660,7 +1690,7 @@ YAWT_Q_RetryToken_Result_t YAWT_q_crypto_retry_token_open(const uint8_t *token, 
   size_t ct_len = len - 1 - RETRY_NONCE_LEN;
   size_t plain_len = ct_len - RETRY_TAG_LEN;
 
-  uint8_t plain[YAWT_Q_MAX_PKT_SIZE];
+  uint8_t plain[YAWT_Q_DEFAULT_PKT_SIZE];
   gnutls_aead_cipher_hd_t hd;
   gnutls_datum_t key_d = { .data = (void *)key, .size = RETRY_KEY_LEN };
   int ret = gnutls_aead_cipher_init(&hd, GNUTLS_CIPHER_AES_128_GCM, &key_d);

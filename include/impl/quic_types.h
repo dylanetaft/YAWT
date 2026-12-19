@@ -58,12 +58,12 @@ struct YAWT_Q_Context_t {
   YAWT_Q_Cid_t original_dcid;     // client's random DCID from first Initial (Retry tag / TP validation; cleared once handshake completes)
   uint32_t version;
   ANB_Slab_t *recv_buffer;
-  ANB_Slab_t *tx_buffer;            // queued YAWT_Q_WireFrame_t, flushed by con_maintain
+  ANB_Slab_t *tx_buffer;            // queued frames: YAWT_Q_WireFrame_t header, then wire_len bytes
   UT_hash_handle hh_cid;
   YAWT_Q_PeerAddr_t peer_addr;
   void *endpoint_user_data;         // opaque app pointer copied from YAWT_Q_Endpoint_t.user_data
   YAWT_Q_Crypto_t *crypto;
-  ANB_Slab_t *stream_rx;            // out-of-order RX: YAWT_Q_Frame_BufferedStream_t items
+  ANB_Slab_t *stream_rx;            // out-of-order RX: YAWT_Q_Frame_Stream_t header, then payload bytes
   YAWT_Q_StreamRegistry_t streams;  // stream table: hash head, ID watermarks, closed credit
   YAWT_Q_FlowControl_t local_fc;    // our limits (what we advertise to peer)
   YAWT_Q_FlowControl_t peer_fc;     // peer's limits (what we respect when sending)
@@ -103,7 +103,26 @@ struct YAWT_Q_Context_t {
    * connections never use these fields. */
   uint8_t *retry_token;
   size_t   retry_token_len;
+
+  /* UDP payload we send in a short-header application packet. Initial,
+   * 0-RTT, and Handshake stay at YAWT_Q_DEFAULT_PKT_SIZE. Set to that constant
+   * at create. A later path-MTU step may raise this, not past
+   * YAWT_Q_MAX_RX_PKT_SIZE. Not the advertised max_udp_payload_size; the
+   * send path also mins with the peer's limit. */
+  size_t tx_pkt_size;
 };
+
+/* UDP payload this connection may send. handshake is Initial, 0-RTT, and
+ * Handshake: their ceiling is YAWT_Q_DEFAULT_PKT_SIZE. Otherwise the ceiling is
+ * tx_pkt_size. Both are capped by the receive define and by the peer's
+ * max_udp_payload_size (0 means the RFC default). */
+static inline size_t _calc_tx_udp_payload_size(const YAWT_Q_Context_t *con, int handshake) {
+  size_t ours = handshake ? (size_t)YAWT_Q_DEFAULT_PKT_SIZE : con->tx_pkt_size;
+  if (ours > (size_t)YAWT_Q_MAX_RX_PKT_SIZE) ours = (size_t)YAWT_Q_MAX_RX_PKT_SIZE;
+  uint64_t peer = con->peer_fc.max_udp_payload_size;
+  if (peer == 0 || peer > YAWT_Q_MAX_UDP_PAYLOAD) peer = YAWT_Q_MAX_UDP_PAYLOAD;
+  return ours < peer ? ours : (size_t)peer;
+}
 
 /**
  * @internal
